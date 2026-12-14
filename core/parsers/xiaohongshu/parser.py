@@ -559,9 +559,15 @@ class NoteImage(Struct):
 
     @property
     def original_url(self) -> str:
-        """Return the direct image URL when a valid file ID is available."""
+        """Return the untouched original when a valid file ID is available.
+
+        The page's default URL uses the ``wlteh`` CDN spec, which burns the
+        author watermark into images of notes that enable it. The source-site
+        URL serves the original bytes without that template and also survives
+        expiring signatures.
+        """
         if self.fileId and re.fullmatch(r"[A-Za-z0-9_/-]+", self.fileId):
-            return f"https://ci.xiaohongshu.com/{self.fileId}?imageView2/2/w/2160/format/jpg"
+            return f"https://ci.xiaohongshu.com/{self.fileId}"
         return ""
 
     @property
