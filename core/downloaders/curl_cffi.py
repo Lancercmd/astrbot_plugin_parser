@@ -5,10 +5,10 @@ from pathlib import Path
 
 from curl_cffi import CurlECode, CurlError, CurlOpt
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
-from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, Response
+from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, RequestsError, Response
 
 from ..config import PluginConfig
-from ..exception import SizeLimitException
+from ..exception import ContentUnavailableError, SizeLimitException
 from ..models import MediaSource
 from .base import BaseDownloader
 from .common import download_http
@@ -99,6 +99,7 @@ class CurlCffiDownloader(BaseDownloader):
             default_suffix=default_suffix,
             retries=self.cfg.network.download_retry_times,
             retryable_errors=(CurlError, TimeoutError),
+            max_size=self.cfg.max_size,
             backup_urls=backup_urls,
         )
 
@@ -156,5 +157,11 @@ class CurlCffiDownloader(BaseDownloader):
                     raise write_error from exc
                 if exc.code == CurlECode.FILESIZE_EXCEEDED:
                     raise SizeLimitException from exc
+                if (
+                    isinstance(exc, RequestsError)
+                    and exc.response is not None
+                    and exc.response.status_code in {404, 410}
+                ):
+                    raise ContentUnavailableError("Media URL is unavailable") from exc
                 raise
         return response.headers.get("Content-Type")

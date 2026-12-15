@@ -14,6 +14,7 @@ from aiohttp import (
 )
 from aiohttp.client_reqrep import ConnectionKey
 from aiohttp.resolver import DefaultResolver
+from aiohttp.test_utils import TestServer
 
 from data.plugins.astrbot_plugin_parser.core.downloaders import (
     AiohttpDownloader,
@@ -168,18 +169,70 @@ async def test_stream_rotates_nodes_and_only_caches_complete_response(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("head_available", [True, False], ids=["oversize", "fallback"])
-async def test_dash_size_preflight(
-    head_available, tmp_path, make_parser_config, monkeypatch
+@pytest.mark.parametrize("downloader_type", [AiohttpDownloader, CurlCffiDownloader])
+@pytest.mark.parametrize("outcome", ["fits", "oversized", "missing"])
+async def test_oversized_response_falls_back_to_next_url(
+    downloader_type, outcome, tmp_path, make_parser_config
 ):
+    requested = []
+
+    async def respond(request):
+        requested.append(request.path)
+        if outcome == "missing" and request.path == "/primary":
+            return web.Response(status=404)
+        body = (
+            b"fits"
+            if request.path == "/backup" and outcome != "oversized"
+            else b"oversized"
+        )
+        return web.Response(body=body)
+
+    app = web.Application()
+    app.router.add_get("/{candidate}", respond)
+    config = make_parser_config("bilibili")
+    config.max_size = 4
+    config.network.download_retry_times = 1
+    downloader = downloader_type(config)
+
+    async with TestServer(app) as server:
+        try:
+            media = downloader.download(
+                str(server.make_url("/primary")),
+                file_name="media.mp4",
+                backup_urls=(str(server.make_url("/backup")),),
+            )
+            if outcome != "oversized":
+                path = await media.get_path()
+                assert path.read_bytes() == b"fits"
+                assert list(tmp_path.iterdir()) == [path]
+            else:
+                with pytest.raises(SizeLimitException):
+                    await media.get_path()
+                assert not list(tmp_path.iterdir())
+            assert requested == ["/primary", "/backup"]
+        finally:
+            await downloader.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome", ["oversize", "missing-primary", "smaller-video", "smaller-audio"]
+)
+async def test_dash_size_preflight(outcome, tmp_path, make_parser_config, monkeypatch):
     downloaded = []
 
     async def respond(request):
         track = request.match_info["track"]
         if request.method == "GET":
             downloaded.append(track)
-        if track == "primary" and not head_available:
+        if track == "primary" and outcome == "missing-primary":
             return web.Response(status=405 if request.method == "HEAD" else 404)
+        if track == "audio" and outcome == "smaller-audio" and request.method == "HEAD":
+            return web.Response(status=405)
+        if track == "mirror" and outcome != "oversize":
+            return web.Response(body=b"video")
+        if track == "audio-mirror":
+            return web.Response(body=b"audio")
         return web.Response(body=track.encode().ljust(10))
 
     async def merge(v_path, a_path, output_path):
@@ -205,17 +258,28 @@ async def test_dash_size_preflight(
             f"{base}/audio",
             output_path=output,
             video_backups=(f"{base}/mirror",),
+            audio_backups=(f"{base}/audio-mirror",)
+            if outcome == "smaller-audio"
+            else (),
             check_total_size=True,
         )
         assert not downloaded
-        if head_available:
+        if outcome == "oversize":
             with pytest.raises(SizeLimitException):
                 await source.get_path()
             assert not downloaded and not output.exists()
         else:
             assert await source.get_path() == output
-            assert output.read_bytes() == b"mirror    audio     "
-            assert sorted(downloaded) == ["audio", "mirror", "primary"]
+            if outcome == "smaller-audio":
+                assert output.read_bytes() == b"primary   audio"
+                assert downloaded == ["primary", "audio", "audio-mirror"]
+            else:
+                assert output.read_bytes() == b"videoaudio     "
+                assert downloaded == (
+                    ["primary", "mirror", "audio"]
+                    if outcome == "missing-primary"
+                    else ["primary", "audio", "mirror", "audio"]
+                )
     finally:
         await downloader.close()
         await runner.cleanup()

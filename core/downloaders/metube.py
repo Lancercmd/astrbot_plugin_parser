@@ -15,7 +15,7 @@ from ..config import PluginConfig
 from ..exception import DownloadException, SizeLimitException
 from .aiohttp import AiohttpDownloader
 from .base import BaseDownloader
-from .common import defer_media
+from .common import defer_media, download_candidates
 
 
 class MetubeDownloader(BaseDownloader):
@@ -62,6 +62,7 @@ class MetubeDownloader(BaseDownloader):
         quality: str = "720",
         codec: str = "h264",
         format: str = "mp4",
+        backup_urls: tuple[str, ...] = (),
     ) -> Path:
         """Load a completed MeTube video on demand.
 
@@ -73,6 +74,7 @@ class MetubeDownloader(BaseDownloader):
             quality: MeTube quality setting for this job.
             codec: Preferred video codec.
             format: Output format requested from MeTube.
+            backup_urls: Alternate page URLs to submit for the same media.
 
         Returns:
             Local path to the completed video.
@@ -81,79 +83,100 @@ class MetubeDownloader(BaseDownloader):
             DownloadException: The remote job or file transfer failed.
             SizeLimitException: The video exceeds the configured size limit.
         """
-        urls = (
-            (url, canonical_url) if canonical_url and canonical_url != url else (url,)
-        )
+
+        async def submit(candidate: str) -> Path:
+            aliases = (candidate,)
+            candidate_id = None
+            if candidate == url:
+                candidate_id = video_id
+                if canonical_url and canonical_url != url:
+                    aliases += (canonical_url,)
+            return await self._download_job(
+                aliases, candidate_id, file_name, quality, codec, format
+            )
+
         key = video_id or canonical_url or url
         lock = self._locks.get(key)
         if lock is None:
             lock = self._locks[key] = asyncio.Lock()
         async with lock:
             if file_name and (cached := self.cfg.temp_dir / file_name).is_file():
-                return cached
+                size = cached.stat().st_size
+                if 0 < size <= self.cfg.max_size:
+                    return cached
 
-            payload = {
-                "url": url,
-                "download_type": "video",
-                "quality": quality,
-                "codec": codec,
-                "format": format,
-                "auto_start": True,
-            }
-            # MeTube can spend time extracting metadata before /add responds.
-            submitted_at = time.time()
-            add_task = asyncio.create_task(
-                self._request_json("POST", "/add", json=payload)
-            )
-            finished: dict[str, Any] | None = None
-            try:
-                async with asyncio.timeout(self.wait_timeout):
-                    finished = await self._wait_finished(
-                        urls, video_id, add_task, submitted_at
-                    )
-                    size = finished.get("size")
-                    if isinstance(size, (int, float)) and size > self.cfg.max_size:
-                        raise SizeLimitException
-                    filename = finished.get("filename")
-                    if not filename:
-                        raise DownloadException("Metube 未返回下载文件名")
-                    file_url = f"{self.base_url}/download/{quote(str(filename))}"
-                    path = await self._http.download(
-                        file_url,
-                        file_name=file_name,
-                        default_suffix=".mp4",
-                        retries=0,
-                    )
-            except SizeLimitException:
-                if finished and (download_id := finished.get("url")):
-                    await self._delete_download(download_id, "done")
-                raise
-            except (
-                ClientError,
-                DownloadException,
-                OSError,
-                TimeoutError,
-                asyncio.CancelledError,
-            ) as exc:
-                logger.warning(f"[metube] Download failed for {url}: {exc}")
-                await self._cancel_download(urls, video_id)
-                if isinstance(exc, TimeoutError):
-                    raise DownloadException(
-                        f"等待 Metube 下载超时({self.wait_timeout}秒)"
-                    ) from exc
-                if isinstance(exc, ClientError):
-                    raise DownloadException(f"Metube 服务异常: {exc}") from exc
-                if isinstance(exc, OSError):
-                    raise DownloadException(f"写入缓存文件失败: {exc}") from exc
-                raise
-            finally:
-                if not add_task.done():
-                    add_task.cancel()
-                await asyncio.gather(add_task, return_exceptions=True)
+            return await download_candidates(url, backup_urls, submit)
 
-            if self.delete_after_fetch and (download_id := finished.get("url")):
+    async def _download_job(
+        self,
+        urls: tuple[str, ...],
+        video_id: str | None,
+        file_name: str | None,
+        quality: str,
+        codec: str,
+        format: str,
+    ) -> Path:
+        url = urls[0]
+        payload = {
+            "url": url,
+            "download_type": "video",
+            "quality": quality,
+            "codec": codec,
+            "format": format,
+            "auto_start": True,
+        }
+        # MeTube can spend time extracting metadata before /add responds.
+        submitted_at = time.time()
+        add_task = asyncio.create_task(self._request_json("POST", "/add", json=payload))
+        finished: dict[str, Any] | None = None
+        try:
+            async with asyncio.timeout(self.wait_timeout):
+                finished = await self._wait_finished(
+                    urls, video_id, add_task, submitted_at
+                )
+                size = finished.get("size")
+                if isinstance(size, (int, float)) and size > self.cfg.max_size:
+                    raise SizeLimitException
+                filename = finished.get("filename")
+                if not filename:
+                    raise DownloadException("Metube 未返回下载文件名")
+                file_url = f"{self.base_url}/download/{quote(str(filename))}"
+                path = await self._http.download(
+                    file_url,
+                    file_name=file_name,
+                    default_suffix=".mp4",
+                    retries=0,
+                )
+        except SizeLimitException:
+            if finished and (download_id := finished.get("url")):
                 await self._delete_download(download_id, "done")
-            return path
+            raise
+        except (
+            ClientError,
+            DownloadException,
+            OSError,
+            TimeoutError,
+            asyncio.CancelledError,
+        ) as exc:
+            logger.warning(f"[metube] Download failed for {url}: {exc}")
+            await self._cancel_download(urls, video_id)
+            if isinstance(exc, TimeoutError):
+                raise DownloadException(
+                    f"等待 Metube 下载超时({self.wait_timeout}秒)"
+                ) from exc
+            if isinstance(exc, ClientError):
+                raise DownloadException(f"Metube 服务异常: {exc}") from exc
+            if isinstance(exc, OSError):
+                raise DownloadException(f"写入缓存文件失败: {exc}") from exc
+            raise
+        finally:
+            if not add_task.done():
+                add_task.cancel()
+            await asyncio.gather(add_task, return_exceptions=True)
+
+        if self.delete_after_fetch and (download_id := finished.get("url")):
+            await self._delete_download(download_id, "done")
+        return path
 
     async def _request_json(
         self, method: str, path: str, **kwargs: Any

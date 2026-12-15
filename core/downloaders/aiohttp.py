@@ -22,13 +22,18 @@ from tqdm.asyncio import tqdm
 
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
-from ..exception import RedirectException, SizeLimitException, ZeroSizeException
+from ..exception import (
+    ContentUnavailableError,
+    RedirectException,
+    SizeLimitException,
+    ZeroSizeException,
+)
 from ..models import MediaSource
 from ..utils.media_files import generate_file_name
 from ..utils.transcode import merge_av
 from ..utils.url import is_trusted_https_url
 from .base import BaseDownloader
-from .common import defer_media, download_http
+from .common import defer_media, download_candidates, download_http
 
 
 class AiohttpDownloader(BaseDownloader):
@@ -137,11 +142,17 @@ class AiohttpDownloader(BaseDownloader):
             if retries is None
             else retries,
             retryable_errors=(ClientError, TimeoutError),
+            max_size=self.cfg.max_size,
             backup_urls=backup_urls,
         )
 
     async def _download_once(
-        self, url: str, path: Path, *, headers: dict[str, str]
+        self,
+        url: str,
+        path: Path,
+        *,
+        headers: dict[str, str],
+        max_size: int | None = None,
     ) -> str | None:
         """Stream one response to the temporary path supplied by the cache.
 
@@ -149,12 +160,14 @@ class AiohttpDownloader(BaseDownloader):
             url: The media URL to fetch.
             path: The temporary file to write.
             headers: HTTP request headers.
+            max_size: Optional smaller byte limit for a combined download.
 
         Returns:
             The Content-Type of the downloaded response, if supplied.
 
         Raises:
             ClientError: The HTTP response is unsuccessful or incomplete.
+            ContentUnavailableError: The server reports that the media is unavailable.
             SizeLimitException: The decoded body exceeds the configured size.
             ZeroSizeException: The server declares an empty response.
         """
@@ -162,6 +175,8 @@ class AiohttpDownloader(BaseDownloader):
         async with self.client.get(
             url, headers=headers, allow_redirects=True
         ) as response:
+            if response.status in {404, 410}:
+                raise ContentUnavailableError("Media URL is unavailable")
             response.raise_for_status()
             content_length = (
                 response.content_length
@@ -169,7 +184,7 @@ class AiohttpDownloader(BaseDownloader):
                 == "identity"
                 else None
             )
-            max_bytes = self.cfg.max_size
+            max_bytes = self.cfg.max_size if max_size is None else max_size
             if content_length == 0:
                 raise ZeroSizeException
             if content_length and content_length > max_bytes:
@@ -234,13 +249,13 @@ class AiohttpDownloader(BaseDownloader):
             headers: Request headers for both streams.
             video_backups: Alternate URLs for the video stream.
             audio_backups: Alternate URLs for the audio stream.
-            check_total_size: Check the combined track size before downloading.
+            check_total_size: Enforce the combined limit across both input tracks.
 
         Returns:
             Path to the merged media.
         """
+        request_headers = self.default_headers if headers is None else headers
         if check_total_size:
-            request_headers = self.default_headers if headers is None else headers
 
             async def probe(url: str) -> int:
                 try:
@@ -265,37 +280,77 @@ class AiohttpDownloader(BaseDownloader):
                     pass
                 return 0
 
-            sizes = await gather(probe(v_url), probe(a_url))
-            if sum(sizes) > self.cfg.max_size:
-                raise SizeLimitException
+            video_size, audio_size = await gather(probe(v_url), probe(a_url))
+            if video_size + audio_size > self.cfg.max_size:
+                video_sizes, audio_sizes = await gather(
+                    gather(*(probe(url) for url in video_backups)),
+                    gather(*(probe(url) for url in audio_backups)),
+                )
+                if (
+                    min((video_size, *video_sizes)) + min((audio_size, *audio_sizes))
+                    > self.cfg.max_size
+                ):
+                    raise SizeLimitException
 
         # Stage the tracks per merge so cleanup never removes another caller's input.
         with TemporaryDirectory(dir=self.cfg.temp_dir) as directory:
             staging_dir = Path(Path(directory).name)
             video_name = generate_file_name(v_url, ".mp4")
             audio_name = generate_file_name(a_url, ".mp3")
-            video = ensure_future(
-                self.download(
-                    v_url,
-                    file_name=str(staging_dir / f"video-{video_name}"),
-                    headers=headers,
-                    backup_urls=video_backups,
+            if check_total_size:
+
+                async def download_pair(candidate: str) -> tuple[Path, Path]:
+                    candidate_name = generate_file_name(candidate, ".mp4")
+                    video_path = await self.download(
+                        candidate,
+                        file_name=str(staging_dir / f"video-{candidate_name}"),
+                        headers=headers,
+                    )
+                    remaining = self.cfg.max_size - video_path.stat().st_size
+                    if remaining <= 0:
+                        raise SizeLimitException
+                    audio_path = await download_http(
+                        a_url,
+                        self.cfg.temp_dir,
+                        partial(
+                            self._download_once,
+                            headers=request_headers,
+                            max_size=remaining,
+                        ),
+                        file_name=str(staging_dir / f"audio-{audio_name}"),
+                        backup_urls=audio_backups,
+                        retries=self.cfg.network.download_retry_times,
+                        retryable_errors=(ClientError, TimeoutError),
+                        max_size=remaining,
+                    )
+                    return video_path, audio_path
+
+                v_path, a_path = await download_candidates(
+                    v_url, video_backups, download_pair
                 )
-            )
-            audio = ensure_future(
-                self.download(
-                    a_url,
-                    file_name=str(staging_dir / f"audio-{audio_name}"),
-                    headers=headers,
-                    backup_urls=audio_backups,
+            else:
+                video = ensure_future(
+                    self.download(
+                        v_url,
+                        file_name=str(staging_dir / f"video-{video_name}"),
+                        headers=headers,
+                        backup_urls=video_backups,
+                    )
                 )
-            )
-            try:
-                v_path, a_path = await gather(video, audio)
-            finally:
-                for task in (video, audio):
-                    if not task.done():
-                        task.cancel()
-                await gather(video, audio, return_exceptions=True)
+                audio = ensure_future(
+                    self.download(
+                        a_url,
+                        file_name=str(staging_dir / f"audio-{audio_name}"),
+                        headers=headers,
+                        backup_urls=audio_backups,
+                    )
+                )
+                try:
+                    v_path, a_path = await gather(video, audio)
+                finally:
+                    for task in (video, audio):
+                        if not task.done():
+                            task.cancel()
+                    await gather(video, audio, return_exceptions=True)
             await merge_av(v_path=v_path, a_path=a_path, output_path=output_path)
         return output_path

@@ -9,11 +9,14 @@ class BaseDownloader(ABC):
     """Build media sources and release any resources owned by the downloader."""
 
     @abstractmethod
-    def download(self, url: str) -> MediaSource:
+    def download(self, url: str, *, backup_urls: tuple[str, ...] = ()) -> MediaSource:
         """Create a media source that loads on demand.
 
         Args:
-            url: Media URL or page supported by the downloader.
+            url: Preferred media URL or page supported by the downloader.
+            backup_urls: Alternate addresses for the same media. When a candidate
+                cannot be downloaded, try the next address in the given order.
+                The configured download size limit applies to every candidate.
 
         Returns:
             A source that resolves to the downloaded file.
