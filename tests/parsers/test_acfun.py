@@ -230,7 +230,7 @@ async def test_video_extracts_playlist_and_separates_preview_card(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["fresh", "legacy-cache", "over-limit"])
+@pytest.mark.parametrize("mode", ["fresh", "legacy-cache", "over-limit", "backup"])
 @pytest.mark.skipif(
     not which("ffmpeg") or not which("ffprobe"), reason="Requires FFmpeg"
 )
@@ -299,9 +299,16 @@ async def test_video_packages_transport_stream_as_mp4(
             await web.SockSite(runner, listener).start()
             playlist = f"http://127.0.0.1:{port}/playlist.m3u8"
             source = downloader.download_hls_video(
-                playlist, video_name=video_name, legacy_cache_name=legacy_cache_name
+                playlist.replace("/playlist.m3u8", "/missing.m3u8")
+                if mode == "backup"
+                else playlist,
+                video_name=video_name,
+                legacy_cache_name=legacy_cache_name,
+                backup_urls=(playlist,) if mode == "backup" else (),
             )
-            assert source.url == playlist
+            assert source.url.endswith(
+                "/missing.m3u8" if mode == "backup" else "/playlist.m3u8"
+            )
             if mode == "over-limit":
                 config.max_size = transport_stream.stat().st_size + 1
                 with pytest.raises(SizeLimitException):

@@ -257,7 +257,9 @@ async with self.session.get(url, headers=headers) as response:
 
 - 图片、音频、视频和普通文件的下载方法均返回按需加载的 `MediaSource`。普通直链使用 `AiohttpDownloader`。需要提取网页媒体信息、下载 HLS 或用 yt-dlp 转封装时，使用 `YtDlpDownloader`。 [HTTP 下载器](core/downloaders/aiohttp.py) · [yt-dlp 下载器](core/downloaders/ytdlp.py)
 
-- 下载器直接继承 `BaseDownloader`，实现 `download()`，并按需实现 `close()`。直链优先使用显式 `file_name`，自动命名时依次采用可识别的 URL 后缀、文件头、响应 `Content-Type` 和 `default_suffix`。直链缓存、重试和备用地址切换由 `download_http()` 统一处理。 [下载器接口](core/downloaders/base.py) · [直链下载](core/downloaders/common.py) · [文件工具](core/utils/media_files.py)
+- 下载器直接继承 `BaseDownloader`，实现 `download(url, *, backup_urls=())`，并按需实现 `close()`。`backup_urls` 填同一份媒体的备用地址，可包含不同清晰度的版本。下载器先尝试主链接，再按传入顺序尝试备用地址。每个候选都受配置的下载大小限制。超限、空响应或资源不存在时切换地址，临时传输失败可按下载器的重试策略重试。分轨下载分别通过 `video_backups` 和 `audio_backups` 传入候选，启用总大小检查时按两条轨道的实际大小选择可合并的组合。 [下载器接口](core/downloaders/base.py) · [候选切换](core/downloaders/common.py)
+
+- 直链缓存由 `download_http()` 处理。显式提供 `file_name` 时使用指定名称，自动命名时依次采用可识别的 URL 后缀、文件头、响应 `Content-Type` 和 `default_suffix`。 [直链下载](core/downloaders/common.py) · [文件工具](core/utils/media_files.py)
 
 - 媒体直链需要浏览器指纹时，可使用 `CurlCffiDownloader`，并通过 `impersonate` 选择浏览器，默认值为 `"chrome"`。通过 MeTube 服务下载时，使用 `MetubeDownloader` 提交任务并取回文件。独立下载器都要注册 `close` 回调。 [curl_cffi 下载器](core/downloaders/curl_cffi.py) · [MeTube 下载器](core/downloaders/metube.py)
 

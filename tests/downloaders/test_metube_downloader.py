@@ -5,6 +5,7 @@ import time
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from data.plugins.astrbot_plugin_parser.core.downloaders import MetubeDownloader
 from data.plugins.astrbot_plugin_parser.core.exception import (
@@ -144,3 +145,63 @@ async def test_metube_download_lifecycle(
             for url in (remote_url, source_url)
         )
     assert requests == expected
+
+
+@pytest.mark.asyncio
+async def test_metube_finishes_cleanup_before_submitting_backup(make_parser_config):
+    primary = "https://example.invalid/primary"
+    backup = "https://example.invalid/backup"
+    submitted = asyncio.Event()
+    active_url = ""
+    jobs = []
+
+    async def add(request):
+        nonlocal active_url
+        active_url = (await request.json())["url"]
+        jobs.append(("add", active_url))
+        submitted.set()
+        return web.json_response({"status": "ok"})
+
+    async def history(_request):
+        await submitted.wait()
+        return web.json_response(
+            {
+                "done": [
+                    {
+                        "url": active_url,
+                        "timestamp": time.time(),
+                        "filename": "clip.mp4",
+                        "size": 10 if active_url == primary else 4,
+                    }
+                ]
+            }
+        )
+
+    async def download(_request):
+        return web.Response(body=b"clip")
+
+    async def delete(request):
+        jobs.append(("delete", (await request.json())["ids"][0]))
+        return web.json_response({"status": "ok"})
+
+    app = web.Application()
+    app.router.add_post("/add", add)
+    app.router.add_get("/history", history)
+    app.router.add_get("/download/clip.mp4", download)
+    app.router.add_post("/delete", delete)
+    config = make_parser_config("metube")
+    config.max_size = 4
+    async with TestServer(app) as server:
+        downloader = MetubeDownloader(config, base_url=str(server.make_url("/")))
+        try:
+            source = downloader.download(primary, backup_urls=(backup,))
+            assert not jobs
+            assert (await source.get_path()).read_bytes() == b"clip"
+        finally:
+            await downloader.close()
+    assert jobs == [
+        ("add", primary),
+        ("delete", primary),
+        ("add", backup),
+        ("delete", backup),
+    ]

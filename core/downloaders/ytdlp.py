@@ -25,11 +25,12 @@ from ..exception import (
     DurationLimitException,
     ParseException,
     SizeLimitException,
+    ZeroSizeException,
 )
 from ..utils.media_files import generate_file_name
 from ..utils.transcode import write_mp4_with_aac_lc
 from .base import BaseDownloader
-from .common import defer_media
+from .common import defer_media, download_candidates
 
 
 class YtDlpVideoInfo(Struct):
@@ -194,7 +195,7 @@ class YtDlpDownloader(BaseDownloader):
             raw = await to_thread(ydl.extract_info, url, download=False)
         return dict(raw) if isinstance(raw, dict) else None
 
-    @defer_media()
+    @defer_media(fallback_errors=(DownloadError, ParseException))
     async def download(
         self,
         url: str,
@@ -204,7 +205,22 @@ class YtDlpDownloader(BaseDownloader):
         headers: dict[str, str] | None = None,
         format: str | None = None,
         node: bool = False,
+        backup_urls: tuple[str, ...] = (),
     ) -> Path:
+        """Download a page or media URL, trying backup URLs in order.
+
+        Args:
+            url: Preferred page or media URL.
+            file_name: Optional name for the cached file.
+            cookiefile: Path to a Netscape cookie file.
+            headers: Request header overrides.
+            format: yt-dlp format selector.
+            node: Enable the Node.js runtime.
+            backup_urls: Alternate URLs for the same media.
+
+        Returns:
+            Path to the downloaded video.
+        """
         download_format = format or "best"
         info = self.info_cache.get((url, download_format, node))
         if info is None:
@@ -219,11 +235,12 @@ class YtDlpDownloader(BaseDownloader):
             raise DurationLimitException
 
         video_path = self.temp_dir / (file_name or generate_file_name(url, ".mp4"))
-        if video_path.exists():
+        if video_path.is_file() and video_path.stat().st_size:
+            if video_path.stat().st_size > self.cfg.max_size:
+                raise SizeLimitException
             return video_path
 
         opts = {
-            "outtmpl": str(video_path),
             "merge_output_format": "mp4",
             # "format": f"bv[filesize<={info.duration // 10 + 10}M]+ba/b[filesize<={info.duration // 8 + 10}M]",
             # "format": "bv*[height<=720]+ba/b[height<=720]",
@@ -239,11 +256,10 @@ class YtDlpDownloader(BaseDownloader):
         if node:
             opts["js_runtimes"] = {"node": {}}
 
-        with self.client(opts) as ydl:
-            await to_thread(ydl.download, [url])
+        await self._write_video(url, video_path, opts)
         return video_path
 
-    @defer_media()
+    @defer_media(fallback_errors=(DownloadError, DownloadException))
     async def download_video_relaxed(
         self,
         url: str,
@@ -252,14 +268,16 @@ class YtDlpDownloader(BaseDownloader):
         headers: dict[str, str] | None = None,
         format: str | None = None,
         node: bool = False,
+        backup_urls: tuple[str, ...] = (),
     ) -> Path:
         file_stem = generate_file_name(url)
         video_path = self.temp_dir / f"{file_stem}.mp4"
-        if video_path.exists():
+        if video_path.is_file() and video_path.stat().st_size:
+            if video_path.stat().st_size > self.cfg.max_size:
+                raise SizeLimitException
             return video_path
 
         opts = {
-            "outtmpl": str(self.temp_dir / file_stem) + ".%(ext)s",
             "merge_output_format": "mp4",
             "format": format or None,
             "postprocessors": [
@@ -277,26 +295,47 @@ class YtDlpDownloader(BaseDownloader):
         if node:
             opts["js_runtimes"] = {"node": {}}
 
-        with self.client(opts) as ydl:
-            await to_thread(ydl.download, [url])
-        if video_path.exists():
-            return video_path
+        await self._write_video(url, video_path, opts)
+        return video_path
 
-        candidates = sorted(self.cfg.temp_dir.glob(f"{file_stem}*.mp4"))
-        if candidates:
-            return candidates[0]
-        raise DownloadException("yt-dlp 视频下载失败")
+    async def _write_video(
+        self, url: str, video_path: Path, options: dict[str, Any]
+    ) -> None:
+        with TemporaryDirectory(dir=self.temp_dir) as directory:
+            template = Path(directory) / "video.%(ext)s"
+            with self.client({**options, "outtmpl": str(template)}) as ydl:
+                worker = asyncio.create_task(to_thread(ydl.download, [url]))
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    await asyncio.gather(worker, return_exceptions=True)
+                    raise
+            downloaded = Path(directory) / "video.mp4"
+            if not downloaded.is_file():
+                raise DownloadException("yt-dlp video download did not produce an MP4")
+            size = downloaded.stat().st_size
+            if size == 0:
+                raise ZeroSizeException
+            if size > self.cfg.max_size:
+                raise SizeLimitException
+            downloaded.replace(video_path)
 
     @defer_media(direct_url=True)
     async def download_hls_video(
-        self, url: str, *, video_name: str, legacy_cache_name: str | None = None
+        self,
+        url: str,
+        *,
+        video_name: str,
+        legacy_cache_name: str | None = None,
+        backup_urls: tuple[str, ...] = (),
     ) -> Path:
         """Download an HLS media playlist and produce an MP4 for browser playback.
 
         Args:
             url: URL of the selected HLS media playlist.
             video_name: MP4 filename in the plugin cache.
-            legacy_cache_name: Filename of a previously cached transport stream.
+            legacy_cache_name: Filename of a previously cached primary transport stream.
+            backup_urls: Alternate playlists for the same video.
 
         Returns:
             Path to the complete MP4.
@@ -311,44 +350,51 @@ class YtDlpDownloader(BaseDownloader):
                 raise SizeLimitException
             return video_path
 
-        try:
-            with TemporaryDirectory(dir=self.cfg.temp_dir) as directory:
-                temp_dir = Path(directory)
-                source = (
-                    self.temp_dir / legacy_cache_name if legacy_cache_name else None
-                )
-                if source is None or not source.is_file():
-                    source = temp_dir / "video.ts"
-                    cancelled = Event()
-                    download = asyncio.create_task(
-                        to_thread(self._download_hls_stream, url, source, cancelled)
+        async def load_playlist(candidate: str) -> Path:
+            try:
+                with TemporaryDirectory(dir=self.cfg.temp_dir) as directory:
+                    temp_dir = Path(directory)
+                    source = (
+                        self.temp_dir / legacy_cache_name
+                        if legacy_cache_name and candidate == url
+                        else None
                     )
-                    try:
-                        await asyncio.shield(download)
-                    except asyncio.CancelledError:
-                        cancelled.set()
-                        with suppress(DownloadException, OSError):
-                            await download
-                        raise
+                    if source is None or not source.is_file():
+                        source = temp_dir / "video.ts"
+                        cancelled = Event()
+                        download = asyncio.create_task(
+                            to_thread(
+                                self._download_hls_stream, candidate, source, cancelled
+                            )
+                        )
+                        try:
+                            await asyncio.shield(download)
+                        except asyncio.CancelledError:
+                            cancelled.set()
+                            with suppress(DownloadException, OSError):
+                                await download
+                            raise
 
-                if source.stat().st_size > self.cfg.max_size:
-                    raise SizeLimitException
-                output = temp_dir / "video.mp4"
-                try:
-                    await write_mp4_with_aac_lc(
-                        source, output, stream_maps=("0:v:0", "0:a:0?")
-                    )
-                except RuntimeError as exc:
-                    logger.warning(f"Could not remux HLS video: {exc}")
-                    raise DownloadException("HLS 视频封装失败") from exc
-                if output.stat().st_size > self.cfg.max_size:
-                    raise SizeLimitException
-                if not video_path.is_file():
-                    output.replace(video_path)
-        except OSError as exc:
-            logger.warning(f"Could not prepare HLS video {video_name}: {exc!r}")
-            raise DownloadException("HLS 视频下载失败") from exc
-        return video_path
+                    if source.stat().st_size > self.cfg.max_size:
+                        raise SizeLimitException
+                    output = temp_dir / "video.mp4"
+                    try:
+                        await write_mp4_with_aac_lc(
+                            source, output, stream_maps=("0:v:0", "0:a:0?")
+                        )
+                    except RuntimeError as exc:
+                        logger.warning(f"Could not remux HLS video: {exc}")
+                        raise DownloadException("HLS 视频封装失败") from exc
+                    if output.stat().st_size > self.cfg.max_size:
+                        raise SizeLimitException
+                    if not video_path.is_file():
+                        output.replace(video_path)
+            except OSError as exc:
+                logger.warning(f"Could not prepare HLS video {video_name}: {exc!r}")
+                raise DownloadException("HLS 视频下载失败") from exc
+            return video_path
+
+        return await download_candidates(url, backup_urls, load_playlist)
 
     def _download_hls_stream(self, url: str, path: Path, cancelled: Event) -> None:
         """Use yt-dlp's fragment downloader for an already selected playlist.
