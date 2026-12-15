@@ -261,7 +261,7 @@ async with self.session.get(url, headers=headers) as response:
 
 - 直链缓存由 `download_http()` 处理。显式提供 `file_name` 时使用指定名称，自动命名时依次采用可识别的 URL 后缀、文件头、响应 `Content-Type` 和 `default_suffix`。 [直链下载](core/downloaders/common.py) · [文件工具](core/utils/media_files.py)
 
-- 媒体直链需要浏览器指纹时，可使用 `CurlCffiDownloader`，并通过 `impersonate` 选择浏览器，默认值为 `"chrome"`。通过 MeTube 服务下载时，使用 `MetubeDownloader` 提交任务并取回文件。独立下载器都要注册 `close` 回调。 [curl_cffi 下载器](core/downloaders/curl_cffi.py) · [MeTube 下载器](core/downloaders/metube.py)
+- 需要使用 HTTPX 时，可从 `core.downloaders` 导入 `HttpxDownloader` 下载 HTTP(S) 直链。媒体直链需要浏览器指纹时，可使用 `CurlCffiDownloader`，并通过 `impersonate` 选择浏览器，默认值为 `"chrome"`。通过 MeTube 服务下载时，使用 `MetubeDownloader` 提交任务并取回文件。独立下载器都要注册 `close` 回调。 [HTTPX 下载器](core/downloaders/httpx.py) · [curl_cffi 下载器](core/downloaders/curl_cffi.py) · [MeTube 下载器](core/downloaders/metube.py)
 
 - 媒体组件的 `size` 记录解析阶段已知的文件大小，未知时为 `0`。下载完成后，可从 `MediaUpdate.size_bytes` 读取本地文件的实际大小。 [内容模型](core/models/content.py) · [加载结果](core/models/media.py)
 

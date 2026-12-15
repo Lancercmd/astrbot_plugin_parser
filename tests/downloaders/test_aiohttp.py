@@ -19,6 +19,7 @@ from aiohttp.test_utils import TestServer
 from data.plugins.astrbot_plugin_parser.core.downloaders import (
     AiohttpDownloader,
     CurlCffiDownloader,
+    HttpxDownloader,
 )
 from data.plugins.astrbot_plugin_parser.core.exception import (
     DownloadException,
@@ -169,7 +170,9 @@ async def test_stream_rotates_nodes_and_only_caches_complete_response(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("downloader_type", [AiohttpDownloader, CurlCffiDownloader])
+@pytest.mark.parametrize(
+    "downloader_type", [AiohttpDownloader, CurlCffiDownloader, HttpxDownloader]
+)
 @pytest.mark.parametrize("outcome", ["fits", "oversized", "missing"])
 async def test_oversized_response_falls_back_to_next_url(
     downloader_type, outcome, tmp_path, make_parser_config
@@ -286,7 +289,9 @@ async def test_dash_size_preflight(outcome, tmp_path, make_parser_config, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("downloader_type", [AiohttpDownloader, CurlCffiDownloader])
+@pytest.mark.parametrize(
+    "downloader_type", [AiohttpDownloader, CurlCffiDownloader, HttpxDownloader]
+)
 @pytest.mark.parametrize(
     ("resource", "body", "content_type", "default_suffix", "expected_suffix"),
     [
