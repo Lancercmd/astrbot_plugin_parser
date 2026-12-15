@@ -91,9 +91,14 @@ class HttpxDownloader(BaseDownloader):
     async def _download_once(
         self, url: str, path: Path, *, headers: dict[str, str]
     ) -> str | None:
+        try:
+            media_url = httpx.URL(url)
+        except httpx.InvalidURL as exc:
+            raise ContentUnavailableError("Invalid media URL") from exc
+
         async with (
             timeout(self.cfg.network.download_timeout),
-            self.client.stream("GET", url, headers=headers) as response,
+            self.client.stream("GET", media_url, headers=headers) as response,
         ):
             if response.status_code in {404, 410}:
                 raise ContentUnavailableError("Media URL is unavailable")

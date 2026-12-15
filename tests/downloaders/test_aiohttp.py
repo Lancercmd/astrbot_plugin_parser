@@ -218,6 +218,29 @@ async def test_oversized_response_falls_back_to_next_url(
 
 
 @pytest.mark.asyncio
+async def test_httpx_invalid_url_falls_back_to_backup(make_parser_config):
+    async def respond(request):
+        return web.Response(body=b"media")
+
+    app = web.Application()
+    app.router.add_get("/backup.mp4", respond)
+    downloader = HttpxDownloader(make_parser_config("bilibili"))
+    invalid_url = "https://media.example.invalid:bad/video.mp4"
+
+    async with TestServer(app) as server:
+        try:
+            media = downloader.download(
+                invalid_url, backup_urls=(str(server.make_url("/backup.mp4")),)
+            )
+            assert (await media.get_path()).read_bytes() == b"media"
+
+            with pytest.raises(DownloadException):
+                await downloader.download(invalid_url, file_name="failed.mp4")
+        finally:
+            await downloader.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome", ["oversize", "missing-primary", "smaller-video", "smaller-audio"]
 )
