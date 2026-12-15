@@ -19,6 +19,7 @@ from aiohttp.test_utils import TestServer
 from data.plugins.astrbot_plugin_parser.core.downloaders import (
     AiohttpDownloader,
     CurlCffiDownloader,
+    HttpxDownloader,
 )
 from data.plugins.astrbot_plugin_parser.core.exception import (
     DownloadException,
@@ -169,7 +170,9 @@ async def test_stream_rotates_nodes_and_only_caches_complete_response(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("downloader_type", [AiohttpDownloader, CurlCffiDownloader])
+@pytest.mark.parametrize(
+    "downloader_type", [AiohttpDownloader, CurlCffiDownloader, HttpxDownloader]
+)
 @pytest.mark.parametrize("outcome", ["fits", "oversized", "missing"])
 async def test_oversized_response_falls_back_to_next_url(
     downloader_type, outcome, tmp_path, make_parser_config
@@ -210,6 +213,29 @@ async def test_oversized_response_falls_back_to_next_url(
                     await media.get_path()
                 assert not list(tmp_path.iterdir())
             assert requested == ["/primary", "/backup"]
+        finally:
+            await downloader.close()
+
+
+@pytest.mark.asyncio
+async def test_httpx_invalid_url_falls_back_to_backup(make_parser_config):
+    async def respond(request):
+        return web.Response(body=b"media")
+
+    app = web.Application()
+    app.router.add_get("/backup.mp4", respond)
+    downloader = HttpxDownloader(make_parser_config("bilibili"))
+    invalid_url = "https://media.example.invalid:bad/video.mp4"
+
+    async with TestServer(app) as server:
+        try:
+            media = downloader.download(
+                invalid_url, backup_urls=(str(server.make_url("/backup.mp4")),)
+            )
+            assert (await media.get_path()).read_bytes() == b"media"
+
+            with pytest.raises(DownloadException):
+                await downloader.download(invalid_url, file_name="failed.mp4")
         finally:
             await downloader.close()
 
@@ -286,7 +312,9 @@ async def test_dash_size_preflight(outcome, tmp_path, make_parser_config, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("downloader_type", [AiohttpDownloader, CurlCffiDownloader])
+@pytest.mark.parametrize(
+    "downloader_type", [AiohttpDownloader, CurlCffiDownloader, HttpxDownloader]
+)
 @pytest.mark.parametrize(
     ("resource", "body", "content_type", "default_suffix", "expected_suffix"),
     [
