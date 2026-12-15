@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops
 
 from data.plugins.astrbot_plugin_parser.core.models import (
     Author,
@@ -89,6 +89,76 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
         assert pixels.rfind(bytes(renderer.COMMENT_HEART_COLOR)) > pixels.find(
             bytes(picture_color)
         )
+
+
+@pytest.mark.asyncio
+async def test_comment_pictures_keep_aspect_ratio_and_wrap_in_narrow_reply(
+    make_parser_config,
+    plugin_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    config = make_parser_config("bilibili")
+    config.font_path = plugin_dir / "resources" / "HYSongYunLangHeiW-1.ttf"
+    config.video_button_path = plugin_dir / "resources" / "media_button.png"
+    config.logo_dir = plugin_dir / "views" / "parser" / "logos"
+    renderer = ParserService(config).renderer
+    renderer.load_resources()
+    monkeypatch.setattr(renderer, "DEFAULT_CARD_WIDTH", renderer.MIN_CARD_WIDTH)
+    heart_color = (180, 32, 172)
+    monkeypatch.setattr(renderer, "COMMENT_HEART_COLOR", heart_color)
+
+    colors = [(107, 45, 180), (25, 120, 190), (35, 150, 110), (200, 125, 35)]
+    top_mark, bottom_mark = (240, 30, 90), (45, 75, 225)
+    sources = []
+    for index, (size, color) in enumerate(
+        zip([(640, 360), (320, 180), (160, 1280), (70, 40)], colors, strict=True)
+    ):
+        picture_path = tmp_path / f"picture-{index}.png"
+        with Image.new("RGB", size, color) as picture:
+            if size == (160, 1280):
+                picture.paste(top_mark, (40, 0, 120, 160))
+                picture.paste(bottom_mark, (40, 1120, 120, 1280))
+            picture.save(picture_path)
+        sources.append(MediaSource.from_path(picture_path))
+
+    result = ParseResult(
+        Platform("bilibili", "Bilibili"),
+        comments=[
+            Comment(
+                "Alice",
+                "",
+                pictures=(sources[0],),
+                replies=(
+                    Comment("Bob", "", pictures=tuple(sources[1:]), like_count=5),
+                ),
+            )
+        ],
+    )
+    path = await renderer.render_card(result)
+    assert path is not None
+    with Image.open(path) as card:
+        boxes = []
+        for color in (*colors, heart_color):
+            difference = ImageChops.difference(card, Image.new("RGB", card.size, color))
+            red, green, blue = difference.split()
+            channels = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+            mask = channels.point(lambda value: 0 if value else 255)
+            box = mask.getbbox()
+            assert box is not None
+            boxes.append(box)
+
+        single, wide, tall, small, heart = boxes
+        assert [
+            (right - left, bottom - top) for left, top, right, bottom in boxes[:4]
+        ] == [(240, 135), (144, 81), (16, 128), (70, 40)]
+        assert single[0] < wide[0] and single[3] < wide[1]
+        assert tall[0] == wide[2] + 8 and tall[1] == wide[1]
+        tall_center = (tall[0] + tall[2]) // 2
+        assert card.getpixel((tall_center, tall[1] + 5)) == top_mark
+        assert card.getpixel((tall_center, tall[3] - 6)) == bottom_mark
+        assert small[0] == wide[0] and small[1] == tall[3] + 8
+        assert small[3] < heart[1] < heart[3] <= card.height
 
 
 @pytest.mark.asyncio

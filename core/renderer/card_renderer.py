@@ -179,7 +179,8 @@ class CommentRow:
     likes: str
     likes_offset: int
     avatar: PILImage | None
-    pictures: list[PILImage]
+    pictures: list[tuple[int, int, PILImage]]
+    pictures_height: int
     details: list[str]
     pinned: bool
     is_reply: bool
@@ -268,7 +269,8 @@ class Renderer:
     COMMENT_REPLY_INDENT = 48
     COMMENT_REPLY_SPACING = 12
     COMMENT_REPLY_LIMIT = 2
-    COMMENT_PICTURE_SIZE = 104
+    COMMENT_SINGLE_PICTURE_SIZE = (240, 180)
+    COMMENT_MULTI_PICTURE_SIZE = (144, 128)
     COMMENT_PICTURE_LIMIT = 3
     COMMENT_PICTURE_GAP = 8
     COMMENT_MEDIA_TIMEOUT = 3
@@ -625,6 +627,7 @@ class Renderer:
             - self.COMMENT_AVATAR_GAP
         )
         fonts = self.fontset
+        sticker_size = fonts.text_font.pixel_size
         meta_font = fonts.comment_meta_font.font
         height = 2 * self.COMMENTS_PADDING + fonts.comment_author_font.line_height
         height += (
@@ -644,18 +647,41 @@ class Renderer:
                 )
                 height += self.COMMENT_REPLY_SPACING
             author = self._fit_comment_author(comment.author, row_width)
-            pictures = [
-                image
+            picture_paths = [
+                path
                 for source in comment.pictures[: self.COMMENT_PICTURE_LIMIT]
-                if (image := self._load_comment_image(paths.get(source))) is not None
+                if (path := paths.get(source)) is not None
             ]
+            picture_width, picture_height = (
+                self.COMMENT_SINGLE_PICTURE_SIZE
+                if len(picture_paths) == 1
+                else self.COMMENT_MULTI_PICTURE_SIZE
+            )
+            picture_size = (min(picture_width, row_width), picture_height)
+            pictures: list[tuple[int, int, PILImage]] = []
+            picture_x = picture_y = line_height = 0
+            for path in picture_paths:
+                picture = self._load_comment_image(path, picture_size)
+                if picture is None:
+                    continue
+                if picture_x + picture.width > row_width:
+                    picture_x = 0
+                    picture_y += line_height + self.COMMENT_PICTURE_GAP
+                    line_height = 0
+                pictures.append((picture_x, picture_y, picture))
+                picture_x += picture.width + self.COMMENT_PICTURE_GAP
+                line_height = max(line_height, picture.height)
+            pictures_height = picture_y + line_height
+
             stickers = {
                 part: image
                 for part in comment.body
                 if isinstance(part, StickerContent)
                 if (
                     image := self._load_comment_image(
-                        paths.get(part.source), sticker=True
+                        paths.get(part.source),
+                        (sticker_size, sticker_size),
+                        allow_upscale=True,
                     )
                 )
                 is not None
@@ -716,7 +742,7 @@ class Renderer:
             text_height = fonts.comment_author_font.line_height
             for block_height in (
                 len(body) * fonts.text_font.line_height,
-                self.COMMENT_PICTURE_SIZE if pictures else 0,
+                pictures_height,
                 len(details) * fonts.comment_meta_font.line_height,
             ):
                 if block_height:
@@ -734,6 +760,7 @@ class Renderer:
                     if comment.avatar is not None
                     else None,
                     pictures,
+                    pictures_height,
                     details,
                     comment.pinned,
                     is_reply,
@@ -751,23 +778,16 @@ class Renderer:
 
     @suppress_exception
     def _load_comment_image(
-        self, path: Path | None, *, sticker: bool = False
+        self, path: Path | None, size: tuple[int, int], *, allow_upscale: bool = False
     ) -> PILImage | None:
         if path is None:
             return None
         with Image.open(path) as image:
-            if sticker:
-                size = self.fontset.text_font.pixel_size
-                return ImageOps.contain(
-                    image.convert("RGBA"),
-                    (size, size),
-                    Image.Resampling.LANCZOS,
-                )
-            return ImageOps.fit(
-                image.convert("RGBA"),
-                (self.COMMENT_PICTURE_SIZE, self.COMMENT_PICTURE_SIZE),
-                Image.Resampling.LANCZOS,
-            )
+            rgba = image.convert("RGBA")
+            if allow_upscale:
+                return ImageOps.contain(rgba, size, Image.Resampling.LANCZOS)
+            rgba.thumbnail(size, Image.Resampling.LANCZOS)
+            return rgba
 
     def _layout_comment_body(
         self,
@@ -1413,12 +1433,11 @@ class Renderer:
                     body_y += fonts.text_font.line_height
             if row.pictures:
                 body_y += self.COMMENTS_LINE_GAP
-                for picture_index, picture in enumerate(row.pictures):
-                    picture_x = text_x + picture_index * (
-                        self.COMMENT_PICTURE_SIZE + self.COMMENT_PICTURE_GAP
+                for offset_x, offset_y, picture in row.pictures:
+                    ctx.image.paste(
+                        picture, (text_x + offset_x, body_y + offset_y), picture
                     )
-                    ctx.image.paste(picture, (picture_x, body_y), picture)
-                body_y += self.COMMENT_PICTURE_SIZE
+                body_y += row.pictures_height
             if row.details:
                 footer_y = body_y + self.COMMENTS_LINE_GAP
                 footer_x = text_x
