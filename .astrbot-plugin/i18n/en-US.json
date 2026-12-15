@@ -69,7 +69,7 @@
       },
       "loginStates": {
         "verification_required": "Complete the additional verification in the platform's official app or website, then try again.",
-        "browser_cookie_required": "Return to Platform management and configure a Cookie from the platform's website. Xiaohongshu uses a1 and Zhihu uses x-du-bid.",
+        "browser_cookie_required": "Return to Platform management and configure a Cookie from the platform's website.",
         "starting": "Generating QR code…",
         "qr_ready": "Scan with the platform app.",
         "scanned": "Scanned. Confirm in the app.",

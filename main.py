@@ -322,7 +322,7 @@ class ParserPlugin(Star):
             LoginStatus.FAILED: "登录失败，请重新发起登录",
             LoginStatus.CREDENTIALS_REJECTED: "已确认扫码，但平台未接受这次登录的凭证",
             LoginStatus.VERIFICATION_REQUIRED: "平台要求额外验证，请在官方应用或网页完成验证后重新登录",
-            LoginStatus.BROWSER_COOKIE_REQUIRED: "平台要求官网浏览器签发的标识。请在插件设置中补充 Cookie 后重试，小红书需要 a1，知乎需要 x-du-bid",
+            LoginStatus.BROWSER_COOKIE_REQUIRED: "平台要求官网浏览器签发的标识。请在插件设置中补充 Cookie 后重试",
             LoginStatus.SAVE_FAILED: "平台已确认登录，但保存凭据失败",
             LoginStatus.BUSY: "此平台已有登录流程",
         }

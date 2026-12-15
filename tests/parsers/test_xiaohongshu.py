@@ -166,6 +166,7 @@ async def test_live_photo_pairs_clip_and_still_in_gallery(
         "imageList": [
             {
                 still_key: photo,
+                "fileId": "sample-file-id",
                 "livePhoto": True,
                 "stream": {
                     "h264": [
@@ -186,9 +187,9 @@ async def test_live_photo_pairs_clip_and_still_in_gallery(
         state = {"note": {"noteDetailMap": {note_id: {"note": note}}}}
     html = f"<script>window.__INITIAL_STATE__={json.dumps(state)}</script>"
     http.get.side_effect = (
-        [response(html="<html></html>"), response(html=html)]
+        [response(html=html)]
         if discovery
-        else [response(html=html)]
+        else [response(html="<html></html>"), response(html=html)]
     )
     url = DISCOVERY_URL if discovery else EXPLORE.url
     result = await parser.parse(*parser.search_url(url))
@@ -200,28 +201,34 @@ async def test_live_photo_pairs_clip_and_still_in_gallery(
     assert download_calls(downloader, ".mp4")[-1].kwargs["backup_urls"] == (
         "https://sns-video-qc.xhscdn.com/mirror.mp4",
     )
-    assert [call.args[0] for call in download_calls(downloader, ".jpg")] == [
-        photo,
-        f"{photo}-still",
+    assert download_calls(downloader, ".jpg") == [
+        call(
+            "https://ci.xiaohongshu.com/sample-file-id?imageView2/2/w/2160/format/jpg",
+            backup_urls=(photo,),
+            default_suffix=".jpg",
+        ),
+        call(f"{photo}-still", backup_urls=(), default_suffix=".jpg"),
     ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kind", "codec_options", "expected", "discovery"),
+    ("kind", "codec_options", "expected", "discovery", "original"),
     [
-        ("normal", {}, None, False),
-        ("video", {}, "h264", False),
-        ("video", {"video_codec_list": ["HEV", "AVC"]}, "h265", True),
-        ("video", {"video_codec_list": ["HEV", "AVC"]}, "h264", False),
+        ("normal", {}, None, False, False),
+        ("video", {}, "h264", False, False),
+        ("video", {"video_codec_list": ["HEV", "AVC"]}, "h265", True, False),
+        ("video", {"video_codec_list": ["HEV", "AVC"]}, "h264", False, False),
+        ("video", {}, "h264", True, True),
     ],
-    ids=["image", "default-avc", "discovery-hev", "hev-unavailable"],
+    ids=["image", "default-avc", "discovery-hev", "hev-unavailable", "original-video"],
 )
 async def test_note_uses_selected_stream_in_webui_and_chat(
     kind,
     codec_options,
     expected,
     discovery,
+    original,
     make_parser,
     http,
     response,
@@ -256,15 +263,17 @@ async def test_note_uses_selected_stream_in_webui_and_chat(
         "imageList": [{"urlDefault": cover, "width": 800, "height": 600}],
         "video": {"media": {"stream": streams}},
     }
+    if original:
+        note["video"]["consumer"] = {"originVideoKey": "video/original.mp4"}
     responses = []
     if discovery:
         note["user"] = {"nickName": "Alice", "avatar": ""}
         note["imageList"] = [{"url": cover}]
         note.update(time=1700000000123, lastUpdateTime=1700000000123)
         state = {"noteData": {"data": {"noteData": note}}}
-        responses.append(response(html="<html></html>"))
     else:
         state = {"note": {"noteDetailMap": {note_id: {"note": note}}}}
+        responses.append(response(html="<html></html>"))
     responses.append(
         response(html=f"<script>window.__INITIAL_STATE__={json.dumps(state)}</script>")
     )
@@ -273,20 +282,31 @@ async def test_note_uses_selected_stream_in_webui_and_chat(
 
     result = await parser.parse(*parser.search_url(url))
 
-    assert result.url == url
+    assert result.url
+    assert urlsplit(result.url).path == urlsplit(url).path
     assert result.title == "Sample note"
     assert result.text == "Note body"
     assert result.author and result.author.name == "Alice"
     assert download_calls(downloader, ".jpg")[-1].args == (cover,)
     if kind == "video":
         (video,) = result.video_contents
-        assert video.dimensions == (1280, 720)
-        assert video.size == 123456
+        assert video.dimensions == (None if original else (1280, 720))
+        assert video.size == (0 if original else 123456)
         assert not result.img_contents
         assert await video.get_path() == video_path
-        assert download_calls(downloader, ".mp4") == [
-            call(f"https://cdn.example/{expected}.mp4", default_suffix=".mp4")
-        ]
+        stream_url = f"https://cdn.example/{expected}.mp4"
+        (download,) = download_calls(downloader, ".mp4")
+        if original:
+            assert download.args == (
+                "https://sns-video-hw.xhscdn.com/video/original.mp4",
+            )
+            assert download.kwargs["backup_urls"] == (
+                "https://sns-video-bd.xhscdn.com/video/original.mp4",
+                stream_url,
+            )
+        else:
+            assert download.args == (stream_url,)
+            assert download.kwargs["backup_urls"] == ()
 
         parser.cfg._plugin_name = "astrbot_plugin_parser"
         parser.cfg.result_ttl = 60
@@ -331,6 +351,7 @@ async def test_short_link_redirects_to_discovery_when_explore_has_no_note(
     }
     http.get.side_effect = [
         response(status=302, headers={"Location": DISCOVERY_URL}),
+        response(html="<html></html>"),
         response(html="<script>window.__INITIAL_STATE__={}</script>"),
         response(html=f"<script>window.__INITIAL_STATE__={json.dumps(state)}</script>"),
     ]
@@ -346,6 +367,11 @@ async def test_short_link_redirects_to_discovery_when_explore_has_no_note(
     assert download_calls(downloader, ".jpg")[-1].args == (image,)
     assert http.get.call_args_list == [
         call(short_url, headers=parser.ios_headers, allow_redirects=False, proxy=None),
+        call(
+            DISCOVERY_URL.replace("xsec_source=app_share", "xsec_source=pc_share"),
+            headers=parser.SHARE_HEADERS,
+            allow_redirects=True,
+        ),
         call(EXPLORE.url, headers=parser.headers, allow_redirects=True),
         call(DISCOVERY_URL, headers=parser.ios_headers, allow_redirects=True),
     ]
@@ -358,6 +384,7 @@ async def test_note_raises_parse_error_when_both_pages_lack_content(
     parser = make_parser(XiaohongshuParser)
     http.get.side_effect = [
         response(html="<html>Unavailable</html>"),
+        response(html="<html>Unavailable</html>"),
         response(html="<script>window.__INITIAL_STATE__={}</script>"),
     ]
 
@@ -365,6 +392,7 @@ async def test_note_raises_parse_error_when_both_pages_lack_content(
         await parser.parse(*parser.search_url(EXPLORE.url))
 
     assert [request.args[0] for request in http.get.call_args_list] == [
+        DISCOVERY_URL.replace("xsec_source=app_share", "xsec_source=pc_share"),
         EXPLORE.url,
         DISCOVERY_URL,
     ]
