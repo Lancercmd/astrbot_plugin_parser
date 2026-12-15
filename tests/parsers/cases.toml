@@ -305,8 +305,14 @@ desc = "植物大战僵尸吧公开帖子《轨道读本提要 V3.0》。"
 url = "https://tieba.baidu.com/p/5288403187"
 
 [wechat_article.public_article]
-desc = "微信公众号技术文章，讲解 DeepSeek-R1 使用的 GRPO 强化学习算法。"
+desc = "微信公众号图文测试贴"
 url = "https://mp.weixin.qq.com/s/rG9cRYqHIwTc7-bR2qCIEg"
+
+[wechat_article.picture_post]
+desc = "微信公众号图片帖，从页面内嵌数据提取文字和图片。"
+url = "https://mp.weixin.qq.com/s/wl3j1pV0hb9GR6K-dYCOPQ"
+live = true
+media = "img"
 
 [bilibili.bangumi_episode]
 desc = "B 站番剧分集介绍。"

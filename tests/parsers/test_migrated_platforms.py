@@ -37,7 +37,7 @@ from data.plugins.astrbot_plugin_parser.core.parsers import (
 )
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.core.utils.share import extract_qqchannel_card
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
 
 
 @pytest.mark.asyncio
@@ -418,6 +418,62 @@ async def test_wechat_article_cover_and_publish_time(
     assert header.text == "Article\n发布时间：2023-11-14 22:13:20"
     assert group.contents[1:] == result.contents
     http.get.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_wechat_picture_post_reads_caption_and_gallery_in_order(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(WeChatArticleParser)
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
+        url, AsyncMock()
+    )
+    http.get.side_effect = [
+        body_response(
+            r"""
+            <meta property="og:title" content="Gallery">
+            <meta property="og:image" content="https://mmbiz.qpic.cn/preview">
+            <body class="page_share_common page_share_img">
+            <div id="img_list"></div><div id="js_base_container"></div>
+            <script>
+            window.cgiDataNew = {
+                nick_name: 'Publisher',
+                content_noencode: 'First line\nIt\'s sunny &amp; warm. };',
+                create_timestamp: '1700000000' * 1,
+                picture_page_info_list: [
+                    {
+                        cdn_url: 'https://mmbiz.qpic.cn/first?x=1&amp;y=2',
+                        width: '1320' * 1,
+                        share_cover: {cdn_url: 'https://mmbiz.qpic.cn/thumbnail'},
+                    },
+                    {cdn_url: 'https://example.invalid/external'},
+                    {cdn_url: '//mmbiz.qpic.cn/second'},
+                ],
+            };
+            window.picture_page_info_list = window.cgiDataNew.picture_page_info_list;
+            </script>
+            </body>
+            """
+        ),
+    ]
+    url = CASES["wechat_article"]["picture_post"].url
+    result = await parser.parse(*parser.search_url(url))
+
+    assert result.title == "Gallery"
+    assert result.author and result.author.name == "Publisher"
+    assert result.timestamp == 1700000000
+    assert result.text == "First line\nIt's sunny & warm. };"
+    assert [image.url for image in result.img_contents] == [
+        "https://mmbiz.qpic.cn/first?x=1&y=2",
+        "https://mmbiz.qpic.cn/second",
+    ]
+    group = result.send_groups[0]
+    assert group.contents[1:] == result.contents
+    assert [type(item) for item in result.contents] == [
+        ImageContent,
+        ImageContent,
+        TextContent,
+    ]
 
 
 @pytest.mark.asyncio

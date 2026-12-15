@@ -1,11 +1,12 @@
-"""Parse public WeChat Official Account articles."""
+"""Parse public WeChat Official Account articles and picture posts."""
 
 from datetime import datetime
 from html import unescape
-from re import Match, search
+from re import Match, fullmatch, search, sub
 from typing import ClassVar
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import json5
 from bs4 import BeautifulSoup
 from bs4.element import Comment, NavigableString, Tag
 
@@ -85,21 +86,7 @@ class WeChatArticleParser(BaseParser):
             body = await read_page_body(response)
             return body.decode(response.charset or "utf-8", errors="replace")
 
-    @handle(
-        "mp.weixin.qq.com/s",
-        r"(?<![\w.@/-])https?://mp\.weixin\.qq\.com/s"
-        r"""(?:/[A-Za-z0-9_-]+(?:\?[^\s<>"'，。！？]*)?|\?[^\s<>"'，。！？]+)""",
-    )
-    async def _parse_article(self, searched: Match[str]) -> ParseResult:
-        url = "https://" + searched.group(0).split("://", 1)[1]
-        parsed = urlsplit(url)
-        if parsed.path == "/s" and "__biz" not in parse_qs(parsed.query):
-            raise ContentUnavailableError("公众号文章链接缺少文章标识")
-        html = await self._fetch_article_html(url)
-        page = BeautifulSoup(html, "html.parser")
-        body = page.select_one("#js_content")
-        if body is None:
-            raise ContentUnavailableError("微信公众号文章正文不可访问")
+    def _article_contents(self, body: Tag, url: str) -> list[Content]:
         for node in body.select("script, style, noscript"):
             node.decompose()
         contents: list[Content] = []
@@ -135,28 +122,117 @@ class WeChatArticleParser(BaseParser):
                 text_parts.append("\n")
         if text := "".join(text_parts).strip():
             contents.append(TextContent(text))
-        if not contents:
-            raise ContentUnavailableError("微信公众号文章正文为空")
+        return contents
+
+    def _picture_post_data(self, page: BeautifulSoup) -> dict[str, object]:
+        if page.select_one("body.page_share_img") is None:
+            raise ContentUnavailableError("微信公众号文章正文不可访问")
+
+        # Quoted strings can contain the same characters as the assignment terminator.
+        quoted = r"'(?:[^'\\]|\\[\s\S])*'" r'|"(?:[^"\\]|\\[\s\S])*"'
+        for script in page.find_all("script"):
+            source = script.string or ""
+            if "window.cgiDataNew" not in source:
+                continue
+            match = search(
+                rf"""\bwindow\.cgiDataNew\s*=\s*(\{{(?:{quoted}|[^'";])*?\}})\s*;""",
+                source,
+            )
+            if match is None:
+                continue
+            # WeChat writes some numeric values as quoted strings multiplied by one.
+            data = sub(rf"({quoted})(?:\s*\*\s*1\b)?", r"\1", match[1])
+            try:
+                picture_post = json5.loads(data)
+            except (ValueError, RecursionError) as exc:
+                raise ContentUnavailableError("微信公众号图片帖数据无效") from exc
+            if isinstance(picture_post, dict):
+                return picture_post
+        raise ContentUnavailableError("微信公众号图片帖数据不可访问")
+
+    @handle(
+        "mp.weixin.qq.com/s",
+        r"(?<![\w.@/-])https?://mp\.weixin\.qq\.com/s"
+        r"""(?:/[A-Za-z0-9_-]+(?:\?[^\s<>"'，。！？]*)?|\?[^\s<>"'，。！？]+)""",
+    )
+    async def _parse_article(self, searched: Match[str]) -> ParseResult:
+        url = "https://" + searched.group(0).split("://", 1)[1]
+        parsed = urlsplit(url)
+        if parsed.path == "/s" and "__biz" not in parse_qs(parsed.query):
+            raise ContentUnavailableError("公众号文章链接缺少文章标识")
+        html = await self._fetch_article_html(url)
+        page = BeautifulSoup(html, "html.parser")
+        body = page.select_one("#js_content")
         title = page.select_one("#activity-name")
         meta_title = page.find("meta", property="og:title")
         fallback = meta_title.get("content") if meta_title else None
         author = page.select_one("#js_name")
-        title_text = (
-            title.get_text(strip=True) if title else str(fallback or "微信公众号文章")
-        )
-        scripts = "\n".join(script.string or "" for script in page.find_all("script"))
-        published = search(
-            r"""\bvar\s+ct\s*=\s*(?P<quote>["']?)(?P<seconds>[0-9]{1,10})"""
-            r"""(?P=quote)(?=\s*(?:;|$))""",
-            scripts,
-        )
-        timestamp = int(published["seconds"]) if published else 0
+        title_text = title.get_text(strip=True) if title else str(fallback or "")
+        author_name = author.get_text(strip=True) if author else None
+        if body is None:
+            picture_post = self._picture_post_data(page)
+            contents: list[Content] = []
+            pictures = picture_post.get("picture_page_info_list")
+            if isinstance(pictures, list):
+                for picture in pictures:
+                    source = (
+                        picture.get("cdn_url") if isinstance(picture, dict) else None
+                    )
+                    if not isinstance(source, str):
+                        continue
+                    image_url = unescape(source).strip()
+                    if image_url.startswith(("//", "http://")):
+                        image_url = "https:" + image_url.removeprefix("http:")
+                    if not is_trusted_https_url(image_url, self.IMAGE_DOMAINS):
+                        continue
+                    contents.append(
+                        ImageContent(
+                            self.downloader.download(
+                                image_url,
+                                default_suffix=".jpg",
+                                headers={"Referer": url},
+                            )
+                        )
+                    )
+            if not contents:
+                raise ContentUnavailableError("微信公众号图片帖没有可访问的图片")
+            if isinstance(caption := picture_post.get("content_noencode"), str):
+                if caption := unescape(caption).strip():
+                    contents.append(TextContent(caption))
+            if not title_text and isinstance(
+                post_title := picture_post.get("title"), str
+            ):
+                title_text = unescape(post_title).strip()
+            if not author_name and isinstance(
+                nickname := picture_post.get("nick_name"), str
+            ):
+                author_name = unescape(nickname).strip()
+            seconds = str(picture_post.get("create_timestamp", ""))
+            timestamp = int(seconds) if fullmatch(r"[0-9]{1,10}", seconds) else 0
+        else:
+            contents = self._article_contents(body, url)
+            if not contents:
+                raise ContentUnavailableError("微信公众号文章正文为空")
+            scripts = "\n".join(
+                script.string or "" for script in page.find_all("script")
+            )
+            published = search(
+                r"""\bvar\s+ct\s*=\s*(?P<quote>["']?)(?P<seconds>[0-9]{1,10})"""
+                r"""(?P=quote)(?=\s*(?:;|$))""",
+                scripts,
+            )
+            timestamp = int(published["seconds"]) if published else 0
+
+        title_text = title_text or "微信公众号文章"
         header = title_text
         if timestamp:
             published_at = datetime.fromtimestamp(timestamp, self.cfg.timezone)
             header += f"\n发布时间：{published_at:%Y-%m-%d %H:%M:%S}"
 
-        if getattr(self.cfg.parser.wechat_article, "show_cover", None) is not False:
+        if (
+            body is not None
+            and getattr(self.cfg.parser.wechat_article, "show_cover", None) is not False
+        ):
             meta_cover = page.select_one('meta[property="og:image"]')
             script_cover = search(
                 r"""\bvar\s+msg_cdn_url\s*=\s*(["'])(.*?)\1""", scripts
@@ -191,7 +267,7 @@ class WeChatArticleParser(BaseParser):
         return self.result(
             url=url,
             title=title_text,
-            author=Author(author.get_text(strip=True)) if author else None,
+            author=Author(author_name) if author_name is not None else None,
             timestamp=timestamp or None,
             text="\n".join(
                 item.text for item in contents if isinstance(item, TextContent)
