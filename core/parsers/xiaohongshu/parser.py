@@ -104,9 +104,7 @@ class XiaohongshuParser(BaseParser):
         explore_url = f"{self.BASE_URL}/explore/{query}"
         discovery_url = f"{self.BASE_URL}/discovery/item/{query}"
 
-        if (self.cfg.rules.max_comments or 0) > 0 and (
-            tokens := parse_qs(urlsplit(explore_url).query).get("xsec_token")
-        ):
+        if tokens := parse_qs(urlsplit(explore_url).query).get("xsec_token"):
             share_query = urlencode(
                 {"xsec_token": tokens[0], "xsec_source": "pc_share"}
             )
@@ -181,7 +179,9 @@ class XiaohongshuParser(BaseParser):
             contents.append(
                 VideoContent(
                     self.downloader.download(
-                        video_format.masterUrl, default_suffix=".mp4"
+                        video_format.masterUrl,
+                        backup_urls=tuple(video_format.backupUrls or ()),
+                        default_suffix=".mp4",
                     ),
                     cover=self.downloader.download(cover_url, default_suffix=".jpg")
                     if cover_url
@@ -276,7 +276,10 @@ class XiaohongshuParser(BaseParser):
 
             @property
             def image_urls(self) -> list[str]:
-                return [item.urlSizeLarge or item.still_url for item in self.imagesList]
+                return [
+                    item.original_url or item.urlSizeLarge or item.still_url
+                    for item in self.imagesList
+                ]
 
         note_data = convert(raw_note, type=NoteData)
 
@@ -296,7 +299,9 @@ class XiaohongshuParser(BaseParser):
             contents.append(
                 VideoContent(
                     self.downloader.download(
-                        video_format.masterUrl, default_suffix=".mp4"
+                        video_format.masterUrl,
+                        backup_urls=tuple(video_format.backupUrls or ()),
+                        default_suffix=".mp4",
                     ),
                     cover=self.downloader.download(cover_url, default_suffix=".jpg")
                     if cover_url
@@ -468,14 +473,19 @@ class XiaohongshuParser(BaseParser):
         """Pair live clips with stills and retain the original gallery order."""
         contents: list[Content] = []
         for image in images:
-            preview = (
-                ImageContent(
-                    self.downloader.download(image.still_url, default_suffix=".jpg"),
+            preview = None
+            if still_url := image.still_url:
+                page_url = image.page_url
+                preview = ImageContent(
+                    self.downloader.download(
+                        still_url,
+                        backup_urls=(page_url,)
+                        if page_url and page_url != still_url
+                        else (),
+                        default_suffix=".jpg",
+                    ),
                     dimensions=image.dimensions,
                 )
-                if image.still_url
-                else None
-            )
             if image.livePhoto and image.stream:
                 urls = tuple(
                     dict.fromkeys(
@@ -544,12 +554,20 @@ class NoteImage(Struct):
 
     @property
     def still_url(self) -> str:
-        """Return the still provided by the page or derived from its file ID."""
-        if url := self.urlDefault or self.url or self.urlSizeLarge:
-            return url
+        """Prefer the original still derived from its file ID."""
+        return self.original_url or self.page_url
+
+    @property
+    def original_url(self) -> str:
+        """Return the direct image URL when a valid file ID is available."""
         if self.fileId and re.fullmatch(r"[A-Za-z0-9_/-]+", self.fileId):
             return f"https://ci.xiaohongshu.com/{self.fileId}?imageView2/2/w/2160/format/jpg"
         return ""
+
+    @property
+    def page_url(self) -> str:
+        """Return the best image URL supplied directly by the page."""
+        return self.urlDefault or self.url or self.urlSizeLarge or ""
 
     @property
     def dimensions(self) -> tuple[int, int] | None:
@@ -563,11 +581,16 @@ class Media(Struct):
     stream: Stream
 
 
+class VideoConsumer(Struct):
+    originVideoKey: str | None = None
+
+
 class Video(Struct):
-    media: Media
+    media: Media | None = None
+    consumer: VideoConsumer | None = None
 
     def select_format(self, codecs: tuple[str, ...]) -> VideoFormat | None:
-        """Select the first stream with a URL in codec preference order.
+        """Prefer the original video with the selected playback stream as fallback.
 
         Args:
             codecs: Stream keys in descending order of preference.
@@ -575,8 +598,24 @@ class Video(Struct):
         Returns:
             The first usable format, or None when no stream has a URL.
         """
-        for codec in codecs:
-            for stream in getattr(self.media.stream, codec) or ():
-                if stream.masterUrl:
-                    return stream
-        return None
+        selected_stream = None
+        if self.media:
+            selected_stream = next(
+                (
+                    stream
+                    for codec in codecs
+                    for stream in getattr(self.media.stream, codec) or ()
+                    if stream.masterUrl
+                ),
+                None,
+            )
+        key = self.consumer.originVideoKey if self.consumer else None
+        if not key or not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*", key):
+            return selected_stream
+        backup_urls = [f"https://sns-video-bd.xhscdn.com/{key}"]
+        if selected_stream and selected_stream.masterUrl:
+            backup_urls.append(selected_stream.masterUrl)
+        return VideoFormat(
+            masterUrl=f"https://sns-video-hw.xhscdn.com/{key}",
+            backupUrls=backup_urls,
+        )

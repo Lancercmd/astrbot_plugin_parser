@@ -6,6 +6,10 @@
 python -m pip install -r data/plugins/astrbot_plugin_parser/requirements.txt pytest pytest-asyncio
 ```
 
+## 开发约束
+
+禁止在通用逻辑中引入单个平台的特化逻辑。平台专属的请求、凭据、状态判断和提示文案由对应的平台模块处理，通用层通过共享接口调用。现有接口无法满足需求时，先向维护者说明缺口，再讨论如何扩展通用接口。
+
 ## 插件文件结构
 
 ```text

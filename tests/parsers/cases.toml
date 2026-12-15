@@ -257,6 +257,12 @@ url = "https://xhslink.com/o/ye5zDwYi9O"
 desc = "从分享文案识别 .cn 短链，预览含实况照片的图集。"
 url = "看看这篇笔记 https://xhslink.cn/o/8FKGfNCXZpB"
 
+[xiaohongshu.watermark]
+desc = "检查小红书分享短链解析出的媒体是否带水印。"
+url = "https://xhslink.com/o/A6HnFnUSFeK"
+live = true
+media = "img"
+
 # Source: LC9999216/Clip-to-Markdown, commit 8c3004b.
 [xiaoheihe.post]
 desc = "解析帖子并保留正文图片的插入位置。"
