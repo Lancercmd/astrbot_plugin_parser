@@ -223,46 +223,45 @@ class WeChatArticleParser(BaseParser):
             )
             timestamp = int(published["seconds"]) if published else 0
 
+            if getattr(self.cfg.parser.wechat_article, "show_cover", None) is not False:
+                meta_cover = page.select_one('meta[property="og:image"]')
+                script_cover = search(
+                    r"""\bvar\s+msg_cdn_url\s*=\s*(["'])(.*?)\1""", scripts
+                )
+                for source in (
+                    meta_cover.get("content") if meta_cover else None,
+                    unescape(script_cover[2]).replace(r"\/", "/")
+                    if script_cover
+                    else None,
+                ):
+                    if not isinstance(source, str):
+                        continue
+                    cover_url = source.strip()
+                    if cover_url.startswith("//"):
+                        cover_url = f"https:{cover_url}"
+                    if not is_trusted_https_url(cover_url, self.IMAGE_DOMAINS):
+                        continue
+                    if not any(
+                        isinstance(item, ImageContent) and item.url == cover_url
+                        for item in contents
+                    ):
+                        contents.insert(
+                            0,
+                            ImageContent(
+                                self.downloader.download(
+                                    cover_url,
+                                    default_suffix=".jpg",
+                                    headers={"Referer": url},
+                                )
+                            ),
+                        )
+                    break
+
         title_text = title_text or "微信公众号文章"
         header = title_text
         if timestamp:
             published_at = datetime.fromtimestamp(timestamp, self.cfg.timezone)
             header += f"\n发布时间：{published_at:%Y-%m-%d %H:%M:%S}"
-
-        if (
-            not is_picture_post
-            and getattr(self.cfg.parser.wechat_article, "show_cover", None) is not False
-        ):
-            meta_cover = page.select_one('meta[property="og:image"]')
-            script_cover = search(
-                r"""\bvar\s+msg_cdn_url\s*=\s*(["'])(.*?)\1""", scripts
-            )
-            for source in (
-                meta_cover.get("content") if meta_cover else None,
-                unescape(script_cover[2]).replace(r"\/", "/") if script_cover else None,
-            ):
-                if not isinstance(source, str):
-                    continue
-                cover_url = source.strip()
-                if cover_url.startswith("//"):
-                    cover_url = f"https:{cover_url}"
-                if not is_trusted_https_url(cover_url, self.IMAGE_DOMAINS):
-                    continue
-                if not any(
-                    isinstance(item, ImageContent) and item.url == cover_url
-                    for item in contents
-                ):
-                    contents.insert(
-                        0,
-                        ImageContent(
-                            self.downloader.download(
-                                cover_url,
-                                default_suffix=".jpg",
-                                headers={"Referer": url},
-                            )
-                        ),
-                    )
-                break
 
         return self.result(
             url=url,
