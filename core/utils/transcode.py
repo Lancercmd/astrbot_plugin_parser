@@ -5,8 +5,13 @@ import json
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from astrbot.api import logger
+
+# Serialize conversions of a shared source: one downloaded file may feed
+# several sends at once, and every conversion derives the same output name.
+_transcode_locks: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
 
 
 async def concatenate_clips(sources: list[Path], output: Path) -> None:
@@ -271,16 +276,8 @@ async def write_mp4_with_aac_lc(
         raise RuntimeError(f"FFmpeg could not write {output.name}: {details}")
 
 
-async def transcode_video_audio_to_lc(path: Path) -> Path:
-    """Convert a video's audio to AAC-LC for playback on QQ and similar platforms.
-
-    Args:
-        path: Local video file to probe and, if needed, transcode.
-
-    Returns:
-        The transcoded file path, or the original path when conversion is skipped
-        or fails.
-    """
+async def _probe_audio_profile(path: Path) -> str | None:
+    """Return the audio profile name reported by ffprobe, or None on failure."""
     try:
         probe = await asyncio.create_subprocess_exec(
             "ffprobe",
@@ -297,29 +294,51 @@ async def transcode_video_audio_to_lc(path: Path) -> Path:
             stderr=asyncio.subprocess.DEVNULL,
         )
         out, _ = await probe.communicate()
-        profile = (out or b"").decode(errors="ignore").strip()
+        return (out or b"").decode(errors="ignore").strip()
     except Exception as e:
         logger.warning(f"Skipping audio conversion because ffprobe failed: {e}")
-        return path
+        return None
 
-    if not profile or profile.lower() in ("lc", "aac_lc", "aac lc"):
-        return path
 
-    out_path = path.with_name(f"{path.stem}_lc.mp4")
-    try:
-        await write_mp4_with_aac_lc(path, out_path)
-    except Exception as exc:
-        logger.warning(
-            f"Audio conversion failed for profile {profile}, using the original file: {exc}"
+async def transcode_video_audio_to_lc(path: Path) -> Path:
+    """Convert a video's audio to AAC-LC for playback on QQ and similar platforms.
+
+    Concurrent callers for the same source share one conversion: the derived
+    output is produced once and then reused. The source file is kept because a
+    downloaded file can back other sends or the download cache.
+
+    Args:
+        path: Local video file to probe and, if needed, transcode.
+
+    Returns:
+        The transcoded file path, or the original path when conversion is skipped
+        or fails.
+    """
+    lock = _transcode_locks.get(path)
+    if lock is None:
+        lock = _transcode_locks[path] = asyncio.Lock()
+    async with lock:
+        out_path = path.with_name(f"{path.stem}_lc.mp4")
+        if out_path.is_file():
+            return out_path
+
+        profile = await _probe_audio_profile(path)
+        if profile is None:
+            return path
+
+        if not profile or profile.lower() in ("lc", "aac_lc", "aac lc"):
+            return path
+
+        try:
+            await write_mp4_with_aac_lc(path, out_path)
+        except Exception as exc:
+            logger.warning(
+                f"Audio conversion failed for profile {profile}, using the original file: {exc}"
+            )
+            return path
+
+        logger.info(
+            f"Converted audio from {profile} to AAC-LC: {out_path.name} "
+            f"({out_path.stat().st_size} bytes)"
         )
-        return path
-
-    logger.info(
-        f"Converted audio from {profile} to AAC-LC: {out_path.name} "
-        f"({out_path.stat().st_size} bytes)"
-    )
-    try:
-        await asyncio.to_thread(path.unlink, missing_ok=True)
-    except OSError as exc:
-        logger.warning(f"Failed to remove {path}: {exc}")
-    return out_path
+        return out_path

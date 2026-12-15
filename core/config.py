@@ -194,6 +194,7 @@ class ParseRules(ConfigNode):
     enable_reply_parse: bool
     search_card_fallback: bool
     debounce_interval: int
+    parse_cache_ttl: int
 
     source_max_size: int
     source_max_minute: int

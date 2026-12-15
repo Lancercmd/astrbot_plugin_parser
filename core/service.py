@@ -40,6 +40,7 @@ from .parsers import BaseParser, QQChannelParser
 from .parsers.base import LoginFlow
 from .renderer import Renderer
 from .utils.debounce import Debouncer
+from .utils.parse_cache import ParseCache
 from .utils.share import (
     QQChannelCard,
     QQShareCard,
@@ -55,6 +56,9 @@ class ParserService:
         self._config = config
         self.renderer = Renderer(config, self._load_card_media)
         self._debouncer = Debouncer(config)
+        self._parse_cache: ParseCache[ParseResult] = ParseCache(
+            ttl=getattr(config.rules, "parse_cache_ttl", 300)
+        )
         self._resources: AsyncExitStack | None = None
         self._parser_map: dict[str, BaseParser] = {}
         self._key_patterns: list[tuple[str, re.Pattern[str]]] = []
@@ -358,13 +362,18 @@ class ParserService:
         """
         channel = self._parsers.get("qqchannel") if channel_card else None
         search_fallback = False
+        canonical: str | None = None
         if channel_card and isinstance(channel, QQChannelParser):
             link = channel_card.url
             parse = partial(channel.parse_card, channel_card)
         elif text and (matched := self._match_text(text)):
             keyword, match = matched
             link = match.group(0)
-            parse = partial(self._parser_map[keyword].parse, keyword, match)
+            parser = self._parser_map[keyword]
+            parse = partial(parser.parse, keyword, match)
+            candidate = parser.canonical_key(keyword, match)
+            if isinstance(candidate, str) and candidate:
+                canonical = candidate
         elif search_card is not None and self._search_card_fallback_enabled():
             link = (
                 f"search:{search_card.platform}:"
@@ -378,11 +387,12 @@ class ParserService:
             return None
 
         link_key = f"link:{link}"
+        cache_key = f"canon:{canonical}" if canonical else link_key
         with self._debouncer.claim(session_id, link_key) as link_claimed:
             if not link_claimed:
                 logger.warning(f"[parser] Skipping duplicate link: {link}")
                 return None
-            result = await parse()
+            result = await self._parse_cache.resolve(cache_key, parse)
             if result is None:
                 if search_fallback:
                     # Cool down title cards even when the search found nothing,

@@ -92,6 +92,12 @@ class XiaohongshuParser(BaseParser):
         url = f"https://{searched.group(0)}"
         return await self.parse_with_redirect(url, self.ios_headers)
 
+    def canonical_key(self, keyword: str, searched: re.Match[str]) -> str | None:
+        """Share parses of one note across its different share links."""
+        if note_id := searched.groupdict().get("note_id"):
+            return f"xiaohongshu:note:{note_id}"
+        return None
+
     # https://www.xiaohongshu.com/discovery/item/68e8e3fa00000000030342ec?app_platform=android&ignoreEngage=true&app_version=9.6.0&share_from_user_hidden=true&xsec_source=app_share&type=normal&xsec_token=CBW9rwIV2qhcCD-JsQAOSHd2tTW9jXAtzqlgVXp6c52Sw%3D&author_share=1&xhsshare=QQ&shareRedId=ODs3RUk5ND42NzUyOTgwNjY3OTo8S0tK&apptime=1761372823&share_id=3b61945239ac403db86bea84a4f15124&share_channel=qq
     @handle(
         "xiaohongshu.com",

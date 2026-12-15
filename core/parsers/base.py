@@ -137,6 +137,23 @@ class BaseParser:
         """
         return await self._handlers[keyword](self, searched)
 
+    def canonical_key(self, keyword: str, searched: Match[str]) -> str | None:
+        """Return a stable entity key used to share duplicate parses.
+
+        Different links pointing at the same platform entity (share tokens,
+        short links, mirror paths) should map onto one key so concurrent or
+        repeated requests reuse a single parse. Handlers that cannot derive
+        an entity identifier keep the default and fall back to raw links.
+
+        Args:
+            keyword: 关键词
+            searched: 正则表达式匹配对象，由平台对应的模式匹配得到
+
+        Returns:
+            Namespaced entity identifier, or None when only the raw link applies.
+        """
+        return None
+
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
     ) -> list[SearchResult]:

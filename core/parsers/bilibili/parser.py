@@ -178,6 +178,23 @@ class BilibiliParser(BaseParser):
             )
         )
 
+    def canonical_key(self, keyword: str, searched: Match[str]) -> str | None:
+        """Share parses of one item across short links and query variants."""
+        groups = searched.groupdict()
+        page = groups.get("page_num") or ""
+        for name, prefix in (
+            ("bvid", "bv"),
+            ("avid", "av"),
+            ("dynamic_id", "dynamic"),
+            ("room_id", "live"),
+            ("fav_id", "favlist"),
+            ("read_id", "article"),
+            ("opus_id", "opus"),
+        ):
+            if value := groups.get(name):
+                return f"bilibili:{prefix}:{value}:{page}"
+        return None
+
     @handle("b23.tv", r"b23\.tv/[A-Za-z\d\._?%&+\-=/#]+")
     @handle("bili2233", r"bili2233\.cn/[A-Za-z\d\._?%&+\-=/#]+")
     async def _parse_short_link(self, searched: Match[str]):
