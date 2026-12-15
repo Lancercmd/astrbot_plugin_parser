@@ -125,9 +125,6 @@ class WeChatArticleParser(BaseParser):
         return contents
 
     def _picture_post_data(self, page: BeautifulSoup) -> dict[str, object]:
-        if page.select_one("body.page_share_img") is None:
-            raise ContentUnavailableError("微信公众号文章正文不可访问")
-
         # Quoted strings can contain the same characters as the assignment terminator.
         quoted = r"'(?:[^'\\]|\\[\s\S])*'" r'|"(?:[^"\\]|\\[\s\S])*"'
         for script in page.find_all("script"):
@@ -162,14 +159,14 @@ class WeChatArticleParser(BaseParser):
             raise ContentUnavailableError("公众号文章链接缺少文章标识")
         html = await self._fetch_article_html(url)
         page = BeautifulSoup(html, "html.parser")
-        body = page.select_one("#js_content")
+        is_picture_post = page.select_one("body.page_share_img") is not None
         title = page.select_one("#activity-name")
         meta_title = page.find("meta", property="og:title")
         fallback = meta_title.get("content") if meta_title else None
         author = page.select_one("#js_name")
         title_text = title.get_text(strip=True) if title else str(fallback or "")
         author_name = author.get_text(strip=True) if author else None
-        if body is None:
+        if is_picture_post:
             picture_post = self._picture_post_data(page)
             contents: list[Content] = []
             pictures = picture_post.get("picture_page_info_list")
@@ -210,6 +207,9 @@ class WeChatArticleParser(BaseParser):
             seconds = str(picture_post.get("create_timestamp", ""))
             timestamp = int(seconds) if fullmatch(r"[0-9]{1,10}", seconds) else 0
         else:
+            body = page.select_one("#js_content")
+            if body is None:
+                raise ContentUnavailableError("微信公众号文章正文不可访问")
             contents = self._article_contents(body, url)
             if not contents:
                 raise ContentUnavailableError("微信公众号文章正文为空")
@@ -230,7 +230,7 @@ class WeChatArticleParser(BaseParser):
             header += f"\n发布时间：{published_at:%Y-%m-%d %H:%M:%S}"
 
         if (
-            body is not None
+            not is_picture_post
             and getattr(self.cfg.parser.wechat_article, "show_cover", None) is not False
         ):
             meta_cover = page.select_one('meta[property="og:image"]')

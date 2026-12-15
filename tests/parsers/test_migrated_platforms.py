@@ -435,6 +435,7 @@ async def test_wechat_picture_post_reads_caption_and_gallery_in_order(
             <meta property="og:image" content="https://mmbiz.qpic.cn/preview">
             <body class="page_share_common page_share_img">
             <div id="img_list"></div><div id="js_base_container"></div>
+            <div id="js_content"></div>
             <script>
             window.cgiDataNew = {
                 nick_name: 'Publisher',
