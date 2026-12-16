@@ -1,18 +1,22 @@
-"""Preview public Gitee repositories and issues."""
+"""Search public Gitee repositories and preview repositories and issues."""
 
+import asyncio
 import json
+from contextlib import suppress
 from datetime import datetime
-from re import Match
+from os import environ
+from re import Match, fullmatch
 from typing import ClassVar
+from urllib.parse import urlencode
 
-from ..exception import ContentUnavailableError
-from ..models import Author, ParseResult, Platform
+from ..exception import ContentUnavailableError, ParseException
+from ..models import Author, ParseResult, Platform, SearchResult
 from ..utils.webpage import fetch_public_page
 from .base import BaseParser, handle
 
 
 class GiteeParser(BaseParser):
-    """Read public repository and issue metadata from the Gitee API."""
+    """Search and preview public Gitee repositories."""
 
     platform: ClassVar[Platform] = Platform("gitee", "Gitee")
     REPOSITORY_PATTERN = (
@@ -20,6 +24,127 @@ class GiteeParser(BaseParser):
         r"(?P<repo>[A-Za-z0-9_][\w.-]{0,99}/[A-Za-z0-9_][\w.-]{0,99})"
         r"(?:/issues/(?P<issue>I[A-Z0-9]{1,15}))?/?(?=$|[\s?#<>\])，。！？])"
     )
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Search public repositories through Gitee's web search.
+
+        Args:
+            keyword: Repository search terms.
+            page: One-based result page.
+            count: Maximum number of results to return, capped at 100.
+
+        Returns:
+            Repository results in the order returned by Gitee.
+
+        Raises:
+            ParseException: Gitee returns an invalid payload or curl fails.
+            aiohttp.ClientResponseError: The search request fails.
+        """
+        keyword = keyword.strip()
+        count = min(count, 100)
+        if not keyword or count < 1:
+            return []
+
+        # This widget powers the public repository search on so.gitee.com.
+        url = "https://so.gitee.com/v1/search/widget/wong1slagnlmzwvsu5ya"
+        params = {"q": keyword, "from": (max(1, page) - 1) * count, "size": count}
+        async with self.session.get(
+            url,
+            params=params,
+            headers={"Accept": "application/json"},
+        ) as response:
+            use_curl = response.status == 405
+            if not use_curl:
+                response.raise_for_status()
+                payload = await response.json()
+
+        if use_curl:
+            # The site's edge can respond with 405 to aiohttp on Windows.
+            env = {
+                key: value
+                for key, value in environ.items()
+                if key.lower() not in {"https_proxy", "all_proxy", "no_proxy"}
+            }
+            if self.proxy:
+                env["https_proxy"] = self.proxy
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    "curl",
+                    "--disable",
+                    "--silent",
+                    "--fail",
+                    "--max-time",
+                    str(self.cfg.network.common_timeout),
+                    "--max-filesize",
+                    str(4 * 1024 * 1024),
+                    "--header",
+                    "Accept: application/json",
+                    f"{url}?{urlencode(params)}",
+                    stdout=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+            except FileNotFoundError as exc:
+                raise ParseException(
+                    "Gitee 仓库搜索返回 HTTP 405，需要 curl 重试"
+                ) from exc
+            try:
+                stdout, _ = await process.communicate()
+            except asyncio.CancelledError:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.communicate()
+                raise
+            if process.returncode:
+                raise ParseException(
+                    f"Gitee 仓库搜索失败，curl 退出码 {process.returncode}"
+                )
+            try:
+                payload = json.loads(stdout)
+            except ValueError as exc:
+                raise ParseException("Gitee 仓库搜索返回了无效结果") from exc
+
+        match payload:
+            case {"hits": {"hits": list(rows)}}:
+                pass
+            case _:
+                raise ParseException("Gitee 仓库搜索返回了无效结果")
+
+        results = []
+        for row in rows[:count]:
+            match row:
+                case {
+                    "fields": {
+                        "id": [int(repo_id), *_],
+                        "url": [str(url), *_],
+                    } as fields
+                }:
+                    pass
+                case _:
+                    continue
+            if (
+                not url.startswith("https://")
+                or (matched := fullmatch(self.REPOSITORY_PATTERN, url)) is None
+                or matched["issue"] is not None
+            ):
+                continue
+            path = matched["repo"]
+            subtitle = ""
+            match fields.get("description"):
+                case [str(description), *_]:
+                    subtitle = description
+            results.append(
+                SearchResult(
+                    platform=self.platform.name,
+                    item_id=str(repo_id),
+                    title=path,
+                    url=url,
+                    subtitle=subtitle,
+                    author=path.split("/", 1)[0],
+                )
+            )
+        return results
 
     @handle("gitee.com/", REPOSITORY_PATTERN)
     async def _parse_link(self, searched: Match[str]) -> ParseResult:
