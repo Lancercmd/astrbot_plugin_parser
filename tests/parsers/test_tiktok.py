@@ -24,6 +24,7 @@ async def test_short_link_uses_photo_endpoint_after_redirect(
         "?_r=1&_d=a%2Bb&share_item_id=7508442021644782866"
     )
     photos = ["https://cdn.example/first.jpg", "https://cdn.example/second.jpg"]
+    avatar_url = "https://cdn.example/avatar.jpg"
     http.get.side_effect = [
         response(status=302, headers={"Location": post_url}),
         response(
@@ -31,7 +32,7 @@ async def test_short_link_uses_photo_endpoint_after_redirect(
                 "code": 0,
                 "data": {
                     "title": "Photo &amp; post&#x20;",
-                    "author": {"nickname": "Alice"},
+                    "author": {"nickname": "Alice", "avatar": avatar_url},
                     "create_time": 1700000000,
                     "images": photos,
                 },
@@ -47,9 +48,15 @@ async def test_short_link_uses_photo_endpoint_after_redirect(
     ]
     assert result.title == "Photo & post"
     assert result.author and result.author.name == "Alice"
+    assert result.author.avatar is downloader.download.return_value
+    downloader.download.assert_any_call(avatar_url, default_suffix=".jpg")
     assert result.timestamp == 1700000000
     assert len(result.img_contents) == 2
-    assert [call.kwargs["url"] for call in download_calls(downloader, ".jpg")] == photos
+    assert [
+        call.kwargs["url"]
+        for call in download_calls(downloader, ".jpg")
+        if "url" in call.kwargs
+    ] == photos
     ytdlp_downloader.extract_info.assert_not_called()
 
 
@@ -68,22 +75,12 @@ async def test_short_link_uses_photo_endpoint_after_redirect(
     ids=["older-config", "configured-order", "empty-list"],
 )
 async def test_video_uses_configured_codec_order_for_selection_and_caching(
-    make_parser, ytdlp_downloader, codec_settings, selector
+    make_parser, ytdlp_downloader, http, video_info, codec_settings, selector
 ):
     parser = make_parser(TikTokParser, **codec_settings)
     url = CASES["tiktok"]["video"].url
-    ytdlp_downloader.extract_info.return_value = SimpleNamespace(
-        title="Video",
-        channel="Alice",
-        thumbnail="https://cdn.example/cover.jpg",
-        duration=6,
-        timestamp=1700000000,
-        width=540,
-        height=960,
-        size=658136,
-        url="https://cdn.example/video.mp4",
-        webpage_url=url,
-    )
+    ytdlp_downloader.extract_info.return_value = video_info
+    http.get.side_effect = TimeoutError
 
     result = await parser.parse(*parser.search_url(url))
 
@@ -97,3 +94,46 @@ async def test_video_uses_configured_codec_order_for_selection_and_caching(
         f"tiktok-{generate_file_name(f'{url}#{selector}', '.mp4')}"
     )
     assert result.video_contents[0].dimensions == (540, 960)
+    assert result.author and result.author.name == "Alice"
+    assert result.author.avatar is None
+
+
+@pytest.fixture
+def video_info():
+    return SimpleNamespace(
+        title="Video",
+        channel="Alice",
+        thumbnail="https://cdn.example/cover.jpg",
+        duration=6,
+        timestamp=1700000000,
+        width=540,
+        height=960,
+        size=658136,
+        url="https://cdn.example/video.mp4",
+        webpage_url=CASES["tiktok"]["video"].url,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_uses_tikwm_nickname_and_avatar(
+    make_parser, http, response, downloader, ytdlp_downloader, video_info
+):
+    parser = make_parser(TikTokParser)
+    url = CASES["tiktok"]["video"].url
+    avatar_url = "https://cdn.example/avatar.jpg"
+    ytdlp_downloader.extract_info.return_value = video_info
+    http.get.side_effect = [
+        response(
+            {
+                "code": 0,
+                "data": {"author": {"nickname": "Alice Chen", "avatar": avatar_url}},
+            }
+        ),
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    assert result.author and result.author.name == "Alice Chen"
+    assert result.author.avatar is downloader.download.return_value
+    downloader.download.assert_any_call(avatar_url, default_suffix=".jpg")
+    assert len(result.video_contents) == 1

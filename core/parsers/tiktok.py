@@ -1,11 +1,13 @@
 import re
 from html import unescape
-from typing import ClassVar
+from typing import Any, ClassVar
+
+from aiohttp import ClientError
 
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
 from ..downloaders import AiohttpDownloader, YtDlpDownloader
-from ..models import Author, ImageContent, Platform, VideoContent
+from ..models import Author, ImageContent, ParseResult, Platform, VideoContent
 from ..utils.cookie import CookieJar
 from ..utils.media_files import generate_file_name
 from ..utils.redirect import resolve_redirect
@@ -43,39 +45,53 @@ class TikTokParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy or None
         )
 
-    async def _parse_photo_tikwm(self, url: str):
-        """通过 TikWM API 专门解析 TikTok 的图文/照片集"""
+    async def _fetch_tikwm_data(self, url: str) -> dict[str, Any]:
         try:
             async with self.session.get(
                 "https://www.tikwm.com/api/", params={"url": url}
             ) as resp:
-                res = await resp.json()
-            if res.get("code") == 0 and "data" in res:
-                data = res["data"]
-                title = unescape(data.get("title", "TikTok 图文") or "").strip()
-                author_name = (
-                    data.get("author", {}).get("nickname")
-                    or data.get("author", {}).get("unique_id")
-                    or "TikTok User"
+                resp.raise_for_status()
+                response = await resp.json()
+        except (ClientError, TimeoutError, ValueError):
+            return {}
+        if isinstance(response, dict) and response.get("code") == 0:
+            data = response.get("data")
+            if isinstance(data, dict):
+                return data
+        return {}
+
+    def _build_author(self, data: dict[str, Any], fallback_name: str = "") -> Author:
+        author = data.get("author")
+        if not isinstance(author, dict):
+            author = {}
+        avatar_url = author.get("avatar")
+        return Author(
+            name=author.get("nickname")
+            or fallback_name
+            or author.get("unique_id")
+            or "TikTok User",
+            avatar=self.downloader.download(avatar_url, default_suffix=".jpg")
+            if isinstance(avatar_url, str)
+            and avatar_url.startswith(("https://", "http://"))
+            else None,
+        )
+
+    def _parse_photo(self, url: str, data: dict[str, Any]) -> ParseResult | None:
+        images = data.get("images")
+        if not isinstance(images, list) or not images:
+            return None
+        return self.result(
+            title=unescape(data.get("title", "TikTok 图文") or "").strip(),
+            author=self._build_author(data),
+            contents=[
+                ImageContent(
+                    self.downloader.download(url=img_url, default_suffix=".jpg")
                 )
-                timestamp = data.get("create_time", 0)
-                if images := data.get("images"):
-                    contents: list = [
-                        ImageContent(
-                            self.downloader.download(url=img_url, default_suffix=".jpg")
-                        )
-                        for img_url in images
-                    ]
-                    return self.result(
-                        title=title,
-                        author=Author(name=author_name),
-                        contents=contents,
-                        timestamp=timestamp,
-                        url=url,
-                    )
-        except Exception:
-            pass
-        return None
+                for img_url in images
+            ],
+            timestamp=data.get("create_time", 0),
+            url=url,
+        )
 
     @handle("tiktok.com", r"(www|vt|vm)\.tiktok\.com/[A-Za-z0-9._?%&+\-=/#@]*")
     async def _parse(self, searched: re.Match[str]):
@@ -96,58 +112,58 @@ class TikTokParser(BaseParser):
             if redirected_url:
                 url = redirected_url
 
-        # 1. 跳转后的实际链接若包含 /photo/，使用图文接口解析
+        tikwm_data = None
         if "/photo/" in url:
-            photo_result = await self._parse_photo_tikwm(url)
-            if photo_result:
+            tikwm_data = await self._fetch_tikwm_data(url)
+            if photo_result := self._parse_photo(url, tikwm_data):
                 return photo_result
 
-        # 2. 普通视频解析逻辑
         try:
             video_info = await self.ytdlp.extract_info(
                 url, cookiefile=self.cookiejar.cookie_file, format=self.video_format
             )
-
-            # 下载封面和视频
-            cover = self.downloader.download(
-                url=video_info.thumbnail, default_suffix=".jpg"
-            )
-            cache_key = f"{url}#{self.video_format}"
-            video = self.ytdlp.download(
-                url,
-                file_name=f"tiktok-{generate_file_name(cache_key, '.mp4')}",
-                cookiefile=self.cookiejar.cookie_file,
-                format=self.video_format,
-            )
-            video.url = video_info.url
-
-            width, height = video_info.width, video_info.height
-            dimensions = (
-                (width, height)
-                if width is not None and height is not None and min(width, height) > 0
-                else None
-            )
-            return self.result(
-                title=video_info.title,
-                author=Author(name=video_info.channel),
-                contents=[
-                    VideoContent(
-                        video,
-                        cover,
-                        duration=video_info.duration,
-                        title=video_info.title,
-                        dimensions=dimensions,
-                        size=video_info.size,
-                        format="mp4",
-                    )
-                ],
-                timestamp=video_info.timestamp,
-                url=video_info.webpage_url or url,
-            )
-
         except Exception:
-            # 3. 如果 yt-dlp 提取失败，降级尝试图文解析兜底
-            photo_result = await self._parse_photo_tikwm(url)
-            if photo_result:
+            if tikwm_data is None:
+                tikwm_data = await self._fetch_tikwm_data(url)
+            if photo_result := self._parse_photo(url, tikwm_data):
                 return photo_result
             raise
+
+        if tikwm_data is None:
+            tikwm_data = await self._fetch_tikwm_data(url)
+        author = self._build_author(tikwm_data, video_info.channel)
+        cover = self.downloader.download(
+            url=video_info.thumbnail, default_suffix=".jpg"
+        )
+        cache_key = f"{url}#{self.video_format}"
+        video = self.ytdlp.download(
+            url,
+            file_name=f"tiktok-{generate_file_name(cache_key, '.mp4')}",
+            cookiefile=self.cookiejar.cookie_file,
+            format=self.video_format,
+        )
+        video.url = video_info.url
+
+        width, height = video_info.width, video_info.height
+        dimensions = (
+            (width, height)
+            if width is not None and height is not None and min(width, height) > 0
+            else None
+        )
+        return self.result(
+            title=video_info.title,
+            author=author,
+            contents=[
+                VideoContent(
+                    video,
+                    cover,
+                    duration=video_info.duration,
+                    title=video_info.title,
+                    dimensions=dimensions,
+                    size=video_info.size,
+                    format="mp4",
+                )
+            ],
+            timestamp=video_info.timestamp,
+            url=video_info.webpage_url or url,
+        )
