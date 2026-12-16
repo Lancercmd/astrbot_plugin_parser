@@ -313,6 +313,22 @@
                         "hint": "选填",
                         "type": "text",
                         "default": ""
+                    },
+                    "video_quality": {
+                        "description": "清晰度上限",
+                        "hint": "普通视频按画面短边限制分辨率。自动优先使用抖音提供的默认来源。",
+                        "type": "string",
+                        "options": [
+                            "auto",
+                            "720",
+                            "1080"
+                        ],
+                        "labels": [
+                            "自动",
+                            "最高 720p",
+                            "最高 1080p"
+                        ],
+                        "default": "auto"
                     }
                 }
             },
@@ -1127,7 +1143,8 @@
                 "__template_key": "douyin",
                 "enable": true,
                 "use_proxy": false,
-                "cookies": ""
+                "cookies": "",
+                "video_quality": "auto"
             },
             {
                 "__template_key": "kuaishou",

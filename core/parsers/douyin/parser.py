@@ -27,6 +27,7 @@ from ...models import (
 from ...utils.comments import comment_media_url, parse_comment_count
 from ...utils.cookie import CookieJar
 from ...utils.live_photo import combine_live_photos, live_photo
+from ...utils.media_files import generate_file_name
 from ...utils.url import is_trusted_https_url
 from ...utils.webpage import fetch_public_page, read_page_body
 from ..base import BaseParser, ParseException, Platform, handle
@@ -52,6 +53,13 @@ class DouyinParser(BaseParser):
     platform: ClassVar[Platform] = Platform(name="douyin", display_name="抖音")
     SHARE_BASE_URL: ClassVar[str] = "https://www.iesdouyin.com"
     WORK_DETAIL_URL: ClassVar[str] = "https://www.douyin.com/aweme/v1/web/aweme/detail/"
+    VIDEO_DOMAINS: ClassVar[tuple[str, ...]] = (
+        "douyinvod.com",
+        "douyin.com",
+        "douyinstatic.com",
+        "iesdouyin.com",
+        "snssdk.com",
+    )
     PLAY_RATIOS: ClassVar[tuple[str, ...]] = ("1080p", "720p", "540p", "360p")
     TTWID_REGISTER_URL: ClassVar[str] = (
         "https://ttwid.bytedance.com/ttwid/union/register/"
@@ -62,6 +70,9 @@ class DouyinParser(BaseParser):
         self.ios_headers = IOS_HEADER.copy()
         self.android_headers = ANDROID_HEADER.copy()
         self.mycfg = config.parser.douyin
+        self.video_resolution_limit = {"720": 720, "1080": 1080}.get(
+            getattr(self.mycfg, "video_quality", None)
+        )
         self.cookiejar = CookieJar(config, self.mycfg, domain="douyin.com")
         login = QRLogin(config, DouyinLoginProvider)
         self.login_flow = login.run
@@ -374,8 +385,21 @@ class DouyinParser(BaseParser):
         keyword, searched = self.search_url(redirect_url)
         return await self.parse(keyword, searched)
 
-    async def parse_video(self, url: str, *, work_id: str | None = None):
-        """Parse a share page and look up clips omitted from its photo gallery."""
+    async def parse_video(
+        self, url: str, *, work_id: str | None = None
+    ) -> "ParseResult":
+        """Parse a share page and use the work detail to resolve media.
+
+        Args:
+            url: Canonical URL of the video or note share page.
+            work_id: Work ID from the link, if available.
+
+        Returns:
+            The parsed work and its downloadable media.
+
+        Raises:
+            ParseException: The share page or its embedded work is unavailable.
+        """
         await self.ensure_ttwid()
         share_headers = self._sync_headers_for_url(url)
         async with self.session.get(
@@ -407,48 +431,17 @@ class DouyinParser(BaseParser):
         )
         contents: list[Content] = []
         send_groups: list[SendGroup] = []
+        work_id = work_id or video_data.aweme_id
+        detail = None
 
         if video_data.images:
-            gallery = await self._gallery_with_clips(
-                work_id or video_data.aweme_id, video_data
-            )
+            gallery = await self._gallery_with_clips(work_id, video_data)
             contents, send_groups = self._build_gallery(gallery, self.ios_headers)
+        elif work_id:
+            detail = await self._fetch_work_detail(work_id)
 
-        # 添加视频内容
-        if not contents and video_data.video:
-            cover_url = video_data.cover_url
-            duration = video_data.video.duration if video_data.video else 0
-            logger.debug(f"[抖音] 检测到视频内容，时长: {duration}秒")
-            video_headers = self._build_media_headers(url)
-            video_url = None
-            size = 0
-            if play_token := video_data.play_token:
-                try:
-                    probed = await self.probe_video_url(play_token, url)
-                    video_url = probed.url
-                    video_headers = probed.headers
-                    size = probed.size
-                    logger.debug(
-                        f"[抖音] play 端点探测成功，文件大小: {probed.size} 字节"
-                    )
-                except ParseException as e:
-                    logger.warning(f"[抖音] play 端点探测失败，回退 play_addr: {e}")
-            video_url = video_url or video_data.video_url
-            if video_url:
-                contents.append(
-                    VideoContent(
-                        self.downloader.download(
-                            video_url, default_suffix=".mp4", headers=video_headers
-                        ),
-                        cover=self.downloader.download(
-                            cover_url, default_suffix=".jpg", headers=video_headers
-                        )
-                        if cover_url
-                        else None,
-                        duration=duration,
-                        size=size,
-                    )
-                )
+        if not contents and (video := await self._build_video(video_data, detail, url)):
+            contents.append(video)
 
         # 构建作者
         avatar_url = video_data.author.avatar_url
@@ -462,7 +455,7 @@ class DouyinParser(BaseParser):
         )
 
         comments, comment_count = await self._fetch_comments(
-            work_id or video_data.aweme_id, is_note="/note/" in urlparse(url).path
+            work_id, is_note="/note/" in urlparse(url).path
         )
         return self.result(
             title=video_data.desc,
@@ -472,6 +465,86 @@ class DouyinParser(BaseParser):
             timestamp=video_data.create_time,
             comments=comments,
             comment_count=comment_count,
+        )
+
+    async def _build_video(
+        self, share: VideoData, detail: VideoData | None, referer: str
+    ) -> VideoContent | None:
+        headers = self._build_media_headers(referer)
+        urls: tuple[str, ...] = ()
+        size = 0
+        resolution_limit = self.video_resolution_limit
+        detail_video = detail.video if detail else None
+        if detail_video:
+            # Bitrate alone can rank a lower-resolution encoding above a larger one.
+            variants = sorted(
+                (
+                    (
+                        (address.width or 0) * (address.height or 0),
+                        stream.bit_rate or 0,
+                        address,
+                    )
+                    for stream in detail_video.bit_rate or ()
+                    if (address := stream.play_addr)
+                ),
+                key=lambda variant: (variant[0], variant[1]),
+                reverse=True,
+            )
+            addresses = [detail_video.play_addr, *(variant[2] for variant in variants)]
+            urls = tuple(
+                dict.fromkeys(
+                    url
+                    for address in addresses
+                    if address and address.fits_resolution_limit(resolution_limit)
+                    for url in address.url_list
+                    if is_trusted_https_url(url, self.VIDEO_DOMAINS)
+                )
+            )
+
+        if not urls and share.video and (address := share.video.play_addr):
+            # Retain support for works whose detail response has no playable URLs.
+            if address.fits_resolution_limit(resolution_limit):
+                urls = tuple(
+                    url
+                    for url in address.url_list
+                    if is_trusted_https_url(url, self.VIDEO_DOMAINS)
+                )
+            if resolution_limit is None and (play_token := share.play_token):
+                try:
+                    probed = await self.probe_video_url(play_token, referer)
+                except ParseException as e:
+                    logger.debug("Douyin play probe failed: %s", e)
+                else:
+                    urls = (probed.url,)
+                    headers = probed.headers
+                    size = probed.size
+
+        if not urls:
+            return None
+
+        cover_url = share.cover_url or (detail.cover_url if detail else None)
+        metadata = share.video or detail_video
+        # The same primary URL can have different mirrors under different limits.
+        file_name = (
+            f"douyin-{resolution_limit}p-{generate_file_name(urls[0], '.mp4')}"
+            if resolution_limit is not None
+            else None
+        )
+        return VideoContent(
+            self.downloader.download(
+                urls[0],
+                file_name=file_name,
+                default_suffix=".mp4",
+                headers=headers,
+                backup_urls=urls[1:],
+            ),
+            cover=self.downloader.download(
+                cover_url, default_suffix=".jpg", headers=headers
+            )
+            if cover_url
+            else None,
+            duration=metadata.duration if metadata else 0,
+            size=size,
         )
 
     @staticmethod
@@ -671,21 +744,7 @@ class DouyinParser(BaseParser):
             )
         return comments, parse_comment_count(payload.get("total"))
 
-    async def _gallery_with_clips(
-        self, work_id: str | None, gallery: VideoData
-    ) -> VideoData:
-        """Fill in gallery clips and music omitted by the share response."""
-        if not work_id or not gallery.images:
-            return gallery
-        if any(image.clip_urls for image in gallery.images) and (
-            gallery.music_urls
-            or (
-                gallery.music
-                and (gallery.music.mute_share or gallery.music.is_restricted)
-            )
-        ):
-            return gallery
-
+    async def _fetch_work_detail(self, work_id: str) -> VideoData | None:
         headers = self._sync_headers_for_url(
             self.WORK_DETAIL_URL, base_headers=COMMON_HEADER
         )
@@ -701,14 +760,31 @@ class DouyinParser(BaseParser):
                 timeout=ClientTimeout(total=5),
             ) as response:
                 if response.status != 200:
-                    return gallery
+                    return None
                 detail = msgspec.json.decode(
                     await read_page_body(response), type=WorkDetail
                 ).aweme_detail
         except (ClientError, TimeoutError, msgspec.DecodeError, ParseException):
+            return None
+
+        return detail if detail and detail.aweme_id == work_id else None
+
+    async def _gallery_with_clips(
+        self, work_id: str | None, gallery: VideoData
+    ) -> VideoData:
+        """Fill in gallery clips and music omitted by the share response."""
+        if not work_id or not gallery.images:
+            return gallery
+        if any(image.clip_urls for image in gallery.images) and (
+            gallery.music_urls
+            or (
+                gallery.music
+                and (gallery.music.mute_share or gallery.music.is_restricted)
+            )
+        ):
             return gallery
 
-        if not detail or detail.aweme_id != work_id:
+        if not (detail := await self._fetch_work_detail(work_id)):
             return gallery
 
         videos = {

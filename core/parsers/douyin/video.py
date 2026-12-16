@@ -28,17 +28,36 @@ class Author(Struct):
 class PlayAddr(Struct):
     uri: str | None = None
     url_list: list[str] = field(default_factory=list)
+    width: int | None = None
+    height: int | None = None
+
+    def fits_resolution_limit(self, limit: int | None) -> bool:
+        """Check the resolution using the short edge of the advertised dimensions.
+
+        Args:
+            limit: Maximum short edge in pixels, or None for automatic selection.
+
+        Returns:
+            Whether this source can be used under the limit.
+        """
+        return limit is None or 0 < min(self.width or 0, self.height or 0) <= limit
 
 
 class Cover(Struct):
     url_list: list[str]
 
 
+class BitRate(Struct):
+    play_addr: PlayAddr | None = None
+    bit_rate: int | None = None
+
+
 class Video(Struct):
-    play_addr: PlayAddr
+    play_addr: PlayAddr | None = None
     play_addr_h264: PlayAddr | None = None
     cover: Cover | None = None
     duration: int = 0
+    bit_rate: list[BitRate] | None = None
 
 
 class Image(Struct):
@@ -54,10 +73,12 @@ class Image(Struct):
         """Return distinct clip URLs with H.264 first when available."""
         if not self.video:
             return ()
-        h264 = self.video.play_addr_h264
         return tuple(
             dict.fromkeys(
-                [*(h264.url_list if h264 else ()), *self.video.play_addr.url_list]
+                url
+                for address in (self.video.play_addr_h264, self.video.play_addr)
+                if address
+                for url in address.url_list
             )
         )
 
@@ -99,14 +120,8 @@ class VideoData(Struct):
         )
 
     @property
-    def video_url(self) -> str | None:
-        if not self.video or not self.video.play_addr.url_list:
-            return None
-        return choice(self.video.play_addr.url_list).replace("playwm", "play")
-
-    @property
     def play_token(self) -> str | None:
-        if not self.video:
+        if not self.video or not self.video.play_addr:
             return None
 
         play_addr = self.video.play_addr

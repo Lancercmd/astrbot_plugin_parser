@@ -291,15 +291,113 @@ async def test_note_recovers_clips_without_replacing_share_images(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [0, 1_000_000], ids=["fallback", "probe-success"])
-async def test_video_uses_probe_result_or_play_address(
-    size, make_parser, monkeypatch, http, response, downloader
+@pytest.mark.parametrize(
+    ("quality", "expected"),
+    [
+        (None, ("primary", "mirror", "high", "vertical", "low", "unknown")),
+        ("720", ("vertical", "low")),
+        ("1080", ("primary", "mirror", "high", "vertical", "low")),
+    ],
+    ids=["existing-config", "720p", "1080p"],
+)
+async def test_video_uses_detail_address_with_ordered_mirrors(
+    quality,
+    expected,
+    make_parser,
+    monkeypatch,
+    http,
+    response,
+    body_response,
+    downloader,
 ):
-    parser = make_parser(DouyinParser)
+    options = {"video_quality": quality} if quality else {}
+    parser = make_parser(DouyinParser, **options)
+    monkeypatch.setattr(parser, "ensure_ttwid", AsyncMock())
+    case = CASES["douyin"]["video_short_link_issue_34"]
+    work_id = "7717138960216034570"
+    share_url = f"https://www.iesdouyin.com/share/video/{work_id}/"
+    primary = "https://v11-weba.douyinvod.com/primary.mp4"
+    mirror = "https://v95-web-sz.douyinvod.com/primary.mp4"
+    high = "https://v11-weba.douyinvod.com/high.mp4"
+    vertical = "https://v11-weba.douyinvod.com/vertical.mp4"
+    low = "https://v11-weba.douyinvod.com/low.mp4"
+    unknown = "https://v11-weba.douyinvod.com/unknown.mp4"
+    item = {
+        "desc": "Sample video",
+        "author": {"nickname": "Alice"},
+        "create_time": 1700000000,
+        "video": {
+            "play_addr": {
+                "url_list": [
+                    "https://aweme.snssdk.com/aweme/v1/playwm/?video_id=sample"
+                ]
+            },
+        },
+    }
+    state = {"loaderData": {"video_(id)/page": {"videoInfoRes": {"item_list": [item]}}}}
+    detail = {
+        **item,
+        "aweme_id": work_id,
+        "video": {
+            "play_addr": {"url_list": [primary, mirror], "width": 1920, "height": 1080},
+            "bit_rate": [
+                {
+                    "bit_rate": 3000,
+                    "play_addr": {"url_list": [low], "width": 640, "height": 360},
+                },
+                {
+                    "bit_rate": 2000,
+                    "play_addr": {
+                        "url_list": [primary, high],
+                        "width": 1920,
+                        "height": 1080,
+                    },
+                },
+                {"play_addr": {"url_list": [vertical], "width": 720, "height": 1280}},
+                {"play_addr": {"url_list": [unknown], "width": 720}},
+            ],
+        },
+    }
+    http.get.side_effect = [
+        response(status=302, headers={"Location": share_url}),
+        response(html=f"<script>window._ROUTER_DATA = {json.dumps(state)}</script>"),
+        body_response(json.dumps({"aweme_detail": detail})),
+    ]
+
+    result = await parser.parse(*parser.search_url(case.url))
+
+    assert result.title == "Sample video"
+    assert len(result.video_contents) == 1
+    (download,) = download_calls(downloader, ".mp4")
+    urls = {
+        "primary": primary,
+        "mirror": mirror,
+        "high": high,
+        "vertical": vertical,
+        "low": low,
+        "unknown": unknown,
+    }
+    assert (*download.args, *download.kwargs["backup_urls"]) == tuple(
+        urls[name] for name in expected
+    )
+    if quality:
+        assert download.kwargs["file_name"].startswith(f"douyin-{quality}p-")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("quality", "size"),
+    [(None, 0), (None, 1_000_000), ("720", 0)],
+    ids=["fallback", "probe-success", "unknown-resolution"],
+)
+async def test_video_uses_probe_result_or_play_address(
+    quality, size, make_parser, monkeypatch, http, response, downloader
+):
+    parser = make_parser(DouyinParser, video_quality=quality)
     case = CASES["douyin"]["video"]
     video_id = urlsplit(case.url).path.rstrip("/").rsplit("/", 1)[-1]
     share_url = f"https://www.iesdouyin.com/share/video/{video_id}/"
-    play_address = "https://cdn.example/aweme/playwm/?video_id=sample"
+    play_address = "https://aweme.snssdk.com/aweme/v1/playwm/?video_id=sample"
     cover = "https://cdn.example/cover.jpg"
     video = {
         "desc": "Sample video",
@@ -315,7 +413,8 @@ async def test_video_uses_probe_result_or_play_address(
         "loaderData": {"video_(id)/page": {"videoInfoRes": {"item_list": [video]}}}
     }
     http.get.side_effect = [
-        response(html=f"<script>window._ROUTER_DATA = {json.dumps(state)}</script>")
+        response(html=f"<script>window._ROUTER_DATA = {json.dumps(state)}</script>"),
+        response(status=503),
     ]
     monkeypatch.setattr(parser, "ensure_ttwid", AsyncMock())
     probed_url = "https://cdn.example/probed.mp4"
@@ -328,15 +427,20 @@ async def test_video_uses_probe_result_or_play_address(
 
     result = await parser.parse(*parser.search_url(case.url))
 
-    assert http.get.call_args.args == (share_url,)
-    probe.assert_awaited_once_with("sample", share_url)
+    assert http.get.call_args_list[0].args == (share_url,)
     assert result.title == "Sample video"
     assert result.author and result.author.name == "Alice"
+    if quality:
+        probe.assert_not_awaited()
+        assert not result.video_contents
+        return
+
+    probe.assert_awaited_once_with("sample", share_url)
     (content,) = result.video_contents
     assert content.duration == 12
     assert content.size == size
     assert download_calls(downloader, ".mp4")[-1].args == (
-        probed_url if size else "https://cdn.example/aweme/play/?video_id=sample",
+        probed_url if size else play_address,
     )
     assert download_calls(downloader, ".jpg")[-1].args == (cover,)
 

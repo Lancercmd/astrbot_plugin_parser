@@ -107,6 +107,12 @@ url = "https://www.douyin.com/note/7469411074119322899"
 desc = "识别 v.douyin.com 分享短链。"
 url = "https://v.douyin.com/_2ljF4AmKL8"
 
+[douyin.video_short_link_issue_34]
+desc = "复测 Issue #34 的抖音普通视频短链，验证视频可下载。"
+url = "https://v.douyin.com/a_uxfajWG1U/"
+live = true
+media = "video"
+
 [douyin.jingxuan_video]
 desc = "识别精选视频详情链接。"
 url = "https://jingxuan.douyin.com/m/video/7574300896016862490?app=yumme&utm_source=copy_link"
