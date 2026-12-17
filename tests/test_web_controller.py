@@ -612,6 +612,73 @@ async def test_search_validation_and_serialization(
 
 
 @pytest.mark.asyncio
+async def test_search_cover_loads_on_demand_for_the_search_owner(
+    controller: WebController, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    cover = tmp_path / "cover.jpg"
+    Image.new("RGB", (2, 2)).save(cover)
+    candidate = SearchResult(
+        "weibo",
+        "123",
+        "Sample post",
+        "https://m.weibo.cn/detail/123",
+        thumbnail="https://wx1.sinaimg.cn/thumb150/sample.jpg",
+        thumbnail_via_server=True,
+    )
+    unavailable = SearchResult(
+        "weibo",
+        "456",
+        "Unavailable cover",
+        "https://m.weibo.cn/detail/456",
+        thumbnail="https://wx1.sinaimg.cn/thumb150/missing.jpg",
+        thumbnail_via_server=True,
+    )
+    monkeypatch.setattr(
+        controller.service, "searchable_platforms", lambda: [Platform("weibo", "微博")]
+    )
+    monkeypatch.setattr(
+        controller.service, "search", AsyncMock(return_value=[candidate, unavailable])
+    )
+    load_cover = Mock(
+        side_effect=lambda result: (
+            ImageContent(MediaSource.from_path(cover)) if result == candidate else None
+        )
+    )
+    monkeypatch.setattr(controller.service, "search_thumbnail", load_cover)
+
+    with bind_request({"platform": "weibo", "keyword": "query"}):
+        response = await controller.search()
+
+    assert response.status_code == 200
+    result, missing = json.loads(bytes(response.body))
+    key = result.pop("thumbnail_id")
+    assert result == {**candidate.to_dict(), "thumbnail": ""}
+    assert missing["url"] == unavailable.url
+    load_cover.assert_not_called()
+
+    with bind_request(query=f"id={key}", username="other"):
+        assert (await controller.search_thumbnail()).status_code == 404
+    load_cover.assert_not_called()
+
+    with bind_request(query=f"id={key}"):
+        response = await controller.search_thumbnail()
+    load_cover.assert_called_once_with(candidate)
+    assert response.status_code == 200
+    published = json.loads(bytes(response.body))
+    assert published["status"] == "ready"
+    assert published["url"].startswith("/api/v1/files/tokens/")
+    token = published["url"].rsplit("/", 1)[-1]
+    preview = await get_token_file(token, FileService())
+    assert Path(preview.path) == cover.resolve()
+    assert preview.headers["content-type"] == "image/jpeg"
+
+    with bind_request(query=f"id={missing['thumbnail_id']}"):
+        response = await controller.search_thumbnail()
+    assert response.status_code == 404
+    assert json.loads(bytes(response.body))["message"] == "mediaUnavailable"
+
+
+@pytest.mark.asyncio
 async def test_samples_returns_every_case_for_enabled_platforms(
     controller: WebController, monkeypatch: pytest.MonkeyPatch, plugin_dir: Path
 ):

@@ -16,10 +16,13 @@ class SearchResult:
     author: str = ""
     duration: str = ""
     play_count: int = 0
+    thumbnail_via_server: bool = field(default=False, kw_only=True)
 
     def to_dict(self) -> dict[str, str | int]:
         """Return a JSON-serializable representation of the search result."""
-        return asdict(self)
+        payload = asdict(self)
+        del payload["thumbnail_via_server"]
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

@@ -29,6 +29,19 @@ const mediaUpdates = [];
 let selectedPlatform;
 let searchKeyword = "";
 let showingSearchCandidates = false;
+const searchCoverObserver = new IntersectionObserver((entries, observer) => {
+  for (const { isIntersecting, target } of entries) {
+    if (!isIntersecting) continue;
+    observer.unobserve(target);
+    bridge.apiGet("search/thumbnail", { id: target.dataset.thumbnailId })
+      .then((preview) => {
+        const url = mediaUrl(preview);
+        if (url) target.src = url;
+        else target.remove();
+      })
+      .catch(() => target.remove());
+  }
+});
 
 function updateStatus(key, error = false) {
   statusKey = key;
@@ -434,6 +447,7 @@ async function searchInput() {
   updateInputActions();
   searchKeyword = "";
   showingSearchCandidates = true;
+  searchCoverObserver.disconnect();
   platformSearchResults.hidden = false;
   resultContent.replaceChildren();
   platformSearchResults.replaceChildren(makeElement("p", "status", t("searching")));
@@ -453,12 +467,18 @@ async function searchInput() {
     for (const item of items) {
       const button = makeElement("button", "search-result");
       button.type = "button";
-      if (item.thumbnail) {
+      if (item.thumbnail || item.thumbnail_id) {
         const image = makeElement("img", "search-thumbnail");
-        image.src = item.thumbnail;
         image.alt = "";
         image.loading = "lazy";
         button.append(image);
+        if (item.thumbnail_id) {
+          image.dataset.thumbnailId = item.thumbnail_id;
+          image.addEventListener("error", () => image.remove(), { once: true });
+          searchCoverObserver.observe(image);
+        } else {
+          image.src = item.thumbnail;
+        }
       }
       const details = makeElement("span", "search-result-details");
       details.append(makeElement("span", "search-result-title", item.title));
@@ -532,6 +552,7 @@ const samples = setupSamples((text, platform) => {
   selectedPlatform = platform;
   searchKeyword = "";
   showingSearchCandidates = false;
+  searchCoverObserver.disconnect();
   platformSearchResults.hidden = true;
   updateInputActions();
 });
