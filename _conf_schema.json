@@ -530,6 +530,24 @@
                         "hint": "发送微信公众号文章的封面图。正文里的配图按原文顺序发送。",
                         "type": "bool",
                         "default": true
+                    },
+                    "video_quality": {
+                        "description": "清晰度上限",
+                        "hint": "公众号原生视频按画面短边选择清晰度，在清晰度和资源大小上限内选最清晰的一档。",
+                        "type": "string",
+                        "options": [
+                            "270",
+                            "480",
+                            "720",
+                            "1080"
+                        ],
+                        "labels": [
+                            "最高 270p",
+                            "最高 480p",
+                            "最高 720p",
+                            "最高 1080p"
+                        ],
+                        "default": "720"
                     }
                 }
             },
@@ -1203,7 +1221,8 @@
                 "__template_key": "wechat_article",
                 "enable": true,
                 "use_proxy": false,
-                "show_cover": true
+                "show_cover": true,
+                "video_quality": "720"
             },
             {
                 "__template_key": "qqchannel",

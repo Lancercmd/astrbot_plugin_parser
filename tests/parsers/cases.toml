@@ -332,6 +332,12 @@ url = "https://mp.weixin.qq.com/s/wl3j1pV0hb9GR6K-dYCOPQ"
 live = true
 media = "img"
 
+[wechat_article.video_post]
+desc = "微信公众号含视频的测试贴。"
+url = "https://mp.weixin.qq.com/s/Jh6yi4MC-RkY-BCVBgr_mA"
+live = true
+media = "video"
+
 [bilibili.bangumi_episode]
 desc = "B 站番剧分集介绍。"
 url = "https://www.bilibili.com/bangumi/play/ep812"

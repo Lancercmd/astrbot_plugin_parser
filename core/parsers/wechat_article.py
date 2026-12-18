@@ -21,6 +21,7 @@ from ..models import (
     Platform,
     SendGroup,
     TextContent,
+    VideoContent,
 )
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import read_page_body
@@ -28,15 +29,31 @@ from .base import BaseParser, handle
 
 
 class WeChatArticleParser(BaseParser):
-    """Extract the public article body in text and image order."""
+    """Extract public article text and media in their original order."""
 
     platform: ClassVar[Platform] = Platform("wechat_article", "微信公众号")
     IMAGE_DOMAINS = ("qpic.cn", "qlogo.cn", "mmbiz.qlogo.cn", "weixin.qq.com")
+    VIDEO_HOSTS = ("mpvideo.qpic.cn",)
+    USER_AGENT = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    )
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
         self.downloader = AiohttpDownloader(config, proxy=self.proxy)
         self._resources.push_async_callback(self.downloader.close)
+        self.video_downloader = AiohttpDownloader(
+            config, proxy=self.proxy, trusted_hosts=self.VIDEO_HOSTS
+        )
+        self._resources.push_async_callback(self.video_downloader.close)
+        self.video_resolution_limit = {
+            "270": 270,
+            "480": 480,
+            "720": 720,
+            "1080": 1080,
+        }.get(getattr(config.parser.wechat_article, "video_quality", None), 720)
 
     async def _fetch_article_html(self, url: str) -> str:
         """Request the public article with desktop browser headers.
@@ -62,11 +79,7 @@ class WeChatArticleParser(BaseParser):
             ),
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             "Referer": url,
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": self.USER_AGENT,
         }
         async with self.session.get(
             url, headers=headers, allow_redirects=False
@@ -86,7 +99,59 @@ class WeChatArticleParser(BaseParser):
             body = await read_page_body(response)
             return body.decode(response.charset or "utf-8", errors="replace")
 
-    def _article_contents(self, body: Tag, url: str) -> list[Content]:
+    def _video_content(self, variants: list, article_url: str) -> VideoContent | None:
+        best = None
+        best_resolution = (0, 0)
+        for variant in variants:
+            if not isinstance(variant, dict):
+                continue
+            source = variant.get("url")
+            if not isinstance(source, str):
+                continue
+            video_url = unescape(source).strip()
+            if video_url.startswith(("//", "http://")):
+                video_url = "https:" + video_url.removeprefix("http:")
+            if (
+                not is_trusted_https_url(video_url, self.VIDEO_HOSTS)
+                or urlsplit(video_url).hostname not in self.VIDEO_HOSTS
+            ):
+                continue
+            try:
+                width = int(variant["width"])
+                height = int(variant["height"])
+                size = int(variant["filesize"])
+                duration = float(variant["duration"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            short_edge = min(width, height)
+            if not (
+                0 < short_edge <= self.video_resolution_limit
+                and 0 < size <= self.cfg.max_size
+                and 0 <= duration <= self.cfg.max_duration
+            ):
+                continue
+            resolution = (short_edge, width * height)
+            if resolution > best_resolution:
+                best = (video_url, width, height, size, duration)
+                best_resolution = resolution
+        if best is None:
+            return None
+        video_url, width, height, size, duration = best
+        return VideoContent(
+            self.video_downloader.download(
+                video_url,
+                default_suffix=".mp4",
+                headers={"Referer": article_url, "User-Agent": self.USER_AGENT},
+            ),
+            dimensions=(width, height),
+            size=size,
+            duration=duration,
+            format="mp4",
+        )
+
+    def _article_contents(
+        self, body: Tag, url: str, videos: dict[str, list]
+    ) -> list[Content]:
         for node in body.select("script, style, noscript"):
             node.decompose()
         contents: list[Content] = []
@@ -94,24 +159,26 @@ class WeChatArticleParser(BaseParser):
         for node in body.descendants:
             if isinstance(node, NavigableString) and not isinstance(node, Comment):
                 text_parts.append(str(node))
-            elif isinstance(node, Tag) and node.name == "img":
+            if not isinstance(node, Tag):
+                continue
+            media: ImageContent | VideoContent | None = None
+            if node.name == "img":
                 source = (
                     node.get("data-src") or node.get("data-original") or node.get("src")
                 )
                 image_url = urljoin(url, source) if isinstance(source, str) else ""
                 if not is_trusted_https_url(image_url, self.IMAGE_DOMAINS):
                     continue
-                if text := "".join(text_parts).strip():
-                    contents.append(TextContent(text))
-                text_parts.clear()
-                contents.append(
-                    ImageContent(
-                        self.downloader.download(
-                            image_url, default_suffix=".jpg", headers={"Referer": url}
-                        )
+                media = ImageContent(
+                    self.downloader.download(
+                        image_url, default_suffix=".jpg", headers={"Referer": url}
                     )
                 )
-            elif isinstance(node, Tag) and node.name in {
+            elif node.name == "iframe":
+                video_id = node.get("data-mpvid")
+                if isinstance(video_id, str) and video_id in videos:
+                    media = self._video_content(videos[video_id], url)
+            elif node.name in {
                 "p",
                 "div",
                 "section",
@@ -120,11 +187,16 @@ class WeChatArticleParser(BaseParser):
                 "blockquote",
             }:
                 text_parts.append("\n")
+            if media is not None:
+                if text := "".join(text_parts).strip():
+                    contents.append(TextContent(text))
+                text_parts.clear()
+                contents.append(media)
         if text := "".join(text_parts).strip():
             contents.append(TextContent(text))
         return contents
 
-    def _picture_post_data(self, page: BeautifulSoup) -> dict[str, object]:
+    def _article_data(self, page: BeautifulSoup) -> dict[str, object] | None:
         # Quoted strings can contain the same characters as the assignment terminator.
         quoted = r"'(?:[^'\\]|\\[\s\S])*'" r'|"(?:[^"\\]|\\[\s\S])*"'
         for script in page.find_all("script"):
@@ -140,12 +212,12 @@ class WeChatArticleParser(BaseParser):
             # WeChat writes some numeric values as quoted strings multiplied by one.
             data = sub(rf"({quoted})(?:\s*\*\s*1\b)?", r"\1", match[1])
             try:
-                picture_post = json5.loads(data)
+                article_data = json5.loads(data)
             except (ValueError, RecursionError) as exc:
                 raise ContentUnavailableError("微信公众号图片帖数据无效") from exc
-            if isinstance(picture_post, dict):
-                return picture_post
-        raise ContentUnavailableError("微信公众号图片帖数据不可访问")
+            if isinstance(article_data, dict):
+                return article_data
+        return None
 
     @handle(
         "mp.weixin.qq.com/s",
@@ -167,7 +239,9 @@ class WeChatArticleParser(BaseParser):
         title_text = title.get_text(strip=True) if title else str(fallback or "")
         author_name = author.get_text(strip=True) if author else None
         if is_picture_post:
-            picture_post = self._picture_post_data(page)
+            picture_post = self._article_data(page)
+            if picture_post is None:
+                raise ContentUnavailableError("微信公众号图片帖数据不可访问")
             contents: list[Content] = []
             pictures = picture_post.get("picture_page_info_list")
             if isinstance(pictures, list):
@@ -210,7 +284,22 @@ class WeChatArticleParser(BaseParser):
             body = page.select_one("#js_content")
             if body is None:
                 raise ContentUnavailableError("微信公众号文章正文不可访问")
-            contents = self._article_contents(body, url)
+            videos = {}
+            if body.select_one("iframe[data-mpvid]"):
+                try:
+                    article_data = self._article_data(page)
+                except ContentUnavailableError:
+                    article_data = None
+                video_infos = (article_data or {}).get("video_page_infos")
+                if isinstance(video_infos, list):
+                    for video in video_infos:
+                        if not isinstance(video, dict):
+                            continue
+                        video_id = video.get("video_id")
+                        variants = video.get("mp_video_trans_info")
+                        if isinstance(video_id, str) and isinstance(variants, list):
+                            videos[video_id] = variants
+            contents = self._article_contents(body, url, videos)
             if not contents:
                 raise ContentUnavailableError("微信公众号文章正文为空")
             scripts = "\n".join(

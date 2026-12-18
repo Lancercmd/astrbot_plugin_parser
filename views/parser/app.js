@@ -330,7 +330,8 @@ function renderResult(data, fallbackUrl = "") {
   if (byline.childNodes.length) heading.append(byline);
 
   panel.append(heading);
-  if (data.text && !data.items.some((index) => media[index].text === data.text)) {
+  const itemTexts = data.items.map((index) => media[index].text).filter(Boolean);
+  if (data.text && !itemTexts.includes(data.text) && itemTexts.join("\n") !== data.text) {
     panel.append(makeElement("p", "copy", data.text));
   }
   const items = makeElement("div", "items");

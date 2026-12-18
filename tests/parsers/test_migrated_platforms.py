@@ -576,6 +576,72 @@ async def test_public_wechat_article_preserves_inline_order(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("quality", "max_size", "expected_height"),
+    [
+        (None, 10_000, 606),
+        ("480", 10_000, 480),
+        ("1080", 10_000, 1080),
+        ("1080", 5_000, 606),
+        ("270", 10_000, None),
+    ],
+)
+async def test_wechat_article_selects_video_within_configured_limits(
+    make_parser, http, body_response, downloader, quality, max_size, expected_height
+):
+    settings = {} if quality is None else {"video_quality": quality}
+    parser = make_parser(WeChatArticleParser, **settings)
+    parser.cfg.max_size = max_size
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
+        url, AsyncMock()
+    )
+    http.get.side_effect = [
+        body_response(
+            r"""
+            <h1 id="activity-name">Article</h1>
+            <div id="js_content">
+                <p>Before</p><iframe data-mpvid="wxv_example"></iframe><p>After</p>
+            </div>
+            <script>
+            window.cgiDataNew = {
+                video_page_infos: [{
+                    video_id: 'wxv_example',
+                    mp_video_trans_info: [
+                        { width: '854' * 1, height: 480, filesize: 2300, duration: 10,
+                          url: 'http://mpvideo.qpic.cn/480.mp4?a=1\x26amp;b=2' },
+                        { width: 1920, height: 1080, filesize: 7500, duration: 10,
+                          url: 'http://mpvideo.qpic.cn/1080.mp4?a=1\x26amp;b=2' },
+                        { width: 1080, height: 606, filesize: 5000, duration: 10,
+                          url: 'http://mpvideo.qpic.cn/606.mp4?a=1\x26amp;b=2' },
+                        { width: 480, height: 270, filesize: 800, duration: 10,
+                          url: 'https://mpvideo.qpic.cn.example.invalid/270.mp4' },
+                    ],
+                }],
+            };
+            </script>
+            """
+        )
+    ]
+    url = "https://mp.weixin.qq.com/s/fixture_article"
+    result = await parser.parse(*parser.search_url(url))
+    assert "Before" in result.text and "After" in result.text
+    (group,) = result.send_groups
+    assert group.contents[1:] == result.contents
+    if expected_height is None:
+        assert not result.video_contents
+        return
+    assert [type(item) for item in result.contents] == [
+        TextContent,
+        VideoContent,
+        TextContent,
+    ]
+    (video,) = result.video_contents
+    assert video.dimensions and video.dimensions[1] == expected_height
+    assert video.duration == 10
+    assert video.url == f"https://mpvideo.qpic.cn/{expected_height}.mp4?a=1&b=2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("show_cover", "meta_cover", "script_cover", "expected_cover"),
     [
         (True, "//mmbiz.qpic.cn/og", "https://mmbiz.qpic.cn/js", "og"),
