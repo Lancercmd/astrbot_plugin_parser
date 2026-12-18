@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from html import unescape
-from re import Match
+from re import Match, compile
 from typing import ClassVar
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,12 +19,13 @@ from ...models import (
     Comment,
     Content,
     ImageContent,
+    MediaSource,
     Platform,
     SendGroup,
     TextContent,
     VideoContent,
 )
-from ...utils.comments import parse_comment_count
+from ...utils.comments import catalog_comment_body, parse_comment_count
 from ...utils.cookie import CookieJar
 from ..base import BaseParser, handle
 from .api import QZoneApiClient
@@ -38,6 +39,8 @@ class QZoneParser(BaseParser):
 
     platform: ClassVar[Platform] = Platform(name="qzone", display_name="QQ空间")
     BLUE_LINK_CONCURRENCY_LIMIT: ClassVar[int] = 3
+    COMMENT_STICKER_HOST = "qzonestyle.gtimg.cn"
+    COMMENT_STICKER_PATTERN = compile(r"\[em\](e[0-9]+)\[/em\]")
     extract_post = staticmethod(extract_post)
 
     def __init__(self, config: PluginConfig):
@@ -60,6 +63,10 @@ class QZoneParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self.sticker_downloader = AiohttpDownloader(
+            config, proxy=self.proxy, trusted_hosts=(self.COMMENT_STICKER_HOST,)
+        )
+        self._resources.push_async_callback(self.sticker_downloader.close)
 
     def _share_headers(self, url: str) -> dict[str, str]:
         headers = self.headers.copy()
@@ -145,9 +152,22 @@ class QZoneParser(BaseParser):
             post, url, api, host_uin=host_uin, cell_id=cell_id
         )
 
-        contents: list[Content] = []
+        contents: list[Content] = [
+            ImageContent(
+                self.downloader.download(
+                    image_url,
+                    default_suffix=".jpg",
+                    headers=self._media_headers(api, image_url, url),
+                )
+            )
+            for image_url in post.image_urls
+        ]
         if post.video_url:
-            contents.append(
+            images_before_video = {
+                ref.url for ref in post.image_refs[: post.video_position]
+            }
+            contents.insert(
+                len(images_before_video),
                 VideoContent(
                     self.downloader.download(
                         post.video_url,
@@ -162,20 +182,8 @@ class QZoneParser(BaseParser):
                     if post.video_cover_url
                     else None,
                     duration=post.video_duration,
-                )
+                ),
             )
-        contents.extend(
-            [
-                ImageContent(
-                    self.downloader.download(
-                        image_url,
-                        default_suffix=".jpg",
-                        headers=self._media_headers(api, image_url, url),
-                    )
-                )
-                for image_url in post.image_urls
-            ]
-        )
 
         if not post.text and not contents:
             raise ParseException("QQ空间动态没有可发送的内容")
@@ -197,10 +205,11 @@ class QZoneParser(BaseParser):
         comment_count = None
         limit = self.cfg.rules.max_comments or 0
         if limit > 0:
+            sticker_sources: dict[str, MediaSource] = {}
             comments = [
                 comment
                 for row in post.comment_rows[:limit]
-                if (comment := self._read_comment(row)) is not None
+                if (comment := self._read_comment(row, sticker_sources)) is not None
             ]
             comment_count = post.comment_count
             expected = limit if comment_count is None else min(limit, comment_count)
@@ -210,7 +219,8 @@ class QZoneParser(BaseParser):
                     detailed_comments = [
                         comment
                         for row in rows[:limit]
-                        if (comment := self._read_comment(row)) is not None
+                        if (comment := self._read_comment(row, sticker_sources))
+                        is not None
                     ]
                     if len(detailed_comments) > len(comments):
                         comments = detailed_comments
@@ -251,7 +261,11 @@ class QZoneParser(BaseParser):
         return result
 
     def _read_comment(
-        self, row: object, *, include_replies: bool = True
+        self,
+        row: object,
+        sticker_sources: dict[str, MediaSource],
+        *,
+        include_replies: bool = True,
     ) -> Comment | None:
         match row:
             case {"content": str(content)} if text := unescape(content).strip():
@@ -265,9 +279,20 @@ class QZoneParser(BaseParser):
         )
         author = user.get("nickname") or row.get("name") or uin
         replies = row.get("replys") or row.get("list_3")
+        sticker_urls = {
+            match[0]: f"https://{self.COMMENT_STICKER_HOST}/qzone/em/{match[1]}.png"
+            for match in self.COMMENT_STICKER_PATTERN.finditer(text)
+        }
         return Comment(
             author=unescape(str(author or "QQ空间用户")),
             text=text,
+            body=catalog_comment_body(
+                text,
+                sticker_urls.keys(),
+                sticker_urls,
+                self.sticker_downloader,
+                sticker_sources,
+            ),
             timestamp=parse_comment_count(row.get("date") or row.get("create_time")),
             like_count=parse_comment_count(row.get("likeNum")),
             reply_count=parse_comment_count(row.get("replynum")),
@@ -280,7 +305,11 @@ class QZoneParser(BaseParser):
             replies=tuple(
                 reply
                 for child in replies[:5]
-                if (reply := self._read_comment(child, include_replies=False))
+                if (
+                    reply := self._read_comment(
+                        child, sticker_sources, include_replies=False
+                    )
+                )
                 is not None
             )
             if include_replies and isinstance(replies, list)

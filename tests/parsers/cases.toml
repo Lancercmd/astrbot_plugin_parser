@@ -365,8 +365,8 @@ desc = "虎扑 LPL 公开赛后主帖。"
 url = "https://bbs.hupu.com/644506852.html"
 
 [taptap.moment]
-desc = "TapTap 动态图文链接。"
-url = "https://www.taptap.cn/moment/538720011313743927"
+desc = "TapTap 动态链接，包含正文、视频和评论。"
+url = "https://www.taptap.cn/moment/882334670438535143"
 
 [taptap.explore]
 desc = "TapTap 探索区视频帖。"

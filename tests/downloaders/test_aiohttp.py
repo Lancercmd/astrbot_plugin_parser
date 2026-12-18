@@ -29,6 +29,27 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
 
 
 @pytest.mark.asyncio
+async def test_download_preserves_pre_encoded_query_when_requested(make_parser_config):
+    async def respond(request):
+        if request.raw_path != "/sticker?signature=abc%2Bdef%3D":
+            return web.Response(status=403)
+        return web.Response(body=b"sticker")
+
+    app = web.Application()
+    app.router.add_get("/sticker", respond)
+    downloader = AiohttpDownloader(
+        make_parser_config("douyin"), preserve_url_encoding=True
+    )
+    try:
+        async with TestServer(app) as server:
+            base = str(server.make_url("/sticker"))
+            path = await downloader.download(f"{base}?signature=abc%2Bdef%3D")
+            assert path.read_bytes() == b"sticker"
+    finally:
+        await downloader.close()
+
+
+@pytest.mark.asyncio
 async def test_trusted_download_rejects_redirect_outside_allowlist(
     monkeypatch, make_parser_config
 ):

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from .share_page import (
     QZoneImageRef,
     QZonePost,
-    deduplicate,
     first_string,
     normalize_url,
     pick_original_candidate,
@@ -79,10 +78,12 @@ def _apply_feed_media(
         feed, "albumid", "albumId", "album_id", "topicId", "topicid"
     )
     image_refs: list[QZoneImageRef] = []
+    video_position: int | None = None
     for index, photo in enumerate(photos):
         if not isinstance(photo, dict):
             continue
         if _feed_is_video(photo):
+            video_position = len(image_refs)
             video_url = next(
                 (
                     normalized
@@ -155,7 +156,8 @@ def _apply_feed_media(
 
     if image_refs:
         post.image_refs = image_refs
-        post.image_urls = deduplicate([ref.url for ref in image_refs])
+        if video_position is not None:
+            post.video_position = video_position
 
 
 async def upgrade_post_media(
@@ -216,7 +218,8 @@ async def upgrade_post_media(
         upgraded = await asyncio.gather(
             *(upgrade_image(ref) for ref in post.image_refs)
         )
-        post.image_urls = deduplicate(list(upgraded))
+        for ref, url in zip(post.image_refs, upgraded, strict=True):
+            ref.url = url
 
     if post.video_topic_id and post.video_pic_key:
         detail = await api.get_media_detail(

@@ -91,6 +91,19 @@ class Comment:
     author_liked: bool = False
     device: str = ""
 
+    def __post_init__(self) -> None:
+        if self.body:
+            object.__setattr__(
+                self,
+                "text",
+                "".join(
+                    part.fallback_text
+                    if isinstance(part, StickerContent)
+                    else part.text
+                    for part in self.body
+                ),
+            )
+
 
 @dataclass(repr=False, slots=True)
 class ParseResult:

@@ -1,6 +1,8 @@
 import re
+from asyncio import Lock
 from dataclasses import dataclass
 from math import isfinite
+from time import monotonic
 from typing import TYPE_CHECKING, ClassVar
 from urllib.parse import urlparse
 
@@ -20,11 +22,20 @@ from ...models import (
     Content,
     ImageContent,
     LivePhotoContent,
+    MediaSource,
     SearchResult,
     SendGroup,
+    StickerContent,
+    TextContent,
     VideoContent,
 )
-from ...utils.comments import comment_media_url, parse_comment_count
+from ...utils.comments import (
+    catalog_comment_body,
+    comment_media_url,
+    fetch_comment_json,
+    parse_comment_count,
+    split_comment_body,
+)
 from ...utils.cookie import CookieJar
 from ...utils.live_photo import combine_live_photos, live_photo
 from ...utils.media_files import generate_file_name
@@ -64,6 +75,17 @@ class DouyinParser(BaseParser):
     TTWID_REGISTER_URL: ClassVar[str] = (
         "https://ttwid.bytedance.com/ttwid/union/register/"
     )
+    COMMENT_STICKER_HOSTS = (
+        "p3-pc-sign.douyinpic.com",
+        "p9-pc-sign.douyinpic.com",
+        "p3-sign.douyinpic.com",
+        "p9-sign.douyinpic.com",
+        "p11-sign.douyinpic.com",
+        "p26-sign.douyinpic.com",
+        "p5-ex-gddgtc-sign.douyinpic.com",
+    )
+    COMMENT_STICKER_PATTERN = re.compile(r"\[[^\[\]\r\n]+\]")
+    IMAGE_STICKER_TOKEN = "[图片表情]"
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
@@ -84,6 +106,16 @@ class DouyinParser(BaseParser):
         )
         self.downloader = AiohttpDownloader(config, proxy=self.proxy)
         self._resources.push_async_callback(self.downloader.close)
+        self.sticker_downloader = AiohttpDownloader(
+            config,
+            proxy=self.proxy,
+            trusted_hosts=self.COMMENT_STICKER_HOSTS,
+            preserve_url_encoding=True,
+        )
+        self._resources.push_async_callback(self.sticker_downloader.close)
+        self._comment_sticker_urls: dict[str, str] = {}
+        self._comment_stickers_refresh_at = 0.0
+        self._comment_stickers_lock = Lock()
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
@@ -681,6 +713,7 @@ class DouyinParser(BaseParser):
         )
         media_headers = self._build_media_headers(referer)
         comments = []
+        sticker_sources: dict[str, MediaSource] = {}
         for row in rows[:limit]:
             match row:
                 case {"text": str(text), "user": dict(user)}:
@@ -712,9 +745,63 @@ class DouyinParser(BaseParser):
                                         headers=media_headers,
                                     )
                                 )
-            text = text.replace("[图片表情]", "").strip()
+            image_sticker = row.get("sticker")
+            if pictures and not isinstance(image_sticker, dict):
+                text = text.replace(self.IMAGE_STICKER_TOKEN, "")
+            text = text.strip()
             if not text and not pictures:
                 continue
+            body = ()
+            tokens = set(self.COMMENT_STICKER_PATTERN.findall(text)) - {
+                self.IMAGE_STICKER_TOKEN
+            }
+            if tokens:
+                body = catalog_comment_body(
+                    text,
+                    tokens,
+                    await self._get_comment_sticker_urls(),
+                    self.sticker_downloader,
+                    sticker_sources,
+                )
+            if self.IMAGE_STICKER_TOKEN in text and isinstance(image_sticker, dict):
+                candidates = []
+                for key in ("animate_url", "static_url"):
+                    match image_sticker.get(key):
+                        case {"url_list": list(urls)}:
+                            candidates.extend(
+                                url
+                                for value in urls
+                                if (
+                                    url := comment_media_url(
+                                        value, self.COMMENT_STICKER_HOSTS
+                                    )
+                                )
+                            )
+                if candidates:
+                    primary, *backups = dict.fromkeys(candidates)
+                    source = sticker_sources.get(primary)
+                    if source is None:
+                        source = self.sticker_downloader.download(
+                            primary,
+                            default_suffix=".png",
+                            headers=media_headers,
+                            backup_urls=tuple(backups),
+                        )
+                        sticker_sources[primary] = source
+                    stickers = {
+                        self.IMAGE_STICKER_TOKEN: StickerContent(
+                            source, self.IMAGE_STICKER_TOKEN, layout="block"
+                        )
+                    }
+                    body = tuple(
+                        item
+                        for part in body or (TextContent(text),)
+                        for item in (
+                            split_comment_body(part.text, stickers)
+                            if isinstance(part, TextContent)
+                            else (part,)
+                        )
+                    )
             avatar = None
             match user.get("avatar_thumb"):
                 case {"url_list": list(urls)}:
@@ -730,6 +817,7 @@ class DouyinParser(BaseParser):
                 Comment(
                     author=str(user.get("nickname") or ""),
                     text=text,
+                    body=body,
                     pictures=tuple(pictures),
                     avatar=self.downloader.download(
                         avatar, default_suffix=".jpg", headers=media_headers
@@ -743,6 +831,36 @@ class DouyinParser(BaseParser):
                 )
             )
         return comments, parse_comment_count(payload.get("total"))
+
+    async def _get_comment_sticker_urls(self) -> dict[str, str]:
+        async with self._comment_stickers_lock:
+            if monotonic() < self._comment_stickers_refresh_at:
+                return self._comment_sticker_urls
+
+            payload = await fetch_comment_json(
+                self.session,
+                "https://www.douyin.com/aweme/v1/web/emoji/list/",
+                params={"aid": "6383", "device_platform": "webapp"},
+                headers={"User-Agent": self.search_client.USER_AGENT},
+            )
+            urls = {}
+            rows = payload.get("emoji_list")
+            if payload.get("status_code") == 0 and isinstance(rows, list):
+                for row in rows:
+                    match row:
+                        case {
+                            "display_name": str(token),
+                            "emoji_url": {"url_list": list(candidates)},
+                        }:
+                            for candidate in candidates:
+                                if url := comment_media_url(
+                                    candidate, self.COMMENT_STICKER_HOSTS
+                                ):
+                                    urls[token] = url
+                                    break
+            self._comment_sticker_urls = urls
+            self._comment_stickers_refresh_at = monotonic() + (3600 if urls else 60)
+            return urls
 
     async def _fetch_work_detail(self, work_id: str) -> VideoData | None:
         headers = self._sync_headers_for_url(

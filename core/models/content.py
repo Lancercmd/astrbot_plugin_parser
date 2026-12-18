@@ -1,6 +1,7 @@
 """解析结果中的内容组件"""
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from .media import MediaSource
 
@@ -26,12 +27,13 @@ class TextContent(Content):
 
 @dataclass(frozen=True, slots=True)
 class StickerContent(Content):
-    """行内贴图"""
+    """A sticker displayed inline or on its own line."""
 
     source: MediaSource
     """贴图的媒体来源"""
     fallback_text: str
     """贴图无法显示时使用的文字"""
+    layout: Literal["inline", "block"] = "inline"
 
 
 @dataclass(slots=True)

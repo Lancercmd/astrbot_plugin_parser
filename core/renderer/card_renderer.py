@@ -175,7 +175,7 @@ class ExtraSectionData(SectionData):
 @dataclass(frozen=True, slots=True)
 class CommentRow:
     author: str
-    body_lines: list[list[tuple[int, str | PILImage]]]
+    body_lines: list[list[tuple[int, str | PILImage]] | PILImage]
     likes: str
     likes_offset: int
     avatar: PILImage | None
@@ -271,6 +271,7 @@ class Renderer:
     COMMENT_REPLY_LIMIT = 2
     COMMENT_SINGLE_PICTURE_SIZE = (240, 180)
     COMMENT_MULTI_PICTURE_SIZE = (144, 128)
+    COMMENT_BLOCK_STICKER_SIZE = 160
     COMMENT_PICTURE_LIMIT = 3
     COMMENT_PICTURE_GAP = 8
     COMMENT_MEDIA_TIMEOUT = 3
@@ -673,19 +674,18 @@ class Renderer:
                 line_height = max(line_height, picture.height)
             pictures_height = picture_y + line_height
 
-            stickers = {
-                part: image
-                for part in comment.body
-                if isinstance(part, StickerContent)
-                if (
-                    image := self._load_comment_image(
-                        paths.get(part.source),
-                        (sticker_size, sticker_size),
-                        allow_upscale=True,
-                    )
-                )
-                is not None
-            }
+            stickers = {}
+            for part in comment.body:
+                if not isinstance(part, StickerContent) or part in stickers:
+                    continue
+                inline = part.layout == "inline"
+                size = sticker_size if inline else self.COMMENT_BLOCK_STICKER_SIZE
+                if image := self._load_comment_image(
+                    paths.get(part.source),
+                    (min(size, row_width), size),
+                    allow_upscale=inline,
+                ):
+                    stickers[part] = image
             message = comment.text or (
                 "[图片]" if comment.pictures and not pictures else ""
             )
@@ -743,7 +743,12 @@ class Renderer:
                     likes_offset = 0
             text_height = fonts.comment_author_font.line_height
             for block_height in (
-                len(body) * fonts.text_font.line_height,
+                sum(
+                    line.height + 2 * self.COMMENTS_LINE_GAP
+                    if isinstance(line, PILImage)
+                    else fonts.text_font.line_height
+                    for line in body
+                ),
                 pictures_height,
                 len(details) * fonts.comment_meta_font.line_height,
             ):
@@ -796,7 +801,7 @@ class Renderer:
         body: tuple[TextContent | StickerContent, ...],
         width: int,
         stickers: dict[StickerContent, PILImage],
-    ) -> list[list[tuple[int, str | PILImage]]]:
+    ) -> list[list[tuple[int, str | PILImage]] | PILImage]:
         font = self.fontset.text_font
         if not stickers:
             text = "".join(
@@ -810,31 +815,47 @@ class Renderer:
                 )
             ]
 
-        paragraphs: list[list[tuple[str | PILImage, int]]] = [[]]
+        paragraphs: list[list[tuple[str | PILImage, int]] | PILImage] = []
+        tokens: list[tuple[str | PILImage, int]] = []
         for part in body:
             if (
                 isinstance(part, StickerContent)
                 and (image := stickers.get(part)) is not None
             ):
-                paragraphs[-1].append((image, font.pixel_size))
+                if part.layout == "block":
+                    if any(
+                        not isinstance(token, str) or token.strip()
+                        for token, _ in tokens
+                    ):
+                        paragraphs.append(tokens)
+                    paragraphs.append(image)
+                    tokens = []
+                else:
+                    tokens.append((image, font.pixel_size))
                 continue
             text = part.text if isinstance(part, TextContent) else part.fallback_text
             for index, segment in enumerate(text.split("\n")):
                 if index:
-                    paragraphs.append([])
+                    paragraphs.append(tokens)
+                    tokens = []
                 for node in parse_lines([segment])[0]:
                     if node.type is NodeType.EMOJI:
-                        paragraphs[-1].append((node.content, font.pixel_size))
+                        tokens.append((node.content, font.pixel_size))
                     else:
-                        paragraphs[-1].extend(
+                        tokens.extend(
                             (char, ceil(font.font.getlength(char)))
                             for char in node.content
                         )
-        lines: list[list[tuple[int, str | PILImage]]] = []
-        for tokens in paragraphs:
+        if tokens or not paragraphs or not isinstance(paragraphs[-1], PILImage):
+            paragraphs.append(tokens)
+        lines: list[list[tuple[int, str | PILImage]] | PILImage] = []
+        for paragraph in paragraphs:
+            if isinstance(paragraph, PILImage):
+                lines.append(paragraph)
+                continue
             line: list[tuple[int, str | PILImage]] = []
             x = 0
-            for token, advance in tokens:
+            for token, advance in paragraph:
                 if x and x + advance > width:
                     lines.append(line)
                     line = []
@@ -1412,6 +1433,11 @@ class Renderer:
             if row.body_lines:
                 body_y += self.COMMENTS_LINE_GAP
                 for line in row.body_lines:
+                    if isinstance(line, PILImage):
+                        body_y += self.COMMENTS_LINE_GAP
+                        ctx.image.paste(line, (text_x, body_y), line)
+                        body_y += line.height + self.COMMENTS_LINE_GAP
+                        continue
                     for offset, content in line:
                         if isinstance(content, str):
                             await self.text(

@@ -92,6 +92,15 @@ class WebMedia:
         name = self.content.name if isinstance(self.content, FileContent) else None
         return self.path.name if self.path is not None and not name else name
 
+    @property
+    def preview_status(self) -> str:
+        """Return the browser preview state independently of file availability."""
+        if self.kind not in {"image", "audio", "video"}:
+            return "unavailable"
+        if self.status == "ready" and not self.preview_url:
+            return "unavailable"
+        return self.status
+
     def to_payload(self) -> dict:
         """Serialize the item for the plugin view."""
         content = self.content
@@ -113,6 +122,7 @@ class WebMedia:
             if isinstance(content, (ImageContent, GraphicsContent))
             else None,
             "status": self.status,
+            "preview_status": self.preview_status,
             "name": self.name,
             "url": self.preview_url,
             "cover": self.cover,
@@ -363,7 +373,11 @@ class WebController:
                 await self._publish_media(media, update.path, update.size_bytes)
                 if media.preview_url:
                     return json_response(
-                        {"status": media.status, "url": media.preview_url}
+                        {
+                            "status": media.status,
+                            "preview_status": media.preview_status,
+                            "url": media.preview_url,
+                        }
                     )
         except Exception as exc:
             logger.debug(
@@ -467,6 +481,7 @@ class WebController:
         self, job: ParseJob, text: str, platform: str | None = None
     ) -> None:
         media_by_source: dict[MediaSource, list[WebMedia]] = {}
+        sticker_indexes: dict[MediaSource, int] = {}
         now = time()
 
         def add_media(item: WebMedia) -> int:
@@ -480,8 +495,17 @@ class WebController:
             body = []
             for part in comment.body:
                 if isinstance(part, StickerContent):
-                    sticker = add_media(WebMedia("image", part.source.origin))
-                    body.append({"text": part.fallback_text, "image": sticker})
+                    source = part.source.origin
+                    if (sticker := sticker_indexes.get(source)) is None:
+                        sticker = add_media(WebMedia("image", source))
+                        sticker_indexes[source] = sticker
+                    body.append(
+                        {
+                            "text": part.fallback_text,
+                            "image": sticker,
+                            "layout": part.layout,
+                        }
+                    )
                 else:
                     body.append({"text": part.text})
             return {
@@ -501,6 +525,7 @@ class WebController:
                 ],
                 "body": body,
                 "replies": [serialize_comment(reply) for reply in comment.replies],
+                "reply_count": comment.reply_count,
                 "location": comment.location,
                 "device": comment.device,
                 "reply_to": comment.reply_to,

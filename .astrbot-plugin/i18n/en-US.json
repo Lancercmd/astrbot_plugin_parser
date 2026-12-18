@@ -35,6 +35,8 @@
       "repost": "Original post",
       "comments": "Comments",
       "commentLikes": "Likes",
+      "commentOneReply": "{count}reply",
+      "commentReplies": "{count}replies",
       "commentPinned": "Pinned",
       "commentJustNow": "Just now",
       "commentAuthorLiked": "Liked by author",

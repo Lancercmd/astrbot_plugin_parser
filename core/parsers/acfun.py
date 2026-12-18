@@ -16,15 +16,15 @@ from ..models import (
     Comment,
     Content,
     ImageContent,
+    MediaSource,
     SearchResult,
-    StickerContent,
     VideoContent,
 )
 from ..utils.comments import (
+    catalog_comment_body,
     comment_media_url,
     fetch_comment_json,
     parse_comment_count,
-    split_comment_body,
 )
 from ..utils.cookie import CookieJar
 from .base import BaseParser, Platform, handle
@@ -245,6 +245,7 @@ class AcfunParser(BaseParser):
             return [], None
 
         comments = []
+        sticker_sources: dict[str, MediaSource] = {}
         rows = payload.get("rootComments")
         if isinstance(rows, list):
             for row in rows:
@@ -253,19 +254,15 @@ class AcfunParser(BaseParser):
                 text = row.get("content")
                 if not isinstance(text, str) or not (text := text.strip()):
                     continue
-                stickers = {}
+                body = ()
                 if tokens := set(self.COMMENT_STICKER_PATTERN.findall(text)):
-                    sticker_urls = await self._get_comment_sticker_urls()
-                    stickers = {
-                        token: StickerContent(
-                            self.comment_downloader.download(
-                                url, default_suffix=".png"
-                            ),
-                            token,
-                        )
-                        for token in tokens
-                        if (url := sticker_urls.get(token))
-                    }
+                    body = catalog_comment_body(
+                        text,
+                        tokens,
+                        await self._get_comment_sticker_urls(),
+                        self.comment_downloader,
+                        sticker_sources,
+                    )
                 timestamp = parse_comment_count(row.get("timestamp"))
                 if timestamp is not None and timestamp >= 10**12:
                     timestamp //= 1000
@@ -295,7 +292,7 @@ class AcfunParser(BaseParser):
                     Comment(
                         author=str(row.get("userName") or "AcFun 用户"),
                         text=text,
-                        body=split_comment_body(text, stickers) if stickers else (),
+                        body=body,
                         timestamp=timestamp,
                         like_count=parse_comment_count(row.get("likeCount")),
                         avatar=self.comment_downloader.download(

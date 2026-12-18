@@ -35,6 +35,8 @@
       "repost": "转发原帖",
       "comments": "评论区",
       "commentLikes": "赞",
+      "commentOneReply": "{count}条回复",
+      "commentReplies": "{count}条回复",
       "commentPinned": "置顶",
       "commentJustNow": "刚刚",
       "commentAuthorLiked": "作者点赞",

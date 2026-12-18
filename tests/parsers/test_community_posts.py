@@ -1,24 +1,132 @@
 """Test TapTap and Linux DO community post parsing."""
 
 import json
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import (
     LoginRequiredError,
+    ParseException,
     VerificationRequiredError,
 )
-from data.plugins.astrbot_plugin_parser.core.models import ImageContent, TextContent
+from data.plugins.astrbot_plugin_parser.core.models import (
+    ImageContent,
+    MediaSource,
+    StickerContent,
+    TextContent,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers import LinuxDoParser, TapTapParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES
 
 
 @pytest.mark.asyncio
-async def test_taptap_preserves_inline_images_and_footer(
+async def test_taptap_search_returns_parseable_posts_in_upstream_order(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(TapTapParser)
+    url = CASES["taptap"]["moment"].url
+    post_id = url.rsplit("/", 1)[-1]
+    cover = "https://img.tapimg.com/cover.jpg"
+    first = {
+        "type": "moment",
+        "moment": {
+            "id_str": post_id,
+            "author": {"user": {"name": "Studio"}},
+            "sharing": {"title": "Announcement", "image": {"small_url": cover}},
+        },
+        "search_content": {"summary": "New update"},
+    }
+    http.get.side_effect = [
+        body_response(
+            json.dumps(
+                {
+                    "data": {
+                        "list": [
+                            first,
+                            {"type": "app", "app": {"id": 7}},
+                            first,
+                            {"type": "moment", "moment": {"id_str": "bad/id"}},
+                            {
+                                "type": "moment",
+                                "moment": {
+                                    "id_str": "123",
+                                    "sharing": {
+                                        "description": "A post without a title",
+                                        "image": {
+                                            "url": "https://untrusted.test/a.jpg"
+                                        },
+                                    },
+                                },
+                            },
+                        ]
+                    }
+                }
+            )
+        ),
+        body_response(
+            json.dumps(
+                {
+                    "data": {
+                        "moment": {
+                            "id_str": post_id,
+                            "topic": {"title": "Announcement"},
+                        }
+                    }
+                }
+            )
+        ),
+    ]
+
+    assert parser.supports_search
+    primary, secondary = await parser.search("  TapTap  ", page=2, count=2)
+    request_url = urlsplit(http.get.call_args.args[0])
+    assert request_url.path == "/webapiv2/search/v2/community"
+    query = parse_qs(request_url.query)
+    assert query["kw"] == ["TapTap"]
+    assert query["from"] == query["limit"] == ["2"]
+    assert "PN=WebApp" in query["X-UA"][0]
+    assert primary.url == url
+    assert (primary.title, primary.subtitle, primary.author) == (
+        "Announcement",
+        "New update",
+        "Studio",
+    )
+    assert primary.thumbnail == cover and primary.thumbnail_via_server
+    assert secondary.url == "https://www.taptap.cn/moment/123"
+    assert secondary.title == "A post without a title"
+    assert not secondary.thumbnail
+    downloader.download.assert_not_called()
+    assert isinstance(parser.search_thumbnail(primary), ImageContent)
+    downloader.download.assert_called_once_with(cover, default_suffix=".jpg")
+    parsed = await parser.parse(*parser.search_url(primary.url))
+    assert parsed.title == primary.title
+
+
+@pytest.mark.asyncio
+async def test_taptap_search_distinguishes_no_results_from_invalid_response(
     make_parser, http, body_response
 ):
     parser = make_parser(TapTapParser)
+    http.get.side_effect = [
+        body_response('{"success": true, "data": {"list": []}}'),
+        body_response('{"success": true, "data": {}}'),
+    ]
+
+    assert await parser.search("TapTap") == []
+    with pytest.raises(ParseException, match="invalid result list"):
+        await parser.search("TapTap")
+
+
+@pytest.mark.asyncio
+async def test_taptap_preserves_inline_images_and_footer(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(TapTapParser)
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
+        url, AsyncMock()
+    )
     url = CASES["taptap"]["moment"].url
     post_id = url.rsplit("/", 1)[-1]
     http.get.side_effect = [
@@ -45,9 +153,10 @@ async def test_taptap_preserves_inline_images_and_footer(
                                     {
                                         "type": "image",
                                         "info": {
-                                            "img": {
+                                            "image": {
                                                 "original_url": "https://img.tapimg.com/inline.jpg"
-                                            }
+                                            },
+                                            "img_url": "https://img.tapimg.com/preview.jpg",
                                         },
                                     },
                                     {
@@ -56,6 +165,9 @@ async def test_taptap_preserves_inline_images_and_footer(
                                     },
                                 ]
                             },
+                            "images": [
+                                {"original_url": "https://img.tapimg.com/inline.jpg"}
+                            ],
                             "footer_images": [
                                 {"original_url": "https://img.tapimg.com/footer.jpg"}
                             ],
@@ -79,6 +191,101 @@ async def test_taptap_preserves_inline_images_and_footer(
         ImageContent,
     ]
     assert result.send_groups[0].contents[1:] == result.contents
+    assert [item.url for item in result.img_contents] == [
+        "https://img.tapimg.com/inline.jpg",
+        "https://img.tapimg.com/footer.jpg",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_taptap_comment_emoji_preserves_text_order_and_actual_pictures(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(TapTapParser)
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
+        url, AsyncMock()
+    )
+    parser.cfg.rules.max_comments = 1
+    url = CASES["taptap"]["moment"].url
+    post_id = url.rsplit("/", 1)[-1]
+    emoji = {
+        "type": "tap_emoji",
+        "text": "[表情_微笑]",
+        "info": {
+            "style": "inline",
+            "img": {"original_url": "https://img.tapimg.com/smile.png"},
+        },
+    }
+    http.get.side_effect = [
+        body_response(
+            json.dumps(
+                {"data": {"moment": {"id_str": post_id, "topic": {"title": "Post"}}}}
+            )
+        ),
+        body_response(
+            json.dumps(
+                {
+                    "data": {
+                        "list": [
+                            {
+                                "contents": {
+                                    "json": [
+                                        {
+                                            "type": "paragraph",
+                                            "children": [
+                                                {"text": "Before "},
+                                                emoji,
+                                                {"text": " after"},
+                                            ],
+                                        },
+                                        {
+                                            "type": "image",
+                                            "info": {
+                                                "img_url": "https://img.tapimg.com/comment.jpg",
+                                            },
+                                        },
+                                    ]
+                                },
+                                "images": [
+                                    {
+                                        "original_url": "https://img.tapimg.com/comment.jpg"
+                                    }
+                                ],
+                                "child_posts": [
+                                    {"contents": {"json": [{**emoji, "text": ""}]}},
+                                    {
+                                        "contents": {
+                                            "json": [{"type": "tap_emoji", "text": ""}]
+                                        }
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                }
+            )
+        ),
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    (comment,) = result.comments
+    assert comment.text == "Before [表情_微笑] after"
+    before, sticker, after = comment.body
+    assert isinstance(before, TextContent) and before.text == "Before "
+    assert isinstance(sticker, StickerContent) and sticker.layout == "inline"
+    assert isinstance(after, TextContent) and after.text == " after"
+    assert [picture.url for picture in comment.pictures] == [
+        "https://img.tapimg.com/comment.jpg"
+    ]
+    labeled_reply, missing_reply = comment.replies
+    (reply_sticker,) = labeled_reply.body
+    assert (
+        isinstance(reply_sticker, StickerContent)
+        and reply_sticker.source is sticker.source
+    )
+    assert labeled_reply.text == missing_reply.text == "[表情]"
+    assert not labeled_reply.pictures and not missing_reply.body
 
 
 @pytest.mark.asyncio

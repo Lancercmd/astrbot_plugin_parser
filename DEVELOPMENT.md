@@ -274,7 +274,7 @@ async with self.session.get(url, headers=headers) as response:
 
 - 常规结果只填 `contents`。需要指定内容次序时，提供有序的 `send_groups`，发送器会按顺序合并内容。 [知乎内容顺序示例](core/parsers/zhihu/parser.py)
 
-- 文章引用、正文链接和投票分别使用 `QuoteContent`、`LinkContent` 和 `PollContent`。公开服务通过 `ContentItem.text` 返回这些内容的文本表示。评论的 `body` 可按顺序混排 `TextContent` 和 `StickerContent`，贴图加载失败时显示原占位文本。 [内容模型](core/models/content.py) · [公开服务适配](core/public_api.py)
+- 文章引用、正文链接和投票分别使用 `QuoteContent`、`LinkContent` 和 `PollContent`。公开服务通过 `ContentItem.text` 返回这些内容的文本表示。评论的 `body` 可按顺序混排 `TextContent` 和 `StickerContent`。提供 `body` 时，模型用各片段的文本及贴图的 `fallback_text` 生成 `text`。普通评论直接填写 `text`。贴图加载失败时显示原占位文本。 [内容模型](core/models/content.py) · [评论模型](core/models/result.py) · [公开服务适配](core/public_api.py)
 
 - 发送组可通过 `render_card` 和 `forward` 显式覆盖信息卡渲染和合并转发。字段为 `None` 时使用发送配置中的信息卡开关和 aiocqhttp 合并转发阈值。会话开关、命令文案、渲染和实际发送由调用层处理。 [发送实现](core/sender.py)
 

@@ -1,14 +1,14 @@
-from asyncio import gather
+from asyncio import Lock, gather
 from contextlib import suppress
 from email.utils import parsedate_to_datetime
 from html import unescape
-from re import Match, sub
-from time import time
+from re import Match, compile, sub
+from time import monotonic, time
 from typing import Any, ClassVar
 
 import msgspec
 from aiohttp import ClientError
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, NavigableString, Tag
 from msgspec import Struct
 
 from ...config import PluginConfig
@@ -22,15 +22,24 @@ from ...models import (
     Content,
     GraphicsContent,
     ImageContent,
+    MediaSource,
     ParseResult,
     SearchResult,
+    SendGroup,
+    StickerContent,
+    TextContent,
     VideoContent,
 )
-from ...utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
+from ...utils.comments import (
+    catalog_comment_body,
+    comment_media_url,
+    fetch_comment_json,
+    parse_comment_count,
+)
 from ...utils.cookie import CookieJar, parse_cookie_header
 from ...utils.live_photo import live_photo
 from ...utils.url import is_trusted_https_url
-from ...utils.webpage import read_page_body
+from ...utils.webpage import MOBILE_PAGE_HEADERS, read_page_body
 from ..base import BaseParser, ParseException, Platform, handle
 from .login import WeiboLoginProvider
 from .search import COVER_DOMAINS, MOBILE_URL, WeiboSearch
@@ -45,6 +54,9 @@ class WeiBoParser(BaseParser):
     MOBILE_BASE_URL: ClassVar[str] = MOBILE_URL
     VIDEO_BASE_URL: ClassVar[str] = "https://h5.video.weibo.com"
     LIVE_MEDIA_DOMAINS = ("sinaimg.cn", "weibo.com", "weibocdn.com")
+    ARTICLE_COMMENTS_URL = "https://card.weibo.com/article/m/aj/comment"
+    COMMENT_STICKER_HOSTS = ("face.t.sinajs.cn",)
+    COMMENT_STICKER_PATTERN = compile(r"\[[^\[\]\r\n]+\]")
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
@@ -67,6 +79,13 @@ class WeiBoParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self.sticker_downloader = AiohttpDownloader(
+            config, proxy=self.proxy, trusted_hosts=self.COMMENT_STICKER_HOSTS
+        )
+        self._resources.push_async_callback(self.sticker_downloader.close)
+        self._comment_sticker_urls: dict[str, str] = {}
+        self._comment_stickers_refresh_at = 0.0
+        self._comment_stickers_lock = Lock()
         self._search = WeiboSearch(
             proxy=self.proxy, timeout=config.network.common_timeout
         )
@@ -215,6 +234,7 @@ class WeiBoParser(BaseParser):
 
         soup = BeautifulSoup(data.content, "html.parser")
         contents: list[Content] = []
+        chat_contents: list[Content] = []
         text_buffer: list[str] = []
 
         for element in soup.find_all(["p", "img"]):
@@ -232,13 +252,17 @@ class WeiBoParser(BaseParser):
                 if isinstance(src, str):
                     text = "\n\n".join(text_buffer)
                     alt = element.get("alt")
-                    contents.append(
-                        GraphicsContent(
-                            self.downloader.download(src, default_suffix=".jpg"),
-                            text=text,
-                            alt=alt if isinstance(alt, str) else "",
-                        )
+                    graphics = GraphicsContent(
+                        self.downloader.download(src, default_suffix=".jpg"),
+                        text=text,
+                        alt=alt if isinstance(alt, str) else "",
                     )
+                    contents.append(graphics)
+                    if text:
+                        chat_contents.append(TextContent(text))
+                    chat_contents.append(ImageContent(graphics.source))
+                    if graphics.alt:
+                        chat_contents.append(TextContent(graphics.alt))
                     text_buffer.clear()
 
         author = Author(
@@ -251,6 +275,10 @@ class WeiBoParser(BaseParser):
         )
 
         end_text = "\n\n".join(text_buffer)
+        if end_text:
+            trailing = TextContent(end_text)
+            contents.append(trailing)
+            chat_contents.append(trailing)
 
         result = self.result(
             url=data.url,
@@ -259,10 +287,9 @@ class WeiBoParser(BaseParser):
             timestamp=data.create_at_unix,
             text=end_text,
             contents=contents,
+            send_groups=[SendGroup(contents=chat_contents)],
         )
-        await self._add_comments(
-            result, "https://card.weibo.com/article/m/aj/comment", {"id": _id}
-        )
+        await self._add_comments(result, self.ARTICLE_COMMENTS_URL, {"id": _id})
         return result
 
     async def parse_fid(self, fid: str):
@@ -451,6 +478,8 @@ class WeiBoParser(BaseParser):
             return
         headers = {**self.headers, "accept": "application/json"}
         if endpoint == f"{self.MOBILE_BASE_URL}/comments/hotflow":
+            headers.update(MOBILE_PAGE_HEADERS)
+            headers["X-Requested-With"] = "XMLHttpRequest"
             headers["referer"] = f"{self.MOBILE_BASE_URL}/detail/{params['mid']}"
         if cookie := self.cookiejar.get_cookie_header_for_url(endpoint):
             headers["Cookie"] = cookie
@@ -464,19 +493,34 @@ class WeiBoParser(BaseParser):
                 result.comment_count = total
             data = data.get("data", data.get("comments"))
         if isinstance(data, list):
+            sticker_sources: dict[str, MediaSource] = {}
             result.comments = [
                 comment
                 for row in data[:limit]
-                if (comment := self._read_comment(row, include_replies=True))
+                if (
+                    comment := await self._read_comment(
+                        row,
+                        sticker_sources,
+                        include_replies=True,
+                        use_sticker_catalog=endpoint == self.ARTICLE_COMMENTS_URL,
+                    )
+                )
                 is not None
             ]
 
-    def _read_comment(
-        self, row: object, *, include_replies: bool = False
+    async def _read_comment(
+        self,
+        row: object,
+        sticker_sources: dict[str, MediaSource],
+        *,
+        include_replies: bool = False,
+        use_sticker_catalog: bool = False,
     ) -> Comment | None:
         if not isinstance(row, dict):
             return None
-        html = row.get("text_raw") or row.get("text")
+        html = row.get("text")
+        if not isinstance(html, str) or "<img" not in html.lower():
+            html = row.get("text_raw") or html
         if not isinstance(html, str):
             return None
         user = row.get("user", row.get("user_info"))
@@ -484,11 +528,50 @@ class WeiBoParser(BaseParser):
         soup = BeautifulSoup(html, "html.parser")
         for tag in soup.select("script, style, template"):
             tag.decompose()
+        sticker_nodes: dict[int, StickerContent] = {}
         for image in soup.find_all("img"):
-            image.replace_with(str(image.get("alt") or ""))
+            fallback = str(image.get("alt") or "")
+            node = NavigableString(fallback)
+            image.replace_with(node)
+            if fallback and (
+                url := comment_media_url(image.get("src"), self.COMMENT_STICKER_HOSTS)
+            ):
+                if (source := sticker_sources.get(url)) is None:
+                    source = self.sticker_downloader.download(
+                        url, default_suffix=".png"
+                    )
+                    sticker_sources[url] = source
+                sticker_nodes[id(node)] = StickerContent(source, fallback)
         for line_break in soup.find_all("br"):
             line_break.replace_with("\n")
         message = soup.get_text().strip()
+        body: list[TextContent | StickerContent] = []
+        if sticker_nodes:
+            pending_text: list[str] = []
+            for node in soup.strings:
+                if (sticker := sticker_nodes.get(id(node))) is None:
+                    pending_text.append(str(node))
+                    continue
+                if pending_text:
+                    text = "".join(pending_text)
+                    if not body:
+                        text = text.lstrip()
+                    if text:
+                        body.append(TextContent(text))
+                    pending_text.clear()
+                body.append(sticker)
+            if text := "".join(pending_text).rstrip():
+                body.append(TextContent(text))
+        parts = tuple(body)
+        if use_sticker_catalog and not parts:
+            if tokens := set(self.COMMENT_STICKER_PATTERN.findall(message)):
+                parts = catalog_comment_body(
+                    message,
+                    tokens,
+                    await self._get_comment_sticker_urls(),
+                    self.sticker_downloader,
+                    sticker_sources,
+                )
         pictures = []
         if isinstance(photos := row.get("pic_infos"), dict):
             for photo in photos.values():
@@ -501,19 +584,41 @@ class WeiBoParser(BaseParser):
                         )
         if not message and not pictures:
             return None
-        avatar = comment_media_url(
-            user.get("profile_image_url"), self.LIVE_MEDIA_DOMAINS
+        avatars = tuple(
+            dict.fromkeys(
+                url
+                for key in ("avatar_hd", "avatar_large", "profile_image_url")
+                if (url := comment_media_url(user.get(key), self.LIVE_MEDIA_DOMAINS))
+            )
         )
         timestamp = parse_comment_count(row.get("created_at_unix"))
         if timestamp is None and isinstance(created := row.get("created_at"), str):
             with suppress(ValueError, TypeError, OSError, OverflowError):
                 timestamp = int(parsedate_to_datetime(created).timestamp())
         replies = row.get("comments")
+        parsed_replies = (
+            [
+                comment
+                for child in replies[:5]
+                if (
+                    comment := await self._read_comment(
+                        child, sticker_sources, use_sticker_catalog=use_sticker_catalog
+                    )
+                )
+                is not None
+            ]
+            if include_replies and isinstance(replies, list)
+            else []
+        )
+        location = row.get("source")
         return Comment(
             author=str(user.get("screen_name") or ""),
             text=message,
-            avatar=self.downloader.download(avatar, default_suffix=".jpg")
-            if avatar
+            body=parts,
+            avatar=self.downloader.download(
+                avatars[0], default_suffix=".jpg", backup_urls=avatars[1:]
+            )
+            if avatars
             else None,
             pictures=tuple(pictures),
             timestamp=timestamp,
@@ -521,14 +626,40 @@ class WeiBoParser(BaseParser):
                 row.get("like_count", row.get("like_counts"))
             ),
             reply_count=parse_comment_count(row.get("total_number")),
-            replies=tuple(
-                comment
-                for child in replies[:5]
-                if (comment := self._read_comment(child)) is not None
-            )
-            if include_replies and isinstance(replies, list)
-            else (),
+            location=location.strip() if isinstance(location, str) else "",
+            author_liked=row.get("isLikedByMblogAuthor") is True,
+            replies=tuple(parsed_replies),
         )
+
+    async def _get_comment_sticker_urls(self) -> dict[str, str]:
+        async with self._comment_stickers_lock:
+            if monotonic() < self._comment_stickers_refresh_at:
+                return self._comment_sticker_urls
+
+            urls = {}
+            try:
+                async with self.session.get(
+                    "https://api.weibo.com/2/emotions.json",
+                    params={"source": "1362404091"},
+                    headers=COMMON_HEADER,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status == 200:
+                        rows = msgspec.json.decode(
+                            await read_page_body(response), type=list
+                        )
+                        for row in rows:
+                            match row:
+                                case {"phrase": str(token), "url": str(candidate)}:
+                                    if url := comment_media_url(
+                                        candidate, self.COMMENT_STICKER_HOSTS
+                                    ):
+                                        urls[token] = url
+            except (ClientError, TimeoutError, msgspec.DecodeError, ParseException):
+                pass
+            self._comment_sticker_urls = urls
+            self._comment_stickers_refresh_at = monotonic() + (3600 if urls else 60)
+            return urls
 
     async def _extend_status_text(
         self, data: "WeiboData", headers: dict[str, str]

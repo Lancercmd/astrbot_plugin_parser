@@ -441,6 +441,7 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
                 body=(TextContent("Hello "), StickerContent(missing, "[smile]")),
                 pinned=True,
                 device="OnePlus PLU110",
+                reply_count=12,
                 replies=(
                     Comment(
                         "Author", "Reply", timestamp=int(now) - 180, reply_to="Reader"
@@ -476,7 +477,9 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
     assert comment["timestamp"] == posted
     assert comment["timestamp_display"] == "11-30"
     assert comment["device"] == "OnePlus PLU110"
+    assert comment["reply_count"] == 12
     assert comment["replies"][0]["reply_to"] == "Reader"
+    assert comment["replies"][0]["reply_count"] is None
     assert comment["replies"][0]["device"] == ""
     assert comment["replies"][0]["text"] == "Reply"
     assert comment["replies"][0]["timestamp_display"] == [3, "minute"]
@@ -485,6 +488,7 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
     assert sticker["text"] == "[smile]"
     media = payload["media"]
     assert media[sticker["image"]]["status"] == "failed"
+    assert media[sticker["image"]]["preview_status"] == "failed"
     for index in (comment["avatar"], *comment["pictures"]):
         assert media[index]["url"] == "/api/v1/files/tokens/preview-token"
 
@@ -495,15 +499,23 @@ async def test_webp_comment_sticker_has_preview_without_system_mime_mapping(
 ):
     path = tmp_path / "sticker.webp"
     Image.new("RGB", (1, 1)).save(path, format="WEBP")
+    unknown_path = tmp_path / "unrecognized.image"
+    unknown_path.write_bytes(b"unrecognized media")
     monkeypatch.setattr(web_controller, "guess_type", lambda _: (None, None))
     token_text = "[捂脸]"
+    sticker_source = MediaSource.from_path(path)
     parsed = ParseResult(
         Platform("kuaishou", "Kuaishou"),
         comments=[
             Comment(
                 "Reader",
-                token_text,
-                body=(StickerContent(MediaSource.from_path(path), token_text),),
+                "Stale text",
+                body=(
+                    StickerContent(sticker_source, token_text),
+                    TextContent(" again "),
+                    StickerContent(sticker_source, token_text, layout="block"),
+                ),
+                pictures=(MediaSource.from_path(unknown_path),),
             )
         ],
     )
@@ -520,13 +532,28 @@ async def test_webp_comment_sticker_has_preview_without_system_mime_mapping(
         response = await controller.result()
     payload = json.loads(bytes(response.body))
     (comment,) = payload["result"]["comments"]
-    (sticker,) = comment["body"]
+    sticker, _, repeated = comment["body"]
+    assert comment["text"] == f"{token_text} again {token_text}"
     assert sticker["text"] == token_text
+    assert sticker["layout"] == "inline"
+    assert repeated["layout"] == "block"
+    assert repeated["image"] == sticker["image"]
     media = payload["media"][sticker["image"]]
     assert media["status"] == "ready"
+    assert media["preview_status"] == "ready"
     assert media["url"].startswith("/api/v1/files/tokens/")
     preview = await get_token_file(media["url"].rsplit("/", 1)[-1], FileService())
     assert Path(preview.path) == path.resolve()
+    (picture_index,) = comment["pictures"]
+    picture = payload["media"][picture_index]
+    assert (picture["status"], picture["preview_status"], picture["url"]) == (
+        "ready",
+        "unavailable",
+        None,
+    )
+    with bind_request(query=f"id={key}&item={picture_index}"):
+        download = await controller.download()
+    assert download.path == unknown_path.resolve()
 
 
 @pytest.mark.asyncio

@@ -1,14 +1,17 @@
 """Test Weibo statuses, reposts, videos, and articles."""
 
 import json
+from unittest.mock import call
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ContentUnavailableError
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GraphicsContent,
     ImageContent,
     LivePhotoContent,
+    StickerContent,
     TextContent,
     VideoContent,
 )
@@ -88,6 +91,11 @@ async def test_status_comments_use_live_photo_still_and_keep_embedded_reply(
     url = CASES["weibo"]["status"].url
     still = "https://wx1.sinaimg.cn/large/comment.jpg"
     clip = "https://livephoto.us.sinaimg.cn/comment.mov"
+    avatar_hd = "https://wx1.sinaimg.cn/large/avatar.jpg"
+    avatar_thumb = "https://wx1.sinaimg.cn/thumb180/avatar.jpg"
+    sticker_url = (
+        "https://face.t.sinajs.cn/t4/appstyle/expression/ext/normal/sticker.png"
+    )
     http.get.side_effect = [
         response(
             {
@@ -111,13 +119,31 @@ async def test_status_comments_use_live_photo_still_and_keep_embedded_reply(
                         "total_number": 3,
                         "data": [
                             {
-                                "text": '<b>Hello</b><img alt="[smile]">',
-                                "user": {"screen_name": "Reader"},
+                                "text_raw": "Hello[smile][smile][unknown]",
+                                "text": (
+                                    "<b>Hello[smile]</b>"
+                                    f'<img alt="[smile]" src="{sticker_url}">'
+                                    '<img alt="[unknown]" src="https://example.org/unknown.png">'
+                                ),
+                                "user": {
+                                    "screen_name": "Reader",
+                                    "avatar_hd": avatar_hd,
+                                    "avatar_large": avatar_hd,
+                                    "profile_image_url": avatar_thumb,
+                                },
+                                "source": " 江苏 ",
+                                "isLikedByMblogAuthor": True,
+                                "total_number": 19,
                                 "pic_infos": {
                                     "photo": {"original": {"url": still}, "video": clip}
                                 },
                                 "comments": [
-                                    {"text": "Reply", "user": {"screen_name": "Author"}}
+                                    {
+                                        "text": f'Reply<img alt="[smile]" src="{sticker_url}">',
+                                        "source": "广东",
+                                        "liked": True,
+                                        "user": {"screen_name": "Author"},
+                                    }
                                 ],
                             },
                             {"text": "Truncated"},
@@ -130,9 +156,27 @@ async def test_status_comments_use_live_photo_still_and_keep_embedded_reply(
     result = await parser.parse(*parser.search_url(url))
     assert result.comment_count == 3
     (comment,) = result.comments
-    assert (comment.author, comment.text) == ("Reader", "Hello[smile]")
-    assert [reply.text for reply in comment.replies] == ["Reply"]
-    assert [call.args[0] for call in download_calls(downloader, ".jpg")] == [still]
+    assert (comment.author, comment.text) == ("Reader", "Hello[smile][smile][unknown]")
+    assert comment.location == "江苏"
+    assert comment.author_liked
+    assert comment.reply_count == 19
+    before, sticker, after = comment.body
+    assert isinstance(before, TextContent) and before.text == "Hello[smile]"
+    assert isinstance(sticker, StickerContent) and sticker.fallback_text == "[smile]"
+    assert isinstance(after, TextContent) and after.text == "[unknown]"
+    (reply,) = comment.replies
+    assert reply.text == "Reply[smile]"
+    assert reply.location == "广东"
+    assert not reply.author_liked
+    assert isinstance(reply.body[1], StickerContent)
+    assert reply.body[1].source is sticker.source
+    assert [call.args[0] for call in download_calls(downloader, ".png")] == [
+        sticker_url
+    ]
+    assert download_calls(downloader, ".jpg") == [
+        call(still, default_suffix=".jpg"),
+        call(avatar_hd, default_suffix=".jpg", backup_urls=(avatar_thumb,)),
+    ]
 
 
 @pytest.mark.asyncio
@@ -343,10 +387,11 @@ async def test_fid_video_selects_stream_and_cover(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", case_params("weibo", "card_article", "web_article"))
-async def test_article_preserves_order_of_text_and_images(
-    case: Case, make_parser, http, response, downloader
+async def test_article_preserves_media_order_and_resolves_plain_comment_stickers(
+    case: Case, make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(WeiBoParser)
+    parser.cfg.rules.max_comments = 3
     parts = urlsplit(case.url)
     article_id = parse_qs(parts.query).get(
         "id", [parts.path.rstrip("/").rsplit("/", 1)[-1]]
@@ -354,6 +399,8 @@ async def test_article_preserves_order_of_text_and_images(
     canonical_url = f"https://card.weibo.com/article/m/show/id/{article_id}"
     first = "https://cdn.example/first.jpg"
     second = "https://cdn.example/second.jpg"
+    tears = "https://face.t.sinajs.cn/t4/appstyle/expression/ext/normal/87/201810_lei_mobile.png"
+    doge = "https://face.t.sinajs.cn/t4/appstyle/expression/ext/normal/e6/2018_doge_mobile.png"
     http.get.side_effect = [
         response(
             {
@@ -364,14 +411,44 @@ async def test_article_preserves_order_of_text_and_images(
                     "title": "Sample article",
                     "content": (
                         f'<p>First paragraph</p><img src="{first}">'
-                        f'<p>Second paragraph</p><img src="{second}">'
+                        f'<p>Second paragraph</p><img src="{second}" alt="Caption">'
                         "<p>Closing paragraph</p>"
                     ),
                     "userinfo": {"screen_name": "Alice", "profile_image_url": ""},
                     "create_at_unix": 1700000000,
                 },
             }
-        )
+        ),
+        body_response(
+            json.dumps(
+                [
+                    {"phrase": "[泪]", "url": tears},
+                    {"phrase": "[doge]", "url": doge},
+                    {"phrase": "[未知]", "url": "https://example.org/sticker.png"},
+                ]
+            )
+        ),
+    ]
+    http.request.side_effect = [
+        body_response(
+            json.dumps(
+                {
+                    "data": {
+                        "total_number": 2,
+                        "comments": [
+                            {"text": "[泪][泪][未知][doge][doge]"},
+                            {
+                                "text": "[泪]",
+                                "user_info": {
+                                    "avatar_large": "https://wx1.sinaimg.cn/large/article-avatar.jpg",
+                                    "profile_image_url": "https://wx1.sinaimg.cn/thumb180/article-avatar.jpg",
+                                },
+                            },
+                        ],
+                    },
+                }
+            )
+        ),
     ]
 
     result = await parser.parse(*parser.search_url(case.url))
@@ -381,15 +458,59 @@ async def test_article_preserves_order_of_text_and_images(
     assert result.text == "Closing paragraph"
     assert result.author and result.author.name == "Alice"
     assert result.timestamp == 1700000000
-    assert len(result.contents) == 2
-    assert [item.text for item in result.graphics_contents] == [
+    first_block, second_block, trailing = result.contents
+    assert isinstance(first_block, GraphicsContent)
+    assert isinstance(second_block, GraphicsContent)
+    assert isinstance(trailing, TextContent)
+    assert [item.text for item in result.contents] == [
         "First paragraph",
         "Second paragraph",
+        "Closing paragraph",
     ]
-    assert http.get.call_args.kwargs["params"] == {"id": article_id}
+    (group,) = result.send_groups
+    assert [type(item) for item in group.contents] == [
+        TextContent,
+        ImageContent,
+        TextContent,
+        ImageContent,
+        TextContent,
+        TextContent,
+    ]
+    lead, first_image, middle, second_image, caption, ending = group.contents
+    assert first_image.origin is first_block.origin
+    assert second_image.origin is second_block.origin
+    assert [lead.text, middle.text, caption.text, ending.text] == [
+        "First paragraph",
+        "Second paragraph",
+        "Caption",
+        "Closing paragraph",
+    ]
+    article_request, catalog_request = http.get.call_args_list
+    assert article_request.kwargs["params"] == {"id": article_id}
+    assert catalog_request.args == ("https://api.weibo.com/2/emotions.json",)
+    assert result.comment_count == 2
+    comment, repeated_comment = result.comments
+    assert comment.text == "[泪][泪][未知][doge][doge]"
+    first_tears, second_tears, unknown, first_doge, second_doge = comment.body
+    assert (
+        isinstance(first_tears, StickerContent) and first_tears.fallback_text == "[泪]"
+    )
+    assert second_tears is first_tears
+    assert isinstance(unknown, TextContent) and unknown.text == "[未知]"
+    assert (
+        isinstance(first_doge, StickerContent) and first_doge.fallback_text == "[doge]"
+    )
+    assert second_doge is first_doge
+    (repeated_tears,) = repeated_comment.body
+    assert isinstance(repeated_tears, StickerContent)
+    assert repeated_tears.source is first_tears.source
+    assert sorted(
+        call.args[0] for call in download_calls(downloader, ".png")
+    ) == sorted([tears, doge])
     assert [call.args[0] for call in download_calls(downloader, ".jpg")] == [
         first,
         second,
+        "https://wx1.sinaimg.cn/large/article-avatar.jpg",
     ]
 
 

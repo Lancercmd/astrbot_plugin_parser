@@ -41,11 +41,14 @@ from ...models import (
     Platform,
     SearchResult,
     SendGroup,
-    StickerContent,
     TextContent,
     VideoContent,
 )
-from ...utils.comments import comment_media_url, parse_comment_count, split_comment_body
+from ...utils.comments import (
+    catalog_comment_body,
+    comment_media_url,
+    parse_comment_count,
+)
 from ...utils.live_photo import live_photo
 from ..base import BaseParser, ParseException, handle
 from .api import BilibiliApiClient
@@ -493,6 +496,7 @@ class BilibiliParser(BaseParser):
         replies = payload.get("replies")
         comments: list[Comment] = []
         seen_ids: set[str] = set()
+        sticker_sources: dict[str, MediaSource] = {}
         for reply in chain(
             pinned,
             top_replies if isinstance(top_replies, list) else (),
@@ -503,7 +507,9 @@ class BilibiliParser(BaseParser):
             reply_id = reply.get("rpid_str") or reply.get("rpid")
             if not reply_id or str(reply_id) in seen_ids:
                 continue
-            comment = self._read_comment(reply, pinned=str(reply_id) in pinned_ids)
+            comment = self._read_comment(
+                reply, sticker_sources, pinned=str(reply_id) in pinned_ids
+            )
             if comment is None:
                 continue
             comments.append(comment)
@@ -515,6 +521,7 @@ class BilibiliParser(BaseParser):
     def _read_comment(
         self,
         reply: Mapping[str, object],
+        sticker_sources: dict[str, MediaSource],
         *,
         pinned: bool = False,
         include_replies: bool = True,
@@ -538,7 +545,7 @@ class BilibiliParser(BaseParser):
         if not message and not pictures:
             return None
 
-        stickers = {}
+        sticker_urls = {}
         if isinstance(items := content.get("emote"), dict):
             for token, item in items.items():
                 if (
@@ -551,9 +558,7 @@ class BilibiliParser(BaseParser):
                         )
                     )
                 ):
-                    stickers[token] = StickerContent(
-                        self.downloader.download(url, default_suffix=".png"), token
-                    )
+                    sticker_urls[token] = url
 
         replies = ()
         if include_replies and isinstance(items := reply.get("replies"), list):
@@ -561,7 +566,11 @@ class BilibiliParser(BaseParser):
                 child
                 for item in items
                 if isinstance(item, dict)
-                and (child := self._read_comment(item, include_replies=False))
+                and (
+                    child := self._read_comment(
+                        item, sticker_sources, include_replies=False
+                    )
+                )
                 is not None
             )
         member = reply.get("member")
@@ -586,7 +595,13 @@ class BilibiliParser(BaseParser):
             if avatar_url
             else None,
             pictures=tuple(pictures),
-            body=split_comment_body(message, stickers) if stickers else (),
+            body=catalog_comment_body(
+                message,
+                sticker_urls.keys(),
+                sticker_urls,
+                self.downloader,
+                sticker_sources,
+            ),
             replies=replies,
             reply_count=reply_count
             if reply_count is not None

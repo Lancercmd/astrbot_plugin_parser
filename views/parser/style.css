@@ -370,6 +370,8 @@ button:disabled { opacity: .55; cursor: default; }
 .comment-pictures .media img { max-width: min(100%, 144px); max-height: 120px; }
 .comment-pictures .status { margin: 0; font-size: 12px; }
 .comment-sticker { width: auto; height: 1.35em; vertical-align: middle; }
+.comment-sticker-block .media { margin: 5px 0; }
+.comment-sticker-block .media img { max-width: min(100%, 144px); max-height: 144px; }
 .comment-replies { border-inline-start: 1px solid var(--border); margin-top: 9px; padding-inline-start: 9px; }
 .comment-replies > .comment { --comment-avatar-size: 22px; --comment-avatar-gap: 8px; padding: 4px 0; }
 .toast {

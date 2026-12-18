@@ -80,7 +80,7 @@ async function copy(text) {
 }
 
 function mediaUrl(item) {
-  return item?.status === "ready" && /^\/api\/v1\/files\/tokens\/[a-f0-9-]+$/i.test(item.url || "")
+  return item?.preview_status === "ready" && /^\/api\/v1\/files\/tokens\/[a-f0-9-]+$/i.test(item.url || "")
     ? item.url : "";
 }
 
@@ -90,14 +90,19 @@ function localText(key, className) {
   return node;
 }
 
-function renderMedia(index, parent) {
-  const container = makeElement("div", "item");
+function renderMedia(index, parent, stickerText = null) {
+  const container = makeElement("div", stickerText === null ? "item" : "item comment-sticker-block");
   parent.append(container);
   const item = media[index];
   if (item.text) container.append(makeElement("p", "copy", item.text));
   if (item.kind === "text") return;
 
+  const fallback = stickerText === null ? null : makeElement("span", "", stickerText);
   const body = makeElement("figure", "media");
+  if (fallback) {
+    body.hidden = true;
+    container.append(fallback);
+  }
   container.append(body);
   let previousStatus;
   let previousPoster;
@@ -114,6 +119,11 @@ function renderMedia(index, parent) {
       previousPoster = poster;
       player = null;
       body.replaceChildren();
+      if (fallback) {
+        fallback.hidden = false;
+        body.hidden = true;
+        if (!url) return;
+      }
       if (current.status !== "ready") {
         if (poster) {
           const image = makeElement("img");
@@ -150,8 +160,8 @@ function renderMedia(index, parent) {
         expand.type = "button";
         expand.dataset.label = "preview";
         const image = makeElement("img");
-        image.src = url;
-        if (item.alt) image.alt = item.alt;
+        if (fallback) image.alt = stickerText;
+        else if (item.alt) image.alt = item.alt;
         else image.dataset.label = "image";
         expand.append(image);
         expand.addEventListener("click", () => {
@@ -163,11 +173,23 @@ function renderMedia(index, parent) {
           imageDialog.showModal();
         });
         image.addEventListener("error", () => {
+          if (fallback) {
+            fallback.hidden = false;
+            body.hidden = true;
+            return;
+          }
           preview.hidden = false;
           expand.hidden = true;
           body.append(download);
           translate(body);
         });
+        if (fallback) {
+          image.addEventListener("load", () => {
+            fallback.hidden = true;
+            body.hidden = false;
+          });
+        }
+        image.src = url;
         body.append(expand);
       } else if (url && (item.kind === "video" || item.kind === "audio")) {
         player = makeElement(item.kind);
@@ -244,6 +266,10 @@ function renderComment(comment) {
   const device = comment.device?.trim();
   if (device) details.append(makeElement("span", "", device));
   if (comment.author_liked) details.append(makeElement("span", "", t("commentAuthorLiked")));
+  if (comment.reply_count > 0) {
+    const label = t(comment.reply_count === 1 ? "commentOneReply" : "commentReplies");
+    details.append(makeElement("span", "", label.replace("{count}", comment.reply_count.toLocaleString(locale))));
+  }
   if (comment.like_count > 0) {
     const likes = makeElement("span", "comment-detail");
     setIcon(likes, "heart");
@@ -253,7 +279,7 @@ function renderComment(comment) {
     details.append(likes);
   }
 
-  const body = makeElement("p", "copy comment-copy");
+  const body = makeElement("div", "copy comment-copy");
   if (comment.reply_to) {
     body.append(makeElement("span", "comment-mention", "@" + comment.reply_to + " "));
   }
@@ -261,6 +287,10 @@ function renderComment(comment) {
     for (const part of comment.body) {
       if (!Number.isInteger(part.image)) {
         body.append(part.text);
+        continue;
+      }
+      if (part.layout === "block") {
+        renderMedia(part.image, body, part.text);
         continue;
       }
       const sticker = makeElement("img", "comment-sticker");

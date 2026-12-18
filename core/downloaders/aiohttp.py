@@ -19,6 +19,7 @@ from aiohttp import (
     TCPConnector,
 )
 from tqdm.asyncio import tqdm
+from yarl import URL
 
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
@@ -47,6 +48,7 @@ class AiohttpDownloader(BaseDownloader):
         trusted_hosts: HTTPS hosts allowed for media requests and redirects.
             Direct connections also require public addresses. A configured proxy
             resolves media hosts on behalf of the downloader.
+        preserve_url_encoding: Keep the supplied encoding of pre-encoded URLs.
     """
 
     def __init__(
@@ -57,11 +59,13 @@ class AiohttpDownloader(BaseDownloader):
         proxy: str | None = None,
         timeout: ClientTimeout | None = None,
         trusted_hosts: tuple[str, ...] = (),
+        preserve_url_encoding: bool = False,
     ) -> None:
         self.cfg = config
         self.default_headers = (COMMON_HEADER if headers is None else headers).copy()
         self.proxy = proxy or None
         self._trusted_hosts = trusted_hosts
+        self._preserve_url_encoding = preserve_url_encoding
         self._timeout = (
             timeout
             if timeout is not None
@@ -172,8 +176,9 @@ class AiohttpDownloader(BaseDownloader):
             ZeroSizeException: The server declares an empty response.
         """
 
+        request_url = URL(url, encoded=True) if self._preserve_url_encoding else url
         async with self.client.get(
-            url, headers=headers, allow_redirects=True
+            request_url, headers=headers, allow_redirects=True
         ) as response:
             if response.status in {404, 410}:
                 raise ContentUnavailableError("Media URL is unavailable")

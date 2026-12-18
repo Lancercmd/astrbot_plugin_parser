@@ -18,17 +18,17 @@ from ...models import (
     Author,
     Comment,
     ImageContent,
+    MediaSource,
     ParseResult,
     Platform,
     SearchResult,
-    StickerContent,
     VideoContent,
 )
 from ...utils.comments import (
+    catalog_comment_body,
     comment_media_url,
     fetch_comment_json,
     parse_comment_count,
-    split_comment_body,
 )
 from ...utils.cookie import CookieJar
 from ...utils.live_photo import live_photo
@@ -259,10 +259,16 @@ class KuaiShouParser(BaseParser):
             if isinstance(rows := payload.get("rootComments"), list):
                 total = parse_comment_count(payload.get("commentCount"))
                 children = payload.get("subCommentsMap")
+                sticker_sources: dict[str, MediaSource] = {}
                 comments = [
                     comment
                     for row in rows[:limit]
-                    if (comment := await self._read_comment(row, children)) is not None
+                    if (
+                        comment := await self._read_comment(
+                            row, sticker_sources, children
+                        )
+                    )
+                    is not None
                 ]
         return self.result(
             url=f"{self.PHOTO_URL}{photo.photo_id}"
@@ -337,7 +343,10 @@ class KuaiShouParser(BaseParser):
         }
 
     async def _read_comment(
-        self, row: object, children: object = None
+        self,
+        row: object,
+        sticker_sources: dict[str, MediaSource],
+        children: object = None,
     ) -> Comment | None:
         match row:
             case {"content": str(text), "author_name": str(name)} if text.strip():
@@ -345,17 +354,15 @@ class KuaiShouParser(BaseParser):
             case _:
                 return None
         text = text.strip()
-        stickers = {}
+        body = ()
         if tokens := set(self.COMMENT_STICKER_PATTERN.findall(text)):
-            sticker_urls = await self._get_comment_sticker_urls()
-            stickers = {
-                token: StickerContent(
-                    self.sticker_downloader.download(url, default_suffix=".png"),
-                    token,
-                )
-                for token in tokens
-                if (url := sticker_urls.get(token))
-            }
+            body = catalog_comment_body(
+                text,
+                tokens,
+                await self._get_comment_sticker_urls(),
+                self.sticker_downloader,
+                sticker_sources,
+            )
         avatar = comment_media_url(
             row.get("headurl"),
             (*self.PAGE_DOMAINS, "kwai.net", "yximgs.com", "kwimgs.com"),
@@ -371,7 +378,8 @@ class KuaiShouParser(BaseParser):
             [
                 comment
                 for child in replies[:5]
-                if (comment := await self._read_comment(child)) is not None
+                if (comment := await self._read_comment(child, sticker_sources))
+                is not None
             ]
             if isinstance(replies, list)
             else []
@@ -379,7 +387,7 @@ class KuaiShouParser(BaseParser):
         return Comment(
             author=name,
             text=text,
-            body=split_comment_body(text, stickers) if stickers else (),
+            body=body,
             avatar=self.downloader.download(avatar, default_suffix=".jpg")
             if avatar
             else None,

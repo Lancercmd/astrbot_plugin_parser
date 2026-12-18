@@ -225,7 +225,6 @@ class QZonePost:
     text: str
     link_urls: list[str]
     timestamp: int | None
-    image_urls: list[str]
     video_url: str | None
     video_cover_url: str | None
     video_unavailable: bool = False
@@ -233,8 +232,15 @@ class QZonePost:
     image_refs: list[QZoneImageRef] = field(default_factory=list)
     video_topic_id: str | None = None
     video_pic_key: str | None = None
+    # Number of image references preceding the video, before URL deduplication.
+    video_position: int = 0
     comment_rows: list[object] = field(default_factory=list)
     comment_count: int | None = None
+
+    @property
+    def image_urls(self) -> list[str]:
+        """Return distinct images in their original order."""
+        return deduplicate([ref.url for ref in self.image_refs])
 
 
 def normalize_url(value: object, base_url: str) -> str | None:
@@ -647,7 +653,9 @@ def _extract_text(text_node: Tag, base_url: str) -> tuple[str, list[str]]:
     return text_node.get_text("\n", strip=True), deduplicate(link_urls)
 
 
-def _extract_video(root: Tag, base_url: str) -> tuple[str | None, str | None, bool]:
+def _extract_video(
+    root: Tag, base_url: str
+) -> tuple[str | None, str | None, Tag | None]:
     nodes = root.select(
         "video, .video, [data-video-url], [data-videourl], "
         "[data-play-url], [data-playurl], [data-v_vidioswfurl], "
@@ -655,7 +663,7 @@ def _extract_video(root: Tag, base_url: str) -> tuple[str | None, str | None, bo
     )
     video_url: str | None = None
     cover_url: str | None = None
-    has_video_marker = False
+    video_node: Tag | None = None
     video_attrs = (
         "data-video-url",
         "data-videourl",
@@ -692,7 +700,8 @@ def _extract_video(root: Tag, base_url: str) -> tuple[str | None, str | None, bo
         if not is_video_element and not is_video_container:
             continue
 
-        has_video_marker = True
+        if video_node is None:
+            video_node = node
         if cover_url is None:
             cover_url = next(
                 (
@@ -720,8 +729,10 @@ def _extract_video(root: Tag, base_url: str) -> tuple[str | None, str | None, bo
                 ),
                 None,
             )
+            if video_url is not None:
+                video_node = node
 
-    return video_url, cover_url, has_video_marker and video_url is None
+    return video_url, cover_url, video_node
 
 
 def extract_post(html: str, page_url: str) -> QZonePost:
@@ -782,8 +793,8 @@ def extract_post(html: str, page_url: str) -> QZonePost:
     body = feed.select_one(".feed-bd")
     text = ""
     link_urls: list[str] = []
-    image_urls: list[str] = []
     image_refs: list[QZoneImageRef] = []
+    image_nodes: list[Tag] = []
     if isinstance(body, Tag):
         text_node = feed.select_one(".feed-bd .txt")
         if isinstance(text_node, Tag):
@@ -823,7 +834,7 @@ def extract_post(html: str, page_url: str) -> QZonePost:
                 ref.topic_id = script_ref.topic_id or html_ref.topic_id
                 ref.pic_key = script_ref.pic_key or html_ref.pic_key
             image_refs.append(ref)
-            image_urls.append(ref.url)
+            image_nodes.append(image_node)
 
         # FrontPage can include media whose lazy-loading nodes are absent from the DOM.
         known_indices = {ref.index for ref in image_refs}
@@ -831,7 +842,6 @@ def extract_post(html: str, page_url: str) -> QZonePost:
             if index in known_indices or index in script_video.media_indices:
                 continue
             image_refs.append(ref)
-            image_urls.append(ref.url)
 
     timestamp: int | None = None
     data_params = feed.get("data-params")
@@ -843,14 +853,35 @@ def extract_post(html: str, page_url: str) -> QZonePost:
     has_script_video = bool(
         script_video.url or script_video.unavailable or script_video.media_indices
     )
+    video_position = 0
     if has_script_video:
         video_url = script_video.url
         video_cover_url = script_video.cover_url
         video_duration = script_video.duration
         video_unavailable = script_video.unavailable
+        positions = {index: position for position, (index, _) in enumerate(picdata)}
+        script_position = min(positions[index] for index in script_video.media_indices)
+        if all(ref.index in positions for ref in image_refs):
+            image_refs.sort(key=lambda ref: positions[ref.index])
+        video_position = next(
+            (
+                position
+                for position, ref in enumerate(image_refs)
+                if positions.get(ref.index, script_position) >= script_position
+            ),
+            len(image_refs),
+        )
     else:
-        video_url, video_cover_url, video_unavailable = _extract_video(feed, page_url)
+        video_url, video_cover_url, video_node = _extract_video(feed, page_url)
+        video_unavailable = video_node is not None and video_url is None
         video_duration = 0.0
+        if video_node is not None:
+            image_node_ids = {id(node) for node in image_nodes}
+            for node in feed.descendants:
+                if node is video_node:
+                    break
+                if id(node) in image_node_ids:
+                    video_position += 1
 
     comment_rows = []
     comment_count = None
@@ -867,7 +898,6 @@ def extract_post(html: str, page_url: str) -> QZonePost:
         text=text,
         link_urls=link_urls,
         timestamp=timestamp,
-        image_urls=deduplicate(image_urls),
         video_url=video_url,
         video_cover_url=video_cover_url,
         video_unavailable=video_unavailable,
@@ -875,6 +905,7 @@ def extract_post(html: str, page_url: str) -> QZonePost:
         image_refs=image_refs,
         video_topic_id=script_video.topic_id,
         video_pic_key=script_video.pic_key,
+        video_position=video_position,
         comment_rows=comment_rows,
         comment_count=comment_count,
     )

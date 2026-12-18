@@ -12,6 +12,8 @@ from data.plugins.astrbot_plugin_parser.core.models import (
     ImageContent,
     LivePhotoContent,
     MediaSource,
+    StickerContent,
+    TextContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.douyin import (
     DouyinParser,
@@ -23,10 +25,13 @@ from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, downlo
 
 @pytest.mark.asyncio
 async def test_slides_parse_comments_from_signed_web_request(
-    make_parser, http, response, body_response
+    make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(DouyinParser, cookies="sessionid=test")
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.rules.max_comments = 3
+    emoji_url = "https://p3-pc-sign.douyinpic.com/sticker"
+    animated = "https://p26-sign.douyinpic.com/comment.gif"
+    static = "https://p11-sign.douyinpic.com/comment.webp"
     http.get.side_effect = [
         response(
             {
@@ -46,7 +51,25 @@ async def test_slides_parse_comments_from_signed_web_request(
                 {
                     "status_code": 0,
                     "comments": [
-                        {"text": "A comment", "user": {"nickname": "Reader"}},
+                        {
+                            "text": "A [笑哭][未知] comment[笑哭]",
+                            "user": {"nickname": "Reader"},
+                        },
+                        {"text": "[图片表情]", "user": {"nickname": "Second"}},
+                        {
+                            "text": "[笑哭] [图片表情]",
+                            "user": {"nickname": "Third"},
+                            "sticker": {
+                                "animate_url": {
+                                    "url_list": [
+                                        "https://example.org/invalid.gif",
+                                        animated,
+                                    ]
+                                },
+                                "static_url": {"url_list": [static]},
+                            },
+                            "image_list": [],
+                        },
                         {
                             "text": "Past the configured limit",
                             "user": {"nickname": "Other"},
@@ -56,16 +79,52 @@ async def test_slides_parse_comments_from_signed_web_request(
                 }
             )
         ),
+        body_response(
+            json.dumps(
+                {
+                    "status_code": 0,
+                    "emoji_list": [
+                        {
+                            "display_name": "[笑哭]",
+                            "emoji_url": {"url_list": [emoji_url]},
+                        },
+                    ],
+                }
+            )
+        ),
     ]
     url = CASES["douyin"]["slides"].url
     result = await parser.parse(*parser.search_url(url))
 
     assert result.title == "Photo carousel"
     assert [(comment.author, comment.text) for comment in result.comments] == [
-        ("Reader", "A comment")
+        ("Reader", "A [笑哭][未知] comment[笑哭]"),
+        ("Second", "[图片表情]"),
+        ("Third", "[笑哭] [图片表情]"),
     ]
+    before, sticker, unknown, repeated = result.comments[0].body
+    assert isinstance(before, TextContent) and before.text == "A "
+    assert isinstance(sticker, StickerContent) and sticker.fallback_text == "[笑哭]"
+    assert isinstance(unknown, TextContent) and unknown.text == "[未知] comment"
+    assert repeated is sticker
+    assert not result.comments[1].body
+    catalog_sticker, space, image_sticker = result.comments[2].body
+    assert isinstance(catalog_sticker, StickerContent)
+    assert catalog_sticker.layout == "inline"
+    assert isinstance(space, TextContent) and space.text == " "
+    assert isinstance(image_sticker, StickerContent)
+    assert image_sticker.fallback_text == "[图片表情]"
+    assert image_sticker.layout == "block"
+    assert not result.comments[2].pictures
+    sticker_download = next(
+        request
+        for request in download_calls(downloader, ".png")
+        if request.args == (animated,)
+    )
+    assert sticker_download.kwargs["backup_urls"] == (static,)
     assert result.comment_count == 12
-    method, request_url = http.request.call_args.args
+    comment_request, catalog_request = http.request.call_args_list
+    method, request_url = comment_request.args
     parsed = urlsplit(request_url)
     assert method == "GET"
     assert parsed.netloc == "www.douyin.com"
@@ -73,11 +132,12 @@ async def test_slides_parse_comments_from_signed_web_request(
     query = parse_qs(parsed.query)
     work_id = url.rstrip("/").rsplit("/", 1)[-1]
     assert query["aweme_id"] == [work_id]
-    assert query["count"] == ["1"]
+    assert query["count"] == ["3"]
     assert query.get("a_bogus")
-    headers = http.request.call_args.kwargs["headers"]
+    headers = comment_request.kwargs["headers"]
     assert headers["Referer"] == f"https://www.douyin.com/note/{work_id}"
     assert headers["Cookie"] == "sessionid=test"
+    assert "Cookie" not in catalog_request.kwargs["headers"]
 
 
 @pytest.mark.asyncio

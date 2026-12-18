@@ -82,6 +82,36 @@ def split_comment_body(
     )
 
 
+def catalog_comment_body(
+    text: str,
+    tokens: Collection[str],
+    urls: Mapping[str, str],
+    downloader: AiohttpDownloader,
+    sources: dict[str, MediaSource],
+) -> tuple[TextContent | StickerContent, ...]:
+    """Resolve catalog tokens while reusing sticker sources within a parse result.
+
+    Args:
+        text: Plain comment text.
+        tokens: Candidate tokens recognized by the platform.
+        urls: Validated sticker URLs keyed by token.
+        downloader: Downloader for the platform's public stickers.
+        sources: Sticker sources already used in this result, keyed by URL.
+
+    Returns:
+        Ordered comment parts when a sticker was found, or an empty tuple.
+    """
+    stickers = {}
+    for token in tokens:
+        if not (url := urls.get(token)):
+            continue
+        if (source := sources.get(url)) is None:
+            source = downloader.download(url, default_suffix=".png")
+            sources[url] = source
+        stickers[token] = StickerContent(source, token)
+    return split_comment_body(text, stickers) if stickers else ()
+
+
 def comment_media_url(value: object, hosts: Collection[str]) -> str | None:
     """Resolve comment media on a platform CDN over HTTPS.
 

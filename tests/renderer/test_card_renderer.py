@@ -93,6 +93,62 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
 
 
 @pytest.mark.asyncio
+async def test_comment_card_draws_block_sticker_between_text_lines(
+    make_parser_config, plugin_dir: Path, tmp_path: Path
+):
+    config = make_parser_config("douyin")
+    config.font_path = plugin_dir / "resources" / "HYSongYunLangHeiW-1.ttf"
+    config.video_button_path = plugin_dir / "resources" / "media_button.png"
+    config.logo_dir = plugin_dir / "views" / "parser" / "logos"
+    renderer = ParserService(config).renderer
+    renderer.load_resources()
+    sticker_path = tmp_path / "sticker.png"
+    sticker_color = (196, 47, 123)
+    with Image.new("RGB", (320, 240), sticker_color) as sticker:
+        sticker.save(sticker_path)
+    result = ParseResult(
+        Platform("douyin", "Douyin"),
+        comments=[
+            Comment(
+                "Reader",
+                "",
+                body=(
+                    TextContent("Before"),
+                    StickerContent(
+                        MediaSource.from_path(sticker_path),
+                        "[图片表情]",
+                        layout="block",
+                    ),
+                    TextContent("After"),
+                ),
+            )
+        ],
+    )
+
+    section = await renderer._calculate_comments_section(result, 750)
+    (row,) = section.rows
+    before, block, after = row.body_lines
+    assert before == [(0, "Before")]
+    assert isinstance(block, Image.Image) and block.size == (160, 120)
+    assert after == [(0, "After")]
+    path = await renderer.render_card(result)
+    assert path is not None
+    with Image.open(path) as card:
+        pixels = card.convert("RGB")
+        red, green, blue = ImageChops.difference(
+            pixels, Image.new("RGB", pixels.size, sticker_color)
+        ).split()
+        box = (
+            ImageChops.lighter(ImageChops.lighter(red, green), blue)
+            .point(lambda value: 0 if value else 255)
+            .getbbox()
+        )
+        assert box is not None
+        left, top, right, bottom = box
+        assert (right - left, bottom - top) == (160, 120)
+
+
+@pytest.mark.asyncio
 async def test_comment_pictures_keep_aspect_ratio_and_wrap_in_narrow_reply(
     make_parser_config,
     plugin_dir: Path,

@@ -448,9 +448,10 @@ class PixivParser(BaseParser):
         rows = await self.api.get_comments(
             kind, "roots", {id_param: work_id, "offset": 0, "limit": limit}
         )
+        sticker_sources: dict[str, MediaSource] = {}
 
         async def read_thread(row: Any) -> Comment | None:
-            comment = self._read_comment(row)
+            comment = self._read_comment(row, sticker_sources)
             if comment is None or row.get("hasReplies") is not True:
                 return comment
             comment_id = str(row.get("id", ""))
@@ -464,14 +465,16 @@ class PixivParser(BaseParser):
                 replies=tuple(
                     reply
                     for item in replies[: self.COMMENT_REPLY_LIMIT]
-                    if (reply := self._read_comment(item)) is not None
+                    if (reply := self._read_comment(item, sticker_sources)) is not None
                 ),
             )
 
         threads = await asyncio.gather(*(read_thread(row) for row in rows[:limit]))
         return [comment for comment in threads if comment is not None], total
 
-    def _read_comment(self, row: object) -> Comment | None:
+    def _read_comment(
+        self, row: object, sticker_sources: dict[str, MediaSource]
+    ) -> Comment | None:
         if not isinstance(row, dict):
             return None
 
@@ -486,16 +489,14 @@ class PixivParser(BaseParser):
         body: list[TextContent | StickerContent] = []
         if stamp_id:
             if text:
-                body.append(TextContent(text))
+                body.append(TextContent(f"{text} "))
             stamp_url = f"https://s.pximg.net/common/images/stamp/generated-stamps/{stamp_id}_s.jpg"
-            fallback = "[贴纸]"
-            body.append(
-                StickerContent(
-                    self.preview_downloader.download(stamp_url, default_suffix=".jpg"),
-                    fallback,
+            if (source := sticker_sources.get(stamp_url)) is None:
+                source = self.preview_downloader.download(
+                    stamp_url, default_suffix=".jpg"
                 )
-            )
-            text = f"{text} {fallback}" if text else fallback
+                sticker_sources[stamp_url] = source
+            body.append(StickerContent(source, "[贴纸]"))
 
         author = row.get("userName")
         reply_to = row.get("replyToUserName")

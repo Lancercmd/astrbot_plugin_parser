@@ -17,6 +17,7 @@ from ...models import (
     Comment,
     Content,
     ImageContent,
+    MediaSource,
     ParseResult,
     StickerContent,
     VideoContent,
@@ -351,10 +352,11 @@ class XiaohongshuParser(BaseParser):
             return [], total
 
         comments: list[Comment] = []
+        sticker_sources: dict[str, MediaSource] = {}
         for item in items:
             if not isinstance(item, dict):
                 continue
-            comment = self._read_comment(item)
+            comment = self._read_comment(item, sticker_sources)
             if comment is None:
                 continue
             comments.append(comment)
@@ -363,7 +365,11 @@ class XiaohongshuParser(BaseParser):
         return comments, total
 
     def _read_comment(
-        self, item: dict[str, Any], *, reply_authors: dict[str, str] | None = None
+        self,
+        item: dict[str, Any],
+        sticker_sources: dict[str, MediaSource],
+        *,
+        reply_authors: dict[str, str] | None = None,
     ) -> Comment | None:
         raw_text = item.get("content")
         message = raw_text.strip() if isinstance(raw_text, str) else ""
@@ -436,20 +442,24 @@ class XiaohongshuParser(BaseParser):
                 child
                 for entry in items
                 if isinstance(entry, dict)
-                and (child := self._read_comment(entry, reply_authors=authors))
+                and (
+                    child := self._read_comment(
+                        entry, sticker_sources, reply_authors=authors
+                    )
+                )
                 is not None
             )
-        stickers = {
-            f"[{name}]": StickerContent(
-                self.downloader.download(
+        stickers = {}
+        for name in dict.fromkeys(_STICKER_PATTERN.findall(message)):
+            if (source := sticker_sources.get(name)) is None:
+                source = self.downloader.download(
                     f"https://sticker.sokoko.org/assets/rednote/{quote(name, safe='')}",
                     default_suffix=".png",
                     retries=0,
-                ),
-                f"[{name}]",
-            )
-            for name in dict.fromkeys(_STICKER_PATTERN.findall(message))
-        }
+                )
+                sticker_sources[name] = source
+            token = f"[{name}]"
+            stickers[token] = StickerContent(source, token)
         return Comment(
             author=(author.strip() or "匿名用户")
             if isinstance(author, str)
