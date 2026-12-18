@@ -3,7 +3,7 @@
 import base64
 import json
 from unittest.mock import AsyncMock, call
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
@@ -15,6 +15,7 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
 from data.plugins.astrbot_plugin_parser.core.models import (
     ImageContent,
     MediaSource,
+    SearchResult,
     TextContent,
     VideoContent,
 )
@@ -195,6 +196,112 @@ async def test_steam_card_loads_developer_avatar_or_game_icon(
     downloader.download.assert_called_once_with(
         avatar if has_profile else icon, default_suffix=".jpg"
     )
+
+
+@pytest.mark.asyncio
+async def test_steam_search_returns_selectable_games(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(SteamParser)
+    cover = "https://shared.fastly.steamstatic.com/capsule.jpg"
+    rows = (
+        '<a class="search_result_row" href="https://store.steampowered.com/app/2358720/黑神话悟空/?snr=1">'
+        f'<div class="search_capsule"><img src="{cover}"></div>'
+        '<span class="title">黑神话：悟空</span><div class="search_released">2024 年 8 月 19 日</div>'
+        '<div class="discount_original_price">¥268.00</div>'
+        '<div class="discount_final_price">¥187.60</div></a>'
+        '<a class="search_result_row" href="https://store.steampowered.com/bundle/123/">'
+        '<span class="title">Bundle</span></a>'
+        '<a class="search_result_row" href="https://example.invalid/app/123/">'
+        '<span class="title">Off-site</span></a>'
+    )
+    app = {"steam_appid": 2358720, "name": "黑神话：悟空"}
+    http.get.side_effect = [
+        body_response(json.dumps({"success": 1, "start": 0, "results_html": rows})),
+        body_response(json.dumps({"2358720": {"success": True, "data": app}})),
+    ]
+
+    results = await parser.search(" 黑神话 & 游戏 ")
+
+    assert http.get.call_count == 1
+    downloader.download.assert_not_called()
+    query = parse_qs(urlsplit(http.get.call_args.args[0]).query)
+    assert query["term"] == ["黑神话 & 游戏"]
+    assert query["category1"] == ["998"]
+    assert results == [
+        SearchResult(
+            "steam",
+            "2358720",
+            "黑神话：悟空",
+            "https://store.steampowered.com/app/2358720/",
+            subtitle="¥187.60 · 2024 年 8 月 19 日",
+            thumbnail=cover,
+            thumbnail_via_server=True,
+        )
+    ]
+    (result,) = results
+    assert parser.search_thumbnail(result) is not None
+    downloader.download.assert_called_once_with(cover, default_suffix=".jpg")
+    preview = await parser.parse(*parser.search_url(result.url))
+    assert preview.title == result.title
+
+
+@pytest.mark.asyncio
+async def test_steam_search_slices_across_store_pages(make_parser, http, body_response):
+    parser = make_parser(SteamParser)
+    http.get.side_effect = [
+        body_response(
+            json.dumps(
+                {
+                    "success": 1,
+                    "start": offset,
+                    "results_html": "".join(
+                        f'<a class="search_result_row" href="https://store.steampowered.com/app/{app_id}/">'
+                        f'<span class="title">Game {app_id}</span></a>'
+                        for app_id in range(100 + offset, 150 + offset)
+                    ),
+                }
+            )
+        )
+        for offset in (0, 50)
+    ]
+
+    results = await parser.search("Game", page=5, count=12)
+    following_page = await parser.search("Game", page=6, count=12)
+
+    assert [result.item_id for result in results] == [
+        str(app_id) for app_id in range(148, 160)
+    ]
+    assert [result.item_id for result in following_page] == [
+        str(app_id) for app_id in range(160, 172)
+    ]
+    assert [
+        parse_qs(urlsplit(request.args[0]).query)["page"]
+        for request in http.get.call_args_list
+    ] == [["1"], ["2"]]
+
+
+@pytest.mark.asyncio
+async def test_steam_search_stops_at_clamped_last_page(
+    make_parser, http, body_response
+):
+    parser = make_parser(SteamParser)
+    http.get.side_effect = [
+        body_response(
+            json.dumps(
+                {
+                    "success": 1,
+                    "start": 73,
+                    "results_html": (
+                        '<a class="search_result_row" href="https://store.steampowered.com/app/123/">'
+                        '<span class="title">Last game</span></a>'
+                    ),
+                }
+            )
+        )
+    ]
+
+    assert await parser.search("Game", page=10, count=12) == []
 
 
 @pytest.mark.asyncio

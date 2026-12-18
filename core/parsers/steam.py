@@ -1,12 +1,14 @@
 """Preview public Steam store applications."""
 
 import json
+from collections import OrderedDict
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
-from re import Match
+from re import Match, fullmatch
+from time import monotonic
 from typing import ClassVar
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from aiohttp import ClientError
 from bs4 import BeautifulSoup
@@ -22,6 +24,7 @@ from ..models import (
     MediaSource,
     ParseResult,
     Platform,
+    SearchResult,
     SendGroup,
     TextContent,
     VideoContent,
@@ -33,17 +36,154 @@ from .base import BaseParser, handle
 
 
 class SteamParser(BaseParser):
-    """Show game metadata, screenshots, a trailer, and player reviews."""
+    """Search and preview public Steam store games."""
 
     platform: ClassVar[Platform] = Platform("steam", "Steam")
     STORE_HOST = "store.steampowered.com"
     CDN_DOMAINS = ("steamstatic.com", "steamcdn-a.akamaihd.net")
+    STORE_PAGE_SIZE = 50
+    SEARCH_CACHE_TTL = 60
+    SEARCH_CACHE_SIZE = 32
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
         self.downloader = AiohttpDownloader(config, proxy=self.proxy)
         self._resources.push_async_callback(self.downloader.close)
         self.ytdlp = YtDlpDownloader(config, proxy=self.proxy)
+        self._search_pages: OrderedDict[
+            tuple[str, int], tuple[float, tuple[SearchResult | None, ...]]
+        ] = OrderedDict()
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Search the public Steam catalog for games.
+
+        Args:
+            keyword: Text to search for.
+            page: One-based result page.
+            count: Maximum number of results to return.
+
+        Returns:
+            Games in Steam's search order, with canonical store URLs.
+
+        Raises:
+            ParseException: The store returns an invalid search response.
+        """
+        keyword = keyword.strip()
+        if not keyword or count < 1:
+            return []
+
+        page_size = self.STORE_PAGE_SIZE
+        start = (max(1, page) - 1) * count
+        end = start + count
+        results: dict[str, SearchResult] = {}
+        for store_page in range(start // page_size, (end - 1) // page_size + 1):
+            rows = await self._search_store_page(keyword, store_page + 1)
+            offset = store_page * page_size
+            for result in rows[max(0, start - offset) : end - offset]:
+                if result is not None:
+                    results.setdefault(result.item_id, result)
+            if len(rows) < page_size:
+                break
+        return list(results.values())
+
+    async def _search_store_page(
+        self, keyword: str, page: int
+    ) -> tuple[SearchResult | None, ...]:
+        # Adjacent plugin pages can use the same Steam page. Steam can reshuffle tied results.
+        key = (keyword, page)
+        cached = self._search_pages.get(key)
+        if cached is not None and cached[0] > monotonic():
+            return cached[1]
+
+        store_url = f"https://{self.STORE_HOST}"
+        query = urlencode(
+            {
+                "term": keyword,
+                "category1": 998,  # Games
+                "l": "schinese",
+                "cc": "cn",
+                "infinite": 1,
+                "count": self.STORE_PAGE_SIZE,
+                "page": page,
+            }
+        )
+        body, _ = await fetch_public_page(
+            self.session, f"{store_url}/search/results/?{query}", (self.STORE_HOST,)
+        )
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise ParseException("Steam 商店返回了无效的搜索结果") from exc
+        match payload:
+            case {"success": 1, "results_html": str(html), "start": int(offset)}:
+                pass
+            case _:
+                raise ParseException("Steam 商店返回了无效的搜索结果")
+
+        # Steam clamps out-of-range pages to an offset near the end of the list.
+        if offset != (page - 1) * self.STORE_PAGE_SIZE:
+            return ()
+
+        results: list[SearchResult | None] = []
+        store_rows = BeautifulSoup(html, "html.parser").select(
+            "a.search_result_row", limit=self.STORE_PAGE_SIZE
+        )
+        for row in store_rows:
+            href = str(row.get("href", ""))
+            app = (
+                fullmatch(r"/app/([1-9][0-9]{0,9})(?:/.*)?", urlsplit(href).path)
+                if is_trusted_https_url(href, (self.STORE_HOST,))
+                else None
+            )
+            title = row.select_one(".title")
+            if app is None or title is None or not (name := title.get_text(strip=True)):
+                # Preserve positions when a row cannot become a candidate.
+                results.append(None)
+                continue
+
+            subtitle = " · ".join(
+                text
+                for selector in (".discount_final_price", ".search_released")
+                if (element := row.select_one(selector))
+                and (text := element.get_text(" ", strip=True))
+            )
+            cover = row.select_one(".search_capsule img[src]")
+            thumbnail = str(cover["src"]) if cover is not None else ""
+            results.append(
+                SearchResult(
+                    platform=self.platform.name,
+                    item_id=app[1],
+                    title=name,
+                    url=f"{store_url}/app/{app[1]}/",
+                    subtitle=subtitle,
+                    thumbnail=thumbnail
+                    if is_trusted_https_url(thumbnail, self.CDN_DOMAINS)
+                    else "",
+                    thumbnail_via_server=True,
+                )
+            )
+
+        # Keep the first successful response if requests for the same page overlap.
+        now = monotonic()
+        cached = self._search_pages.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        rows = tuple(results)
+        self._search_pages[key] = (now + self.SEARCH_CACHE_TTL, rows)
+        self._search_pages.move_to_end(key)
+        if len(self._search_pages) > self.SEARCH_CACHE_SIZE:
+            self._search_pages.popitem(last=False)
+        return rows
+
+    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
+        """Load a Steam search cover on demand using the parser's proxy settings."""
+        if not is_trusted_https_url(result.thumbnail, self.CDN_DOMAINS):
+            return None
+        return ImageContent(
+            self.downloader.download(result.thumbnail, default_suffix=".jpg")
+        )
 
     @handle(
         "store.steampowered.com/app/",
