@@ -1,6 +1,6 @@
 # 解析器开发指南
 
-本文面向为 `astrbot_plugin_parser` 新增或维护平台解析器的开发者。准备 Python 3.12 或更高版本的 AstrBot 开发环境，将插件放在 `data/plugins/astrbot_plugin_parser`，并在同一环境安装插件依赖和测试依赖。以下命令从 AstrBot 根目录运行。 [插件依赖](requirements.txt)
+本文面向为 `astrbot_plugin_parser` 新增或维护平台解析器的开发者。准备 Python 3.12 或更高版本的 AstrBot 开发环境，将插件放在 `data/plugins/astrbot_plugin_parser`，并在同一环境安装插件依赖和测试依赖。以下命令从 AstrBot 根目录运行。各平台实现入口和特殊行为见 [解析器索引](PARSERS.md)。 [插件依赖](requirements.txt)
 
 ```bash
 python -m pip install -r data/plugins/astrbot_plugin_parser/requirements.txt pytest pytest-asyncio
@@ -8,7 +8,7 @@ python -m pip install -r data/plugins/astrbot_plugin_parser/requirements.txt pyt
 
 ## 开发约束
 
-禁止在通用逻辑中引入单个平台的特化逻辑。平台专属的请求、凭据、状态判断和提示文案由对应的平台模块处理，通用层通过共享接口调用。现有接口无法满足需求时，先向维护者说明缺口，再讨论如何扩展通用接口。
+代理工作规则见 [AGENTS.md](AGENTS.md)。
 
 ## 插件文件结构
 
@@ -55,6 +55,7 @@ astrbot_plugin_parser/
 ├── requirements.txt                # 插件额外依赖
 ├── README.md                       # 面向使用者的说明
 ├── DEVELOPMENT.md                  # 本开发指南
+├── PARSERS.md                      # 各平台解析器实现与行为索引
 └── CHANGELOG.md                    # 插件变更记录
 ```
 

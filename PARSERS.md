@@ -1,0 +1,223 @@
+# 解析器索引
+
+各节记录平台支持的内容、解析流程中的特殊行为和维护入口。功能矩阵见 [README.md](README.md)。链接样例统一维护在 [cases.toml](tests/parsers/cases.toml)，由 [test_cases.py](tests/parsers/test_cases.py) 覆盖。
+
+新增解析器时，单独添加一个二级标题，写明支持范围、实现入口和相关测试。平台行为变化时，同步更新对应章节及受影响的用户说明。
+
+## B站
+
+视频、分 P、番剧、直播、动态、专栏、图文和稍后再看。裸 BV/AV 号可解析，裸 BV 默认选第 1 P。分 P 只从目标链接读取，避免误用同一消息另一条链接的参数。部分高清画质需登录。支持视频搜索。
+
+实现见 [bilibili/](core/parsers/bilibili/)。测试见 [解析](tests/parsers/test_bilibili.py)、[登录](tests/parsers/test_bilibili_login.py)、[搜索](tests/parsers/test_bilibili_search.py)。
+
+## 抖音
+
+视频、普通笔记、图集和直播间。视频探测失败时可回退到页面播放地址。多张实况照片可共用配乐。搜索需要抖音登录态。
+
+实现见 [douyin/](core/parsers/douyin/)。测试见 [解析](tests/parsers/test_douyin.py)、[搜索](tests/parsers/test_douyin_search.py)。
+
+## 快手
+
+视频、图文和实况照片。覆盖移动分享域名、Gifshow 链接及实况照片图集，图集保留原始顺序。搜索需要快手网页版 Cookie。
+
+实现见 [kuaishou/](core/parsers/kuaishou/)。测试见 [解析](tests/parsers/test_kuaishou.py)、[搜索](tests/parsers/test_kuaishou_search.py)。
+
+## 小红书
+
+视频笔记、图文笔记和实况照片。覆盖分享短链及 `.cn` 短链，登录通过扫码流程接入。
+
+实现见 [xiaohongshu/](core/parsers/xiaohongshu/)。测试见 [解析](tests/parsers/test_xiaohongshu.py)。
+
+## 小黑盒
+
+社区帖子与游戏页，正文可混排图片、实况照片和视频。登录态由平台模块处理。
+
+实现见 [xiaoheihe/](core/parsers/xiaoheihe/)。测试见 [解析](tests/parsers/test_xiaoheihe.py)。
+
+## 微博
+
+微博、转发、长文、文章、视频和实况照片。游客会话可搜索首页，后续搜索页需要登录。
+
+实现见 [weibo/](core/parsers/weibo/)。测试见 [解析](tests/parsers/test_weibo.py)、[搜索](tests/parsers/test_weibo_search.py)。
+
+## 知乎
+
+问题、回答、专栏和想法。页面截断或访问失败时，部分内容会回退到 API。文章和评论可能需要登录，也容易触发风控。
+
+实现见 [zhihu/](core/parsers/zhihu/)。测试见 [解析](tests/parsers/test_zhihu.py)。
+
+## QQ空间
+
+公开说说正文、图片和评论。链接提取、分享页、API 和媒体处理分模块实现。评论可使用 OneBot 自动获取的登录态补充。
+
+实现见 [qzone/](core/parsers/qzone/)。测试见 [解析](tests/parsers/test_qzone.py)、[API](tests/parsers/test_qzone_api.py)、[链接](tests/parsers/test_qzone_link.py)。
+
+## 微信视频号
+
+视频和图片帖。分享短链先获取预览参数再读作品数据。短链访问需要腾讯元宝登录态，扫码登录流程由该平台模块提供。
+
+实现见 [shipinhao/](core/parsers/shipinhao/)。测试见 [解析与登录](tests/parsers/test_shipinhao.py)。
+
+## 微信公众号
+
+公众号文章、图片帖和含视频的帖子。图片和正文按原始顺序解析，验证跳转会报告访问验证要求。
+
+实现见 [wechat_article.py](core/parsers/wechat_article.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## 腾讯频道
+
+频道公开帖子和分享卡片，帖子内容可包含视频。
+
+实现见 [qqchannel/](core/parsers/qqchannel/)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## 贴吧
+
+主题首帖、图片和视频，登录相关逻辑独立放在 `login.py`。
+
+实现见 [tieba/](core/parsers/tieba/)。测试见 [解析](tests/parsers/test_migrated_platforms.py)、[登录](tests/parsers/test_tieba_login.py)。
+
+## 番茄小说
+
+公开作品页的作品元数据和封面，不解析整本章节正文。
+
+实现见 [fanqie/](core/parsers/fanqie/)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## V2EX
+
+公开主题。通过 topics API 读取内容，响应缺少可用 HTML 时保留纯文本正文。
+
+实现见 [v2ex.py](core/parsers/v2ex.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## Linux DO
+
+Discourse 主题首帖和随主题返回的跟帖。部分内容会报告登录或验证要求。
+
+实现见 [linuxdo.py](core/parsers/linuxdo.py)。测试见 [社区帖子测试](tests/parsers/test_community_posts.py)。
+
+## TapTap
+
+动态图文、评论和探索区视频。内嵌图片按正文顺序保留，置顶视频可解析为 HLS。
+
+实现见 [taptap.py](core/parsers/taptap.py)。测试见 [社区帖子测试](tests/parsers/test_community_posts.py)。
+
+## 虎扑
+
+支持桌面、移动端和分享链接，从页面数据读取主帖。启用评论预览后，通过移动端接口补取首批回帖，并按评论数量配置截取。
+
+实现见 [hupu.py](core/parsers/hupu.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## 博客园
+
+公开博客文章。保留代码块缩进以及正文中图片和文字的顺序。
+
+实现见 [cnblogs.py](core/parsers/cnblogs.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## 今日头条
+
+公开文章、分享短链和视频。视频解析从页面数据中读取播放地址。
+
+实现见 [toutiao.py](core/parsers/toutiao.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## 米游社
+
+公开图文帖、视频帖、移动分享页及原神千星奇域关卡。
+
+实现见 [miyoushe.py](core/parsers/miyoushe.py)。测试见 [解析](tests/parsers/test_miyoushe.py)。
+
+## 微视
+
+微视分享短链和分享页中的视频。
+
+实现见 [weishi.py](core/parsers/weishi.py)。测试见 [解析](tests/parsers/test_weishi.py)。
+
+## 豆瓣
+
+支持电影和图书条目、公开小组帖。小组帖保留正文与内嵌图片的顺序，横排相册补在正文后。
+
+搜索分别请求电影和图书的免登录 `subject_suggest` 接口。两类候选交替排列，再按页码和数量截取。一个接口失败时仍可返回另一类候选，选中后复用条目解析。
+
+实现见 [douban.py](core/parsers/douban.py)。测试见 [解析与搜索](tests/parsers/test_douban.py)。
+
+## Acfun
+
+视频稿件和社区动态，支持关键词搜索。稿件页可提供视频播放列表，动态重复图片只保留一份。
+
+实现见 [acfun.py](core/parsers/acfun.py)。测试见 [解析](tests/parsers/test_acfun.py)。
+
+## CPP
+
+展品和作品页，支持 `icp.red` 短链。试阅接口拒绝访问时回退到展品封面，未登录时仅返回公开可用内容。
+
+实现见 [allcpp.py](core/parsers/allcpp.py)。测试见 [解析](tests/parsers/test_allcpp.py)。
+
+## Pixiv
+
+插画、小说和标签搜索。小说正文可转换为文本文件，R18 内容受插件限制。
+
+实现见 [pixiv.py](core/parsers/pixiv.py)。测试见 [解析与搜索](tests/parsers/test_pixiv.py)。
+
+## NGA
+
+论坛主题首帖和图片，支持多个 NGA 域名及带页码参数的主题链接。需要配置登录 Cookie。
+
+实现见 [nga.py](core/parsers/nga.py)。测试见 [解析](tests/parsers/test_nga.py)。
+
+## CSDN
+
+公开博客文章。保留代码块缩进以及图片与正文的顺序。
+
+实现见 [csdn.py](core/parsers/csdn.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## GitHub
+
+公开仓库搜索和仓库主页预览。搜索结果限定为可解析的仓库主页。
+
+实现见 [github.py](core/parsers/github.py)。测试见 [仓库解析](tests/parsers/test_migrated_platforms.py)、[搜索](tests/parsers/test_github_search.py)。
+
+## Gitee
+
+支持公开仓库及 Issue 预览。关键词搜索通过网页搜索接口查找仓库，遇到 HTTP 405 时重试同一查询。解析 Issue 时核对它所属的仓库。
+
+实现见 [gitee.py](core/parsers/gitee.py)。测试见 [搜索](tests/parsers/test_git_repository_search.py)、[迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## GitLab
+
+通过免登录的 GitLab.com Projects API 搜索公开项目，结果按星标数降序排列。解析支持嵌套命名空间下的项目、公开 Issue 和 Work Item，并排除机密条目。
+
+实现见 [gitlab.py](core/parsers/gitlab.py)。测试见 [搜索](tests/parsers/test_git_repository_search.py)、[迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## TikTok
+
+视频和照片集。照片短链落地后使用图文接口，视频优先使用 H.264 来源。
+
+实现见 [tiktok.py](core/parsers/tiktok.py)。测试见 [解析](tests/parsers/test_tiktok.py)。
+
+## Instagram
+
+视频、Reels 和轮播帖，轮播媒体保留原始顺序。Stories 需要 Cookie。
+
+实现见 [instagram.py](core/parsers/instagram.py)。测试见 [解析](tests/parsers/test_instagram.py)。
+
+## X
+
+X/Twitter 文字、媒体和引用帖。引用帖保留原帖配图，公开解析通过 FxTwitter。
+
+实现见 [x.py](core/parsers/x.py)。测试见 [解析](tests/parsers/test_x.py)。
+
+## Steam
+
+商店游戏搜索、商店页、截图、预告片和玩家评测。评论接口受限时仍保留可访问的商店信息。
+
+实现见 [steam.py](core/parsers/steam.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## YouTube
+
+YouTube 视频链接，由 yt-dlp 负责媒体信息和来源解析。部分视频需要 Cookie，不提供关键词搜索。
+
+实现见 [youtube.py](core/parsers/youtube.py)。测试见 [解析](tests/parsers/test_youtube.py)。
+
+## Metube
+
+将 YouTube 下载任务提交给独立 MeTube 服务，再轮询任务并取回文件。启用后接管 YouTube 解析入口，不提供关键词搜索。
+
+实现见 [metube.py](core/parsers/metube.py)。测试见 [解析](tests/parsers/test_metube.py)。
