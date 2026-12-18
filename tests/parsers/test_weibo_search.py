@@ -57,15 +57,24 @@ async def test_guest_search_renews_rejected_session_and_returns_parseable_posts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cookies",
+    [
+        "SUB=account-session",
+        ".weibo.com\tTRUE\t/\tTRUE\t0\tSUB\taccount-session\n"
+        ".weibo.com\tTRUE\t/\tTRUE\t0\tOTHER\tdesktop-only",
+    ],
+    ids=["header", "netscape"],
+)
 async def test_following_pages_use_configured_account_cookie(
-    make_parser, http, body_response
+    make_parser, http, body_response, cookies
 ):
     parser = make_parser(WeiBoParser)
     with pytest.raises(LoginRequiredError):
         await parser.search("天气", page=2)
     http.get.assert_not_called()
 
-    parser.cfg.set_cookies("weibo", "SUB=account-session")
+    parser.cfg.set_cookies("weibo", cookies)
     http.get.side_effect = None
     http.get.return_value = body_response('{"ok":1,"data":{"cards":[]}}')
     assert await parser.search("天气", page=2) == []

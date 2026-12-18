@@ -89,12 +89,17 @@ class WeiBoParser(BaseParser):
             return []
         account_cookies = []
         if page > 1:
+            search_path = "/api/container/getIndex"
             cookie = self.cookiejar.get_cookie_header(
-                path="/api/container/getIndex", domain="m.weibo.cn"
+                path=search_path, domain="m.weibo.cn"
             )
             if not cookie and "\t" not in self.cfg.get_cookies(self.platform.name):
                 cookie = self.cookiejar.get_cookie_header()
             account_cookies = parse_cookie_header(cookie)
+            if "SUB" not in dict(account_cookies) and (
+                sub_cookie := self.cookiejar.get(path=search_path).get("SUB")
+            ):
+                account_cookies.append(("SUB", sub_cookie))
         return await self._search.search(
             keyword,
             page=page,
