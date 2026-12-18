@@ -11,6 +11,7 @@ from ..downloaders import AiohttpDownloader, YtDlpDownloader
 from ..exception import ContentUnavailableError
 from ..models import (
     Author,
+    Comment,
     Content,
     ImageContent,
     ParseResult,
@@ -19,13 +20,14 @@ from ..models import (
     TextContent,
     VideoContent,
 )
+from ..utils.comments import fetch_comment_json, parse_comment_count
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import fetch_public_page
 from .base import BaseParser, handle
 
 
 class SteamParser(BaseParser):
-    """Show game metadata, screenshots and the first available trailer."""
+    """Show game metadata, screenshots, a trailer, and player reviews."""
 
     platform: ClassVar[Platform] = Platform("steam", "Steam")
     STORE_HOST = "store.steampowered.com"
@@ -114,14 +116,74 @@ class SteamParser(BaseParser):
             f"价格 {price}" if price else "",
         ]
         developers = "、".join(app.get("developers") or [])
+        comments = []
+        comment_count = None
+        limit = self.cfg.rules.max_comments or 0
+        if limit > 0:
+            payload = await fetch_comment_json(
+                self.session,
+                "https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/",
+                params={
+                    "appid": app_id,
+                    "filter": 1,  # Recent
+                    "languages[0]": "schinese",
+                    "purchase_type": 0,  # All purchases
+                    "num_per_page": min(limit, 100),
+                },
+            )
+            if isinstance(response := payload.get("response"), dict):
+                if isinstance(reviews := response.get("reviews"), list):
+                    comments = [
+                        review
+                        for row in reviews[:limit]
+                        if (review := self._read_review(row)) is not None
+                    ]
+                if isinstance(summary := response.get("query_summary"), dict):
+                    comment_count = parse_comment_count(summary.get("total_reviews"))
         result = self.result(
             url=url,
             title=app["name"],
             author=Author(developers) if developers else None,
             text="\n".join(filter(None, details)),
             contents=contents,
+            comments=comments,
+            comment_count=comment_count,
         )
         if contents and not self.cfg.send.render_card:
             summary = "\n".join(part for part in (result.header, result.text) if part)
             result.send_groups = [SendGroup(contents=[TextContent(summary), *contents])]
         return result
+
+    @staticmethod
+    def _read_review(row: object) -> Comment | None:
+        match row:
+            case {"review": str(content)} if text := content.strip():
+                pass
+            case _:
+                return None
+
+        match row.get("voted_up"):
+            case True:
+                text = f"推荐\n{text}"
+            case False:
+                text = f"不推荐\n{text}"
+
+        replies = ()
+        if isinstance(response := row.get("developer_response"), str) and (
+            reply := response.strip()
+        ):
+            replies = (
+                Comment(
+                    author="开发者",
+                    text=reply,
+                    timestamp=parse_comment_count(row.get("timestamp_dev_responded")),
+                ),
+            )
+        return Comment(
+            author="Steam 用户",
+            text=text,
+            timestamp=parse_comment_count(row.get("timestamp_created")),
+            like_count=parse_comment_count(row.get("votes_up")),
+            reply_count=parse_comment_count(row.get("comment_count")),
+            replies=replies,
+        )

@@ -158,6 +158,68 @@ async def test_steam_only_uses_store_media(
         "https://video.steamstatic.com/master.m3u8",
     )
     assert not download_calls(downloader, ".mp4")
+    http.request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False], ids=["reviews", "rate-limited"])
+async def test_steam_reviews_preserve_store_preview(
+    make_parser, http, response, body_response, available
+):
+    parser = make_parser(SteamParser)
+    parser.cfg.rules.max_comments = 1
+    url = CASES["steam"]["store"].url
+    app_id = parser.search_url(url)[1][1]
+    app = {
+        "steam_appid": int(app_id),
+        "name": "Game",
+        "short_description": "Store description",
+    }
+    http.get.side_effect = [
+        body_response(json.dumps({app_id: {"success": True, "data": app}}))
+    ]
+    reviews = {
+        "response": {
+            "query_summary": {"total_reviews": 42},
+            "reviews": [
+                {
+                    "review": "Great game",
+                    "voted_up": True,
+                    "votes_up": 3,
+                    "timestamp_created": 1700000000,
+                    "developer_response": "Thank you",
+                    "timestamp_dev_responded": 1700000001,
+                },
+                {"review": "Second review"},
+            ],
+        }
+    }
+    http.request.side_effect = [
+        body_response(json.dumps(reviews)) if available else response(status=429)
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    assert result.title == "Game"
+    assert result.text == "Store description"
+    assert http.request.call_count == 1
+    assert http.request.call_args.kwargs["params"] == {
+        "appid": app_id,
+        "filter": 1,
+        "languages[0]": "schinese",
+        "purchase_type": 0,
+        "num_per_page": 1,
+    }
+    if available:
+        assert result.comment_count == 42
+        (review,) = result.comments
+        assert (review.author, review.text) == ("Steam 用户", "推荐\nGreat game")
+        assert (review.like_count, review.timestamp) == (3, 1700000000)
+        (reply,) = review.replies
+        assert (reply.text, reply.timestamp) == ("Thank you", 1700000001)
+    else:
+        assert result.comments == []
+        assert result.comment_count is None
 
 
 @pytest.mark.asyncio

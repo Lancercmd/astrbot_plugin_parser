@@ -343,8 +343,8 @@ live = true
 media = "video"
 
 [steam.store]
-desc = "《喵喵争霸》Steam 商店页，包含截图和预告片。"
-url = "https://store.steampowered.com/app/3998900/"
+desc = "《黑神话：悟空》Steam 商店页，包含截图、预告片和玩家评测。"
+url = "https://store.steampowered.com/app/2358720/"
 
 [v2ex.topic]
 desc = "V2EX 公开主题。"
