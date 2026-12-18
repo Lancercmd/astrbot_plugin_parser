@@ -7,22 +7,31 @@ from uuid import uuid4
 import msgspec
 from msgspec import Struct, field
 
-from ..config import PluginConfig
-from ..constants import IOS_HEADER
-from ..downloaders import AiohttpDownloader
-from ..models import Author, Comment, ImageContent, ParseResult, Platform, VideoContent
-from ..utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
-from ..utils.cookie import CookieJar
-from ..utils.redirect import resolve_redirect
-from ..utils.url import is_trusted_https_url
-from .base import BaseParser, ParseException, handle
+from ...config import PluginConfig
+from ...constants import IOS_HEADER
+from ...downloaders import AiohttpDownloader
+from ...models import (
+    Author,
+    Comment,
+    ImageContent,
+    ParseResult,
+    Platform,
+    SearchResult,
+    VideoContent,
+)
+from ...utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
+from ...utils.cookie import CookieJar
+from ...utils.redirect import resolve_redirect
+from ...utils.url import is_trusted_https_url
+from ..base import BaseParser, ParseException, handle
+from .search import COVER_DOMAINS, SHARE_PHOTO_URL, search_works
 
 
 class KuaiShouParser(BaseParser):
     """快手解析器"""
 
     platform: ClassVar[Platform] = Platform(name="kuaishou", display_name="快手")
-    PHOTO_URL = "https://m.gifshow.com/fw/photo/"
+    PHOTO_URL = SHARE_PHOTO_URL
     PAGE_DOMAINS = ("kuaishou.com", "chenzhongtech.com", "gifshow.com")
 
     def __init__(self, config: PluginConfig):
@@ -35,6 +44,38 @@ class KuaiShouParser(BaseParser):
             config, headers=self.ios_headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Search for Kuaishou works using the configured website session.
+
+        Args:
+            keyword: Text to search for.
+            page: One-based page number.
+            count: Maximum number of candidates to return.
+
+        Returns:
+            Candidates whose URLs are handled by this parser.
+        """
+        if not (keyword := keyword.strip()) or page < 1 or count < 1:
+            return []
+        return await search_works(self.session, self.cookiejar, keyword, page, count)
+
+    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
+        """Create a downloadable cover for a Kuaishou search candidate.
+
+        Args:
+            result: Candidate returned by the work search.
+
+        Returns:
+            A platform cover, if the candidate includes a trusted cover URL.
+        """
+        if not is_trusted_https_url(result.thumbnail, COVER_DOMAINS):
+            return None
+        return ImageContent(
+            self.downloader.download(result.thumbnail, default_suffix=".jpg")
+        )
 
     @handle("v.kuaishou", r"v\.kuaishou\.com/[A-Za-z\d._?%&+\-=/#]+")
     @handle("kuaishou", r"(?:www\.)?kuaishou\.com/[A-Za-z\d._?%&+\-=/#]+")

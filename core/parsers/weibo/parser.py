@@ -23,15 +23,17 @@ from ...models import (
     GraphicsContent,
     ImageContent,
     ParseResult,
+    SearchResult,
     VideoContent,
 )
 from ...utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
-from ...utils.cookie import CookieJar
+from ...utils.cookie import CookieJar, parse_cookie_header
 from ...utils.live_photo import live_photo
 from ...utils.url import is_trusted_https_url
 from ...utils.webpage import read_page_body
 from ..base import BaseParser, ParseException, Platform, handle
 from .login import WeiboLoginProvider
+from .search import COVER_DOMAINS, MOBILE_URL, WeiboSearch
 
 WEB_BASE_URL = "https://weibo.com"
 
@@ -40,7 +42,7 @@ class WeiBoParser(BaseParser):
     """微博解析器"""
 
     platform: ClassVar[Platform] = Platform(name="weibo", display_name="微博")
-    MOBILE_BASE_URL: ClassVar[str] = "https://m.weibo.cn"
+    MOBILE_BASE_URL: ClassVar[str] = MOBILE_URL
     VIDEO_BASE_URL: ClassVar[str] = "https://h5.video.weibo.com"
     LIVE_MEDIA_DOMAINS = ("sinaimg.cn", "weibo.com", "weibocdn.com")
 
@@ -65,6 +67,61 @@ class WeiBoParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self._search = WeiboSearch(
+            proxy=self.proxy, timeout=config.network.common_timeout
+        )
+        self._resources.push_async_callback(self._search.close)
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Search the mobile site for public Weibo posts.
+
+        Args:
+            keyword: Search terms.
+            page: One-based page number. Pages after the first require login.
+            count: Maximum number of posts to return.
+
+        Returns:
+            Search candidates that can be opened by the Weibo parser.
+        """
+        if not (keyword := keyword.strip()) or page < 1 or count < 1:
+            return []
+        account_cookies = []
+        if page > 1:
+            search_path = "/api/container/getIndex"
+            cookie = self.cookiejar.get_cookie_header(
+                path=search_path, domain="m.weibo.cn"
+            )
+            if not cookie and "\t" not in self.cfg.get_cookies(self.platform.name):
+                cookie = self.cookiejar.get_cookie_header()
+            account_cookies = parse_cookie_header(cookie)
+            if "SUB" not in dict(account_cookies) and (
+                sub_cookie := self.cookiejar.get(path=search_path).get("SUB")
+            ):
+                account_cookies.append(("SUB", sub_cookie))
+        return await self._search.search(
+            keyword,
+            page=page,
+            count=count,
+            account_session=self.session if account_cookies else None,
+            account_cookies=account_cookies or None,
+        )
+
+    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
+        """Create a downloadable image for a Weibo search candidate.
+
+        Args:
+            result: Candidate whose preview image should be loaded.
+
+        Returns:
+            The search candidate's preview image, if available.
+        """
+        if not is_trusted_https_url(result.thumbnail, COVER_DOMAINS):
+            return None
+        return ImageContent(
+            self.downloader.download(result.thumbnail, default_suffix=".jpg")
+        )
 
     # https://weibo.com/tv/show/1034:5007449447661594?mid=5007452630158934
     @handle("weibo.com/tv", r"weibo\.com/tv/show/\d{4}:\d+\?mid=(?P<mid>\d+)")
@@ -707,11 +764,8 @@ class Pic(Struct):
     @property
     def still_url(self) -> str:
         """Prefer the original or large still when available."""
-        return (
-            (self.original or self.large).url
-            if self.original or self.large
-            else self.url
-        )
+        still = self.original or self.large
+        return still.url if still is not None else self.url
 
     @property
     def live_url(self) -> str | None:

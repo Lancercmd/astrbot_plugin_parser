@@ -223,7 +223,7 @@ class ParserService:
 
     async def load_media(
         self,
-        result: ParseResult,
+        result: ParseResult | None = None,
         *,
         sources: Iterable[MediaSource] | None = None,
         timeout: float | None = None,
@@ -231,8 +231,8 @@ class ParserService:
         """Load selected media and report each outcome as soon as it is ready.
 
         Args:
-            result: Parsed metadata and media sources.
-            sources: Optional subset of sources to load from the result.
+            result: Parsed metadata with the default sources to load.
+            sources: Explicit sources to load, which can also be passed on their own.
             timeout: Optional time limit per source, in seconds, after it starts.
 
         Yields:
@@ -252,8 +252,9 @@ class ParserService:
                 return MediaUpdate(source, error=error)
             return MediaUpdate(source, path=path, size_bytes=info.st_size)
 
-        selected = sources if sources is not None else result.iter_media_sources()
-        origins = dict.fromkeys(source.origin for source in selected)
+        if sources is None:
+            sources = result.iter_media_sources() if result is not None else ()
+        origins = dict.fromkeys(source.origin for source in sources)
         tasks = [asyncio.create_task(load(source)) for source in origins]
         self._media_tasks.update(tasks)
         try:
@@ -573,6 +574,26 @@ class ParserService:
         if parser is None:
             return None
         return parser.search_thumbnail(result)
+
+    async def load_search_thumbnail(
+        self, result: SearchResult, *, timeout: float
+    ) -> MediaUpdate | None:
+        """Load an optional search cover through the shared media queue.
+
+        Args:
+            result: Previously returned search candidate.
+            timeout: Seconds allowed to load the image after acquiring a media slot.
+
+        Returns:
+            The cover load outcome, or None if the parser provides no cover.
+        """
+        source = self.search_thumbnail(result)
+        if source is None:
+            return None
+        async with aclosing(
+            self.load_media(sources=(source,), timeout=timeout)
+        ) as updates:
+            return await anext(updates)
 
     def find_login_platforms(self, query: str = "") -> list[Platform]:
         """Find enabled platforms with a login flow, preferring exact matches.

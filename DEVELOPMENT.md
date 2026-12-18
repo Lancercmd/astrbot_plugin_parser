@@ -70,6 +70,8 @@ astrbot_plugin_parser/
 
 搜索无需新增平台级全局开关。仅启用并实现搜索接口的平台会被列出；平台专属的 Cookie 或结果数量设置按需放入对应解析器配置。新增搜索逻辑时，在 `tests/parsers/` 添加离线响应归一化、解析器委托和失败响应用例，并更新 README 与变更日志。
 
+封面需要经服务端提供时，设置 `SearchResult.thumbnail_via_server`。WebUI 先收到候选列表，再用进入视口的候选所附带的 `thumbnail_id` 请求 `/search/thumbnail`。封面使用解析器的 `search_thumbnail()` 和共享媒体队列，预览地址沿用文件令牌接口。
+
 ## 实况照片
 
 解析器可用 `live_photo()` 配对短片和静态预览并构造 `LivePhotoContent`。需要合并时，可将原始短片和可选配乐交给 `combine_live_photos()`，再把返回值放入 `SendGroup.combined_video`。在解析结果和发送组中保留同一批实况照片对象，聊天和 WebUI 就能在合成失败或超限时回退到分段。以视频编码的动图使用 `VideoContent(animated=True)`，发送失败时可回退到封面。 [实况照片工具](core/utils/live_photo.py) · [发送组模型](core/models/result.py)

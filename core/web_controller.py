@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import tomllib
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import asdict, dataclass, field
@@ -47,6 +48,7 @@ from .models import (
     Platform,
     PollContent,
     QuoteContent,
+    SearchResult,
     StickerContent,
     TextContent,
     VideoContent,
@@ -55,6 +57,9 @@ from .parsers import BaseParser
 from .service import ParserService
 
 _PARSE_JOB_TIMEOUT = 180
+_SEARCH_THUMBNAIL_TIMEOUT = 5
+_SEARCH_PAGE_SIZE = 12
+_MAX_SEARCH_THUMBNAILS = 64 * _SEARCH_PAGE_SIZE
 
 _MEDIA_TYPES = {
     AudioContent: "audio",
@@ -131,6 +136,13 @@ class ParseJob:
     expires: float = 0
 
 
+@dataclass(frozen=True, slots=True)
+class SearchThumbnail:
+    owner: str | None
+    result: SearchResult
+    expires: float
+
+
 class WebController:
     """Adapt parser results to the AstrBot plugin view."""
 
@@ -138,6 +150,7 @@ class WebController:
         self.config = config
         self.service = service
         self.jobs: dict[str, ParseJob] = {}
+        self._search_thumbnails: OrderedDict[str, SearchThumbnail] = OrderedDict()
         routes = (
             ("/platforms", self.platforms, ["GET"], "List parsers"),
             (
@@ -148,6 +161,12 @@ class WebController:
             ),
             ("/samples", self.samples, ["GET"], "List parser test samples"),
             ("/search", self.search, ["POST"], "Search parser videos"),
+            (
+                "/search/thumbnail",
+                self.search_thumbnail,
+                ["GET"],
+                "Load a search thumbnail",
+            ),
             ("/parse", self.parse, ["POST"], "Start link parsing"),
             ("/result", self.result, ["GET"], "Read a parse result"),
             ("/media/download", self.download, ["GET"], "Download parsed media"),
@@ -167,6 +186,7 @@ class WebController:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.jobs.clear()
+        self._search_thumbnails.clear()
 
     async def platforms(self):
         """List active parsers or the full catalog for platform management.
@@ -297,12 +317,58 @@ class WebController:
             return error_response("unsupported", status_code=400)
         try:
             results = await self.service.search(
-                platform, keyword.strip(), page=page, count=12
+                platform, keyword.strip(), page=page, count=_SEARCH_PAGE_SIZE
             )
         except Exception:
             logger.exception("Parser search failed for %s", platform)
             return error_response("requestFailed", status_code=502)
-        return json_response([result.to_dict() for result in results])
+        now = monotonic()
+        thumbnails = self._search_thumbnails
+        while thumbnails and next(iter(thumbnails.values())).expires <= now:
+            thumbnails.popitem(last=False)
+
+        items = []
+        for result in results:
+            item = result.to_dict()
+            if result.thumbnail_via_server and result.thumbnail:
+                if len(thumbnails) >= _MAX_SEARCH_THUMBNAILS:
+                    thumbnails.popitem(last=False)
+                key = uuid4().hex
+                thumbnails[key] = SearchThumbnail(
+                    request.username, result, now + self.config.result_ttl
+                )
+                item["thumbnail"] = ""
+                item["thumbnail_id"] = key
+            items.append(item)
+        return json_response(items)
+
+    async def search_thumbnail(self):
+        """Publish a preview for a cover from the caller's search results."""
+        thumbnail = self._search_thumbnails.get(request.query.get("id", ""))
+        if (
+            thumbnail is None
+            or thumbnail.owner != request.username
+            or thumbnail.expires <= monotonic()
+        ):
+            return error_response("expiredResult", status_code=404)
+
+        try:
+            update = await self.service.load_search_thumbnail(
+                thumbnail.result, timeout=_SEARCH_THUMBNAIL_TIMEOUT
+            )
+            if update is not None and update.path is not None:
+                media = WebMedia("image", update.source)
+                await self._publish_media(media, update.path, update.size_bytes)
+                if media.preview_url:
+                    return json_response(
+                        {"status": media.status, "url": media.preview_url}
+                    )
+        except Exception as exc:
+            logger.debug(
+                "Parser WebUI could not load a search thumbnail (%s)",
+                type(exc).__name__,
+            )
+        return error_response("mediaUnavailable", status_code=404)
 
     async def parse(self):
         payload = await request.json(default={})
