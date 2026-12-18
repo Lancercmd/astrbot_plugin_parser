@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs, urlsplit
 
 from .share_page import (
     QZoneImageRef,
@@ -16,8 +15,6 @@ from .share_page import (
 )
 
 if TYPE_CHECKING:
-    from astrbot.api.star import Context
-
     from .api import QZoneApiClient
 
 
@@ -166,28 +163,22 @@ async def upgrade_post_media(
     page_url: str,
     api: QZoneApiClient,
     *,
-    context: Context | None,
-    timeout: float,
+    host_uin: str,
+    cell_id: str,
 ) -> QZonePost:
     """Update the share with original images and video from the media APIs.
 
     Args:
         post: The post already parsed from the public share page.
-        page_url: Share URL containing the owner and feed identifiers.
+        page_url: Share URL used to resolve relative media links.
         api: Client that resolves the media with available credentials.
-        context: AstrBot context used to look up connected OneBot adapters.
-        timeout: Maximum time in seconds for OneBot credential lookup.
+        host_uin: QQ number of the post owner.
+        cell_id: Feed identifier from the share link.
 
     Returns:
         The post with any original media that could be resolved.
     """
-    query = parse_qs(urlsplit(page_url).query)
-    host_uin = (query.get("res_uin") or [""])[0]
-    cell_id = (query.get("cellid") or [""])[0]
-    if not host_uin:
-        return post
-    await api.load_onebot_cookies(context, timeout)
-    if not api.available:
+    if not host_uin or not api.available:
         return post
 
     # The photo feed includes original media URLs and album and media identifiers.

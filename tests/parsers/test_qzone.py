@@ -3,11 +3,13 @@
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.parsers.qzone import QZoneParser
+from data.plugins.astrbot_plugin_parser.core.parsers.qzone.api import qzone_gtk
 from data.plugins.astrbot_plugin_parser.core.parsers.qzone.share_page import (
     extract_post,
 )
@@ -133,3 +135,156 @@ async def test_share_page_without_public_post_raises_parse_error(
 
     with pytest.raises(ParseException):
         await parser.parse(*parser.search_url(SHARE_URL))
+
+
+@pytest.mark.asyncio
+async def test_share_page_comments_are_available_without_onebot(
+    make_parser, http, response, downloader
+):
+    parser = make_parser(QZoneParser)
+    parser.cfg.rules.max_comments = 1
+    payload = {
+        "data": {
+            "cell_comment": {
+                "iRealCount": 2,
+                "comments": [
+                    {
+                        "user": {"nickname": "Alice", "uin": 12345},
+                        "content": "First &amp; best",
+                        "date": 1700000001,
+                        "likeNum": 2,
+                        "replynum": 1,
+                        "replys": [
+                            {
+                                "user": {"nickname": "Bob", "uin": "67890"},
+                                "content": "Agreed",
+                            }
+                        ],
+                    },
+                    {"user": {"nickname": "Charlie"}, "content": "Second"},
+                ],
+            }
+        }
+    }
+    http.get.side_effect = [
+        response(
+            html=f"""
+            <script>var FrontPage = {{data: {json.dumps(payload)}}};</script>
+            <div class="feed" data-hook="info-detail">
+                <div class="feed-bd"><div class="txt">Public update</div></div>
+            </div>
+            """
+        )
+    ]
+
+    result = await parser.parse(*parser.search_url(SHARE_URL))
+
+    assert result.comment_count == 2
+    (comment,) = result.comments
+    assert (comment.author, comment.text, comment.timestamp) == (
+        "Alice",
+        "First & best",
+        1700000001,
+    )
+    assert comment.like_count == 2
+    assert comment.reply_count == 1
+    (reply,) = comment.replies
+    assert (reply.author, reply.text) == ("Bob", "Agreed")
+    assert comment.avatar is not None and reply.avatar is not None
+    assert [request.args[0] for request in download_calls(downloader, ".jpg")] == [
+        "https://q4.qlogo.cn/headimg_dl?dst_uin=12345&spec=640",
+        "https://q4.qlogo.cn/headimg_dl?dst_uin=67890&spec=640",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("detail_result", "canonical_keys"),
+    [
+        ("comments", False),
+        ("comments", True),
+        ("timeout", False),
+        ("wrong_post", False),
+    ],
+)
+async def test_comments_use_onebot_session_and_keep_public_post(
+    make_parser, http, response, detail_result, canonical_keys
+):
+    parser = make_parser(QZoneParser)
+    parser.cfg.rules.max_comments = 1
+    cookies = "uin=o12345; p_skey=onebot-key"
+    get_cookies = AsyncMock(return_value={"cookies": cookies})
+    platform = Mock()
+    platform.meta.return_value.name = "aiocqhttp"
+    platform.get_client.return_value.get_cookies = get_cookies
+    parser.cfg.context = SimpleNamespace(
+        platform_manager=SimpleNamespace(platform_insts=[platform])
+    )
+    query = parse_qs(urlsplit(SHARE_URL).query)
+    host_uin = query["u"][0]
+    tid = query["i"][0]
+    share_url = (
+        SHARE_URL.replace("&u=", "&res_uin=").replace("&i=", "&cellid=")
+        if canonical_keys
+        else SHARE_URL
+    )
+    photo = "https://cdn.example/photo.jpg"
+    payload = {
+        "code": 0,
+        "uin": int(host_uin),
+        "tid": "another-post" if detail_result == "wrong_post" else tid,
+        "cmtnum": 2,
+        "commentlist": [
+            {
+                "name": "Alice",
+                "content": "First &amp; best",
+                "create_time": 1700000001,
+                "list_3": [{"name": "Bob", "content": "Agreed"}],
+            },
+            {"name": "Charlie", "content": "Second"},
+        ],
+    }
+    http.get.side_effect = [
+        response(
+            html=f"""
+            <div class="feed" data-hook="info-detail">
+                <div class="feed-bd">
+                    <div class="txt">Public update</div>
+                    <img data-hook="viewPic" src="{photo}">
+                </div>
+            </div>
+            """
+        ),
+        response(html='{"code":0,"data":{"feeds":[]}}'),
+        TimeoutError()
+        if detail_result == "timeout"
+        else response(html=f"_Callback({json.dumps(payload)});"),
+    ]
+
+    result = await parser.parse(*parser.search_url(share_url))
+
+    get_cookies.assert_awaited_once_with(domain="user.qzone.qq.com")
+    detail_request = http.get.call_args
+    assert detail_request.args[0].endswith("/emotion_cgi_msgdetail_v6")
+    assert detail_request.kwargs["params"] == {
+        "uin": host_uin,
+        "tid": tid,
+        "format": "jsonp",
+        "g_tk": qzone_gtk("onebot-key"),
+    }
+    assert detail_request.kwargs["headers"]["Cookie"] == cookies
+    assert result.text == "Public update"
+    assert len(result.img_contents) == 1
+    if detail_result == "comments":
+        assert result.comment_count == 2
+        (comment,) = result.comments
+        assert (comment.author, comment.text, comment.timestamp) == (
+            "Alice",
+            "First & best",
+            1700000001,
+        )
+        (reply,) = comment.replies
+        assert (reply.author, reply.text) == ("Bob", "Agreed")
+    else:
+        assert result.comments == []
+        assert result.comment_count is None

@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from math import isfinite
 from mimetypes import guess_type
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from uuid import uuid4
 
 from astrbot.api import logger
@@ -55,6 +55,7 @@ from .models import (
 )
 from .parsers import BaseParser
 from .service import ParserService
+from .utils.time import get_friendly_time
 
 _PARSE_JOB_TIMEOUT = 180
 _SEARCH_THUMBNAIL_TIMEOUT = 5
@@ -465,6 +466,7 @@ class WebController:
         self, job: ParseJob, text: str, platform: str | None = None
     ) -> None:
         media_by_source: dict[MediaSource, list[WebMedia]] = {}
+        now = time()
 
         def add_media(item: WebMedia) -> int:
             index = len(job.media)
@@ -485,6 +487,9 @@ class WebController:
                 "author": comment.author,
                 "text": comment.text,
                 "timestamp": comment.timestamp,
+                "timestamp_display": get_friendly_time(
+                    comment.timestamp, self.config.timezone, now=now
+                ),
                 "like_count": comment.like_count,
                 "avatar": add_media(WebMedia("image", comment.avatar.origin))
                 if comment.avatar is not None

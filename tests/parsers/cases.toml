@@ -184,8 +184,8 @@ desc = "公开插画"
 url = "https://www.pixiv.net/artworks/100000000"
 
 [qzone.public_share]
-desc = "识别公开动态分享页并提取作者、正文和图片。"
-url = "https://mobile.qzone.qq.com/l?g=100&g_f=2000000034&res_uin=3150645611&appid=311&cellid=6b09cbbb7d94cf6a3e260700&source_g=84"
+desc = "公开 QQ 空间说说，用于验证正文、图片和评论解析。"
+url = "https://mobile.qzone.qq.com/l?a=311&banner_type=0&feed_action_domain_type=1&i=4277bd189b6b6b6a5b3e0100&sharetag=e10061dc-fa8c-11f1-a5eb-5254004610ce&u=415070018&sg=84&jumptoqzone=1&loginfrom=4&g=1502"
 
 [shipinhao.short_link]
 desc = "识别视频号分享短链，获取预览参数后解析视频。"

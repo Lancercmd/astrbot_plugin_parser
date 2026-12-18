@@ -1,9 +1,10 @@
-"""Read original media details using OneBot or manually configured cookies."""
+"""Read QQ Zone details using OneBot or manually configured cookies."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -92,7 +93,7 @@ def _parse_cookie_header(value: str) -> dict[str, str]:
 
 
 class QZoneApiClient:
-    """只读 QQ 空间媒体详情客户端。"""
+    """Read QQ Zone media and post details."""
 
     BASE_URL: ClassVar[str] = "https://user.qzone.qq.com"
     FLOATVIEW_URL: ClassVar[str] = (
@@ -102,6 +103,9 @@ class QZoneApiClient:
     PICFEED_URL: ClassVar[str] = (
         f"{BASE_URL}/proxy/domain/ic2.qzone.qq.com/cgi-bin/feeds/"
         "feeds2_html_picfeed_qqtab"
+    )
+    POST_DETAIL_URL: ClassVar[str] = (
+        f"{BASE_URL}/proxy/domain/taotao.qq.com/cgi-bin/emotion_cgi_msgdetail_v6"
     )
 
     def __init__(
@@ -337,6 +341,63 @@ class QZoneApiClient:
             return False
         self._onebot_cookies = {}
         return self.available
+
+    async def get_post_detail(
+        self, *, host_uin: str, tid: str
+    ) -> dict[str, Any] | None:
+        """Fetch the detail of a shared QQ Zone post.
+
+        Args:
+            host_uin: QQ number of the post owner.
+            tid: Post identifier from the share link.
+
+        Returns:
+            The matching detail, or None when it is unavailable.
+        """
+        host_uin = _raw_uin(host_uin)
+        if not re.fullmatch(r"[0-9]+", host_uin) or not re.fullmatch(
+            r"[a-zA-Z0-9_-]+", tid
+        ):
+            return None
+
+        for attempt in range(2):
+            if (auth := self.auth()) is None:
+                return None
+            onebot_cookies = self._onebot_cookies
+            try:
+                async with self.session.get(
+                    self.POST_DETAIL_URL,
+                    params={
+                        "uin": host_uin,
+                        "tid": tid,
+                        "format": "jsonp",
+                        "g_tk": auth.gtk,
+                    },
+                    headers=self.api_headers(f"{self.BASE_URL}/{host_uin}/main"),
+                    proxy=self.proxy,
+                    allow_redirects=False,
+                ) as response:
+                    status = response.status
+                    payload = (
+                        await self._read_object_response(response)
+                        if status == 200
+                        else None
+                    )
+            except (ClientError, TimeoutError, ValueError, RecursionError):
+                return None
+
+            if attempt == 0 and self._fallback_after_auth_failure(
+                onebot_cookies, payload, status
+            ):
+                continue
+            if payload is None or payload.get("code") not in (0, "0"):
+                return None
+            if (payload.get("tid") and str(payload["tid"]) != tid) or (
+                payload.get("uin") and _raw_uin(str(payload["uin"])) != host_uin
+            ):
+                return None
+            return payload
+        return None
 
     async def get_photo_feed(
         self,

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -419,6 +420,9 @@ async def test_parse_refuses_to_publish_media_outside_temp_dir(
 async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stickers(
     controller: WebController, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
+    now = datetime(2026, 12, 18, 12, tzinfo=UTC).timestamp()
+    posted = int(datetime(2026, 11, 30, 9, 32, tzinfo=UTC).timestamp())
+    monkeypatch.setattr(web_controller, "time", lambda: now)
     path = tmp_path / "comment.png"
     path.write_bytes(b"comment image")
     avatar_and_picture = MediaSource.from_path(path)
@@ -430,11 +434,16 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
             Comment(
                 "Reader",
                 "Hello [smile]",
+                timestamp=posted,
                 avatar=avatar_and_picture,
                 pictures=(avatar_and_picture,),
                 body=(TextContent("Hello "), StickerContent(missing, "[smile]")),
                 pinned=True,
-                replies=(Comment("Author", "Reply", reply_to="Reader"),),
+                replies=(
+                    Comment(
+                        "Author", "Reply", timestamp=int(now) - 180, reply_to="Reader"
+                    ),
+                ),
             )
         ],
         comment_count=42,
@@ -462,8 +471,11 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
     assert result["comment_count"] == 42
     (comment,) = result["comments"]
     assert comment["pinned"] is True
+    assert comment["timestamp"] == posted
+    assert comment["timestamp_display"] == "11-30"
     assert comment["replies"][0]["reply_to"] == "Reader"
     assert comment["replies"][0]["text"] == "Reply"
+    assert comment["replies"][0]["timestamp_display"] == [3, "minute"]
     assert comment["body"][0] == {"text": "Hello "}
     sticker = comment["body"][1]
     assert sticker["text"] == "[smile]"

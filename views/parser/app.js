@@ -225,16 +225,19 @@ function renderComment(comment) {
     pin.append(t("commentPinned"));
     details.append(pin);
   }
-  if (Number.isFinite(comment.timestamp)) {
+  if (comment.timestamp_display) {
     const date = new Date(comment.timestamp * 1000);
-    if (!Number.isNaN(date.getTime())) {
-      const time = makeElement("time", "", date.toLocaleString(locale, {
-        dateStyle: "medium",
-        timeStyle: "short",
-      }));
-      time.dateTime = date.toISOString();
-      details.append(time);
+    let label = comment.timestamp_display;
+    if (Array.isArray(label)) {
+      const [amount, unit] = label;
+      const numeric = unit === "day" && amount === 1 ? "auto" : "always";
+      label = unit === "second" ? t("commentJustNow")
+        : new Intl.RelativeTimeFormat(locale, { numeric }).format(-amount, unit);
     }
+    const time = makeElement("time", "", label);
+    time.title = date.toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" });
+    time.dateTime = date.toISOString();
+    details.append(time);
   }
   const location = comment.location?.trim().replace(/^IP\s*属地\s*[:：]\s*/i, "");
   if (location) details.append(makeElement("span", "", location));

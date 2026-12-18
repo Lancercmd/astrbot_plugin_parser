@@ -6,6 +6,7 @@ import asyncio
 from html import unescape
 from re import Match
 from typing import ClassVar
+from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import ClientError
 
@@ -15,6 +16,7 @@ from ...downloaders import AiohttpDownloader
 from ...exception import ParseException
 from ...models import (
     Author,
+    Comment,
     Content,
     ImageContent,
     Platform,
@@ -22,6 +24,7 @@ from ...models import (
     TextContent,
     VideoContent,
 )
+from ...utils.comments import parse_comment_count
 from ...utils.cookie import CookieJar
 from ..base import BaseParser, handle
 from .api import QZoneApiClient
@@ -127,12 +130,19 @@ class QZoneParser(BaseParser):
         html = await self._fetch_html(url)
         post = self.extract_post(html, url)
         api = QZoneApiClient(self.session, self._qzone_cookie_jar, proxy=self.proxy)
+        share = urlsplit(url)
+        query = parse_qs(share.query)
+        host_uin = query.get("res_uin", [""])[0]
+        cell_id = query.get("cellid", [""])[0]
+        if share.hostname == "mobile.qzone.qq.com":
+            host_uin = host_uin or query.get("u", [""])[0]
+            cell_id = cell_id or query.get("i", [""])[0]
+        if host_uin:
+            await api.load_onebot_cookies(
+                getattr(self.cfg, "context", None), self.cfg.network.common_timeout
+            )
         post = await upgrade_post_media(
-            post,
-            url,
-            api,
-            context=getattr(self.cfg, "context", None),
-            timeout=self.cfg.network.common_timeout,
+            post, url, api, host_uin=host_uin, cell_id=cell_id
         )
 
         contents: list[Content] = []
@@ -183,6 +193,29 @@ class QZoneParser(BaseParser):
             if post.avatar_url
             else None,
         )
+        comments = []
+        comment_count = None
+        limit = self.cfg.rules.max_comments or 0
+        if limit > 0:
+            comments = [
+                comment
+                for row in post.comment_rows[:limit]
+                if (comment := self._read_comment(row)) is not None
+            ]
+            comment_count = post.comment_count
+            expected = limit if comment_count is None else min(limit, comment_count)
+            if len(comments) < expected and api.available:
+                detail = await api.get_post_detail(host_uin=host_uin, tid=cell_id)
+                if detail and isinstance(rows := detail.get("commentlist"), list):
+                    detailed_comments = [
+                        comment
+                        for row in rows[:limit]
+                        if (comment := self._read_comment(row)) is not None
+                    ]
+                    if len(detailed_comments) > len(comments):
+                        comments = detailed_comments
+                    if (total := parse_comment_count(detail.get("cmtnum"))) is not None:
+                        comment_count = max(total, len(comments))
         result = self.result(
             author=author,
             text=post.text,
@@ -193,6 +226,8 @@ class QZoneParser(BaseParser):
             if contents
             else [],
             extra=extra,
+            comments=comments,
+            comment_count=comment_count,
         )
         if not self._send_blue_links or not post.link_urls:
             return result
@@ -214,6 +249,43 @@ class QZoneParser(BaseParser):
                 SendGroup(contents=[TextContent(message)]),
             ]
         return result
+
+    def _read_comment(
+        self, row: object, *, include_replies: bool = True
+    ) -> Comment | None:
+        match row:
+            case {"content": str(content)} if text := unescape(content).strip():
+                pass
+            case _:
+                return None
+        user = row.get("user")
+        user = user if isinstance(user, dict) else {}
+        uin = parse_comment_count(user.get("uin")) or parse_comment_count(
+            row.get("uin")
+        )
+        author = user.get("nickname") or row.get("name") or uin
+        replies = row.get("replys") or row.get("list_3")
+        return Comment(
+            author=unescape(str(author or "QQ空间用户")),
+            text=text,
+            timestamp=parse_comment_count(row.get("date") or row.get("create_time")),
+            like_count=parse_comment_count(row.get("likeNum")),
+            reply_count=parse_comment_count(row.get("replynum")),
+            avatar=self.downloader.download(
+                f"https://q4.qlogo.cn/headimg_dl?dst_uin={uin}&spec=640",
+                default_suffix=".jpg",
+            )
+            if uin
+            else None,
+            replies=tuple(
+                reply
+                for child in replies[:5]
+                if (reply := self._read_comment(child, include_replies=False))
+                is not None
+            )
+            if include_replies and isinstance(replies, list)
+            else (),
+        )
 
     async def _fetch_html(self, url: str) -> str:
         try:

@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from bs4 import BeautifulSoup, Tag
 
 from ...exception import ParseException
+from ...utils.comments import parse_comment_count
 
 
 @dataclass(slots=True)
@@ -232,6 +233,8 @@ class QZonePost:
     image_refs: list[QZoneImageRef] = field(default_factory=list)
     video_topic_id: str | None = None
     video_pic_key: str | None = None
+    comment_rows: list[object] = field(default_factory=list)
+    comment_count: int | None = None
 
 
 def normalize_url(value: object, base_url: str) -> str | None:
@@ -848,6 +851,16 @@ def extract_post(html: str, page_url: str) -> QZonePost:
     else:
         video_url, video_cover_url, video_unavailable = _extract_video(feed, page_url)
         video_duration = 0.0
+
+    comment_rows = []
+    comment_count = None
+    if isinstance(data, dict) and isinstance(cell := data.get("cell_comment"), dict):
+        if isinstance(rows := cell.get("comments"), list):
+            comment_rows = rows
+        for key in ("iRealCount", "num", "cntnum"):
+            if (comment_count := parse_comment_count(cell.get(key))) is not None:
+                break
+
     return QZonePost(
         author_name=author_name,
         avatar_url=avatar_url,
@@ -862,4 +875,6 @@ def extract_post(html: str, page_url: str) -> QZonePost:
         image_refs=image_refs,
         video_topic_id=script_video.topic_id,
         video_pic_key=script_video.pic_key,
+        comment_rows=comment_rows,
+        comment_count=comment_count,
     )
