@@ -1,9 +1,11 @@
 """Deliver parsed results to chat."""
 
 import base64
+from asyncio import to_thread
 from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 import botpy.message
 from botpy.http import Route
@@ -185,12 +187,15 @@ class MessageSender:
         self,
         result: ParseResult,
         contents,
+        *,
+        event: AstrMessageEvent,
     ) -> list[BaseMessageComponent]:
         """Build chat segments in send order, skipping failed attachments.
 
         Args:
             result: Parsed content containing the media sources.
             contents: The parser's ordered content.
+            event: The destination event that owns temporary export files.
 
         Returns:
             The prepared chat segments, including optional failure notices.
@@ -206,7 +211,23 @@ class MessageSender:
         sent_images: set[MediaSource] = set()
         for cont in contents:
             if isinstance(cont, TextContent):
-                if cont.text:
+                if cont.export_filename:
+                    path = self.cfg.temp_dir / f"parser_text_{uuid4().hex}.txt"
+                    event.track_temporary_local_file(str(path))
+                    try:
+                        await to_thread(
+                            path.write_text, cont.text, encoding="utf-8", newline="\n"
+                        )
+                        segs.append(
+                            File(
+                                name=cont.export_filename, file=self._to_file_uri(path)
+                            )
+                        )
+                    except (OSError, UnicodeError):
+                        logger.exception("Failed to export parser text attachment")
+                        if self.cfg.send.show_download_fail_tip:
+                            segs.append(Plain("文本附件生成失败"))
+                elif cont.text:
                     segs.append(Plain(cont.text))
                 continue
             if isinstance(cont, (LinkContent, PollContent, QuoteContent)):
@@ -406,7 +427,7 @@ class MessageSender:
                         card_rendered = True
                 except Exception:
                     logger.exception("Failed to prepare parser preview card")
-            segs.extend(await self._build_segments(result, contents))
+            segs.extend(await self._build_segments(result, contents, event=event))
             if video_only:
                 segs = [segment for segment in segs if isinstance(segment, Video)]
             chains: list[list[BaseMessageComponent]] = []

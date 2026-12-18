@@ -1,6 +1,6 @@
 """解析结果中的内容组件"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .media import MediaSource
 
@@ -17,6 +17,8 @@ class TextContent(Content):
 
     text: str
     """正文"""
+    export_filename: str | None = field(default=None, kw_only=True)
+    """Optional filename for a UTF-8 text export."""
 
     def __repr__(self) -> str:
         return f"TextContent(text={self.text})"

@@ -1,13 +1,14 @@
 """Test how chat delivery handles individual attachment failures."""
 
 from dataclasses import replace
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from PIL import Image as PILImage
 
-from astrbot.core.message.components import Image, Nodes, Plain, Video
+from astrbot.core.message.components import File, Image, Nodes, Plain, Video
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from data.plugins.astrbot_plugin_parser.core import sender as sender_module
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
@@ -23,6 +24,35 @@ from data.plugins.astrbot_plugin_parser.core.models import (
     VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
+
+
+@pytest.mark.asyncio
+async def test_send_exports_text_as_utf8_with_the_requested_filename(
+    make_parser_config, monkeypatch, tmp_path
+):
+    config = make_parser_config("pixiv")
+    sender = sender_module.MessageSender(config, ParserService(config))
+    card = tmp_path / "card.png"
+    card.write_bytes(b"card")
+    monkeypatch.setattr(sender.renderer, "render_card", AsyncMock(return_value=card))
+    event = Mock(send=AsyncMock(), chain_result=lambda segments: segments)
+    chapter = TextContent("第一章\n本文", export_filename="pixiv_123.txt")
+    result = ParseResult(
+        Platform("pixiv", "Pixiv"),
+        text="Synopsis",
+        contents=[chapter],
+        send_groups=[SendGroup(contents=[chapter], render_card=True)],
+    )
+
+    assert await sender.send_parse_result(event, result)
+
+    [preview, attachment] = [call.args[0][0] for call in event.send.await_args_list]
+    assert isinstance(preview, Image)
+    assert isinstance(attachment, File)
+    assert attachment.name == chapter.export_filename
+    path = Path(await attachment.get_file())
+    assert path.read_bytes() == chapter.text.encode("utf-8")
+    event.track_temporary_local_file.assert_called_once_with(str(path))
 
 
 @pytest.mark.asyncio

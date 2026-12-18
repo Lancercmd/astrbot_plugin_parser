@@ -203,7 +203,7 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
         title="Example",
         author=Author("Creator", avatar=ImageContent(shared)),
         contents=[
-            TextContent("Caption"),
+            TextContent("Caption", export_filename="caption.txt"),
             VideoContent(MediaSource.from_path(large_path), cover=shared),
         ],
         repost=ParseResult(
@@ -241,6 +241,7 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
     assert avatar["url"] == "/api/v1/files/tokens/preview-token"
     assert avatar["size_bytes"] == 5
     assert (caption["status"], caption["text"]) == ("ready", "Caption")
+    assert (caption["kind"], caption["name"], caption["url"]) == ("text", None, None)
     assert (video["status"], video["error"], video["cover"]) == ("failed", "limit", 2)
     assert (repost["width"], repost["height"], repost["alt"]) == (16, 9, "Cover")
 
