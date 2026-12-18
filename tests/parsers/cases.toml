@@ -195,6 +195,10 @@ url = "https://weixin.qq.com/sph/AuCZlx1A3C"
 desc = "识别浏览器复制的视频号长链接。"
 url = "https://channels.weixin.qq.com/finder-preview/pages/sph?id=AuCZlx1A3C"
 
+[shipinhao.picture_post]
+desc = "微信视频号图文分享短链，用于测试正文和图片解析。"
+url = "https://weixin.qq.com/sph/AKYKNxmZVb"
+
 [tiktok.video]
 desc = "短视频（H.264）"
 url = "https://www.tiktok.com/@pokemonlife22/video/7059698374567611694"

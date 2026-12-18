@@ -84,3 +84,43 @@ async def test_channels_fetches_feed(
         "baseReq": {"generalToken": "fixture"},
         "exportId": "123",
     }
+
+
+@pytest.mark.asyncio
+async def test_channels_parses_picture_post(make_parser, http, response, downloader):
+    parser = make_parser(ShipinhaoParser)
+    parser.cfg.set_cookies("shipinhao", "hy_user=fixture")
+    url = CASES["shipinhao"]["picture_post"].url
+    share_id = urlsplit(url).path.rsplit("/", 1)[-1]
+    target = f"https://channels.weixin.qq.com/finder-preview/pages/sph?id={share_id}"
+    preview = (
+        "https://channels.weixin.qq.com/finder-preview/pages/feed?token=fixture&eid=123"
+    )
+    pictures = ["https://cdn.example/first.jpg?a=1", "https://cdn.example/second.jpg"]
+    http.get.side_effect = [response(status=301, headers={"Location": target})]
+    http.post.side_effect = [
+        response({"data": {"playable_url": preview}}),
+        response(
+            {
+                "errCode": 0,
+                "data": {
+                    "feedInfo": {
+                        "mediaType": 2,
+                        "description": "Picture post\nSecond line",
+                        "picInfo": [{"url": picture} for picture in pictures],
+                        "coverUrl": "https://cdn.example/cover.jpg",
+                    },
+                    "authorInfo": {"nickname": "Alice"},
+                },
+            }
+        ),
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    assert result.url == url
+    assert result.text == "Picture post\nSecond line"
+    assert result.author and result.author.name == "Alice"
+    assert len(result.img_contents) == len(pictures)
+    assert not result.video_contents
+    assert [call.args[0] for call in download_calls(downloader, ".jpg")] == pictures

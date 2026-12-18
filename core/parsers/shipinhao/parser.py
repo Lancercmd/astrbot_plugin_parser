@@ -11,7 +11,7 @@ from ...constants import COMMON_HEADER
 from ...downloaders import AiohttpDownloader
 from ...exception import ContentUnavailableError, LoginRequiredError
 from ...login.qr import QRLogin
-from ...models import Author, Content, VideoContent
+from ...models import Author, Content, ImageContent, VideoContent
 from ...utils.cookie import (
     is_safe_cookie_value,
     parse_cookie_header,
@@ -27,7 +27,7 @@ class ShipinhaoParser(BaseParser):
     1. 若为分享短链 (weixin.qq.com/sph/xxx)，先预解析跟随 301 重定向获取 finder-preview 长链（失败则回退原始链接），
        再 POST 给腾讯元宝的解析接口，换取带 token + eid 的 playable_url（需登录态 Cookie）；
     2. 用 token + eid 调 finder-preview 的 get_feed_info 接口，
-       拿到明文可播的视频直链 (h264VideoInfo.videoUrl)。
+       获取视频直链 (h264VideoInfo.videoUrl) 或图文内容 (description 和 picInfo)。
 
     浏览器复制的长链 (channels.weixin.qq.com/.../feed?...&eid=...&token=...)
     本身已带 token + eid，可直接走第 2 步，无需元宝 Cookie。
@@ -160,11 +160,11 @@ class ShipinhaoParser(BaseParser):
 
         if not export_id:
             raise ContentUnavailableError(
-                "元宝未返回视频号 eid，可能是链接失效或非视频内容"
+                "元宝未返回视频号 eid，可能是链接失效或内容不可预览"
             )
         return token, export_id
 
-    # ---------------- Step 2: get_feed_info 拿视频直链 ----------------
+    # Fetch media and metadata from the preview API.
 
     async def _get_feed_info(self, export_id: str, token: str) -> dict[str, Any]:
         rid = f"{int(time()):x}-{self._rand_hex(8)}"
@@ -203,24 +203,36 @@ class ShipinhaoParser(BaseParser):
         if err.get("type"):
             raise ParseException(err.get("title") or "该视频号内容无法解析")
 
-        video_url = self._pick_video_url(feed_info)
-        if not video_url:
-            raise ParseException(
-                "未获取到视频直链（可能是图文动态、已删除，或 Cookie 权限不足）"
+        description = feed_info.get("description") or ""
+        is_picture_post = feed_info.get("mediaType") == 2
+        contents: list[Content] = []
+        if is_picture_post:
+            pictures = feed_info.get("picInfo")
+            if isinstance(pictures, list):
+                for picture in pictures:
+                    if not isinstance(picture, dict):
+                        continue
+                    url = picture.get("url")
+                    if isinstance(url, str) and url.startswith(("https://", "http://")):
+                        contents.append(
+                            ImageContent(
+                                self.downloader.download(url, default_suffix=".jpg")
+                            )
+                        )
+        elif video_url := self._pick_video_url(feed_info):
+            cover_url = feed_info.get("coverUrl")
+            contents.append(
+                VideoContent(
+                    self.downloader.download(video_url, default_suffix=".mp4"),
+                    cover=self.downloader.download(cover_url, default_suffix=".jpg")
+                    if cover_url
+                    else None,
+                    duration=self._pick_duration(feed_info),
+                )
             )
 
-        cover_url = feed_info.get("coverUrl") or None
-        duration = self._pick_duration(feed_info)
-
-        contents: list[Content] = [
-            VideoContent(
-                self.downloader.download(video_url, default_suffix=".mp4"),
-                cover=self.downloader.download(cover_url, default_suffix=".jpg")
-                if cover_url
-                else None,
-                duration=duration,
-            )
-        ]
+        if not contents:
+            raise ParseException("未获取到视频号媒体，内容可能已删除或当前账号无法预览")
 
         author = Author(
             author_info.get("nickname") or "视频号用户",
@@ -230,7 +242,8 @@ class ShipinhaoParser(BaseParser):
         )
 
         return self.result(
-            title=feed_info.get("description") or "",
+            title="" if is_picture_post else description,
+            text=description if is_picture_post else "",
             author=author,
             contents=contents,
             timestamp=self._safe_int(feed_info.get("createtime")),
