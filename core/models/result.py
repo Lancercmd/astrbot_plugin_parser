@@ -89,6 +89,7 @@ class Comment:
     reply_to: str = ""
     pinned: bool = False
     author_liked: bool = False
+    device: str = ""
 
 
 @dataclass(repr=False, slots=True)
@@ -185,9 +186,12 @@ class ParseResult:
             f"评论 {self.comment_count:,}" if self.comment_count is not None else "评论"
         ]
         for comment in self.comments:
-            likes = f"（{comment.like_count} 赞）" if comment.like_count else ""
+            details = [f"{comment.like_count} 赞"] if comment.like_count else []
+            if device := comment.device.strip():
+                details.append(device)
+            metadata = f"（{' · '.join(details)}）" if details else ""
             body = comment.text or "[图片]"
-            lines.append(f"{comment.author}{likes}：{body}")
+            lines.append(f"{comment.author}{metadata}：{body}")
         return "\n".join(lines)
 
     @property

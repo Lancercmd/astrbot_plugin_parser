@@ -4,7 +4,7 @@
 
 [acfun.video]
 desc = "从稿件页提取视频播放列表。"
-url = "https://www.acfun.cn/v/ac39477926"
+url = "https://www.acfun.cn/v/ac49074211"
 
 [acfun.moment]
 desc = "社区动态正文和图片解析，重复图片只保留一张。"

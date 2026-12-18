@@ -710,6 +710,8 @@ class Renderer:
             )
             if location:
                 labels.append(location)
+            if device := comment.device.strip():
+                labels.append(device)
             if comment.author_liked:
                 labels.append("UP主赞过")
             if comment.reply_count:

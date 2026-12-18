@@ -64,6 +64,7 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
                 ),
                 reply_count=4,
                 location="IP属地：四川",
+                device="OnePlus PLU110",
                 author_liked=True,
             )
         ],
@@ -72,7 +73,7 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
     assert section.title == "评论 104"
     root, reply = section.rows
     assert not root.is_reply and reply.is_reply
-    assert root.details == ["四川 UP主赞过 4条回复"]
+    assert root.details == ["四川 OnePlus PLU110 UP主赞过 4条回复"]
     assert reply.details == [""] and reply.likes == "0"
     assert [part for _, part in root.body_lines[0] if isinstance(part, str)] == [
         "Before ",

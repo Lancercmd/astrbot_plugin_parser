@@ -501,6 +501,7 @@ class WebController:
                 "body": body,
                 "replies": [serialize_comment(reply) for reply in comment.replies],
                 "location": comment.location,
+                "device": comment.device,
                 "reply_to": comment.reply_to,
                 "pinned": comment.pinned,
                 "author_liked": comment.author_liked,

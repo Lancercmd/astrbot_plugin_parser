@@ -241,6 +241,8 @@ function renderComment(comment) {
   }
   const location = comment.location?.trim().replace(/^IP\s*属地\s*[:：]\s*/i, "");
   if (location) details.append(makeElement("span", "", location));
+  const device = comment.device?.trim();
+  if (device) details.append(makeElement("span", "", device));
   if (comment.author_liked) details.append(makeElement("span", "", t("commentAuthorLiked")));
   if (comment.like_count > 0) {
     const likes = makeElement("span", "comment-detail");

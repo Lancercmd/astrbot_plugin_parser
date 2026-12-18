@@ -440,6 +440,7 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
                 pictures=(avatar_and_picture,),
                 body=(TextContent("Hello "), StickerContent(missing, "[smile]")),
                 pinned=True,
+                device="OnePlus PLU110",
                 replies=(
                     Comment(
                         "Author", "Reply", timestamp=int(now) - 180, reply_to="Reader"
@@ -474,7 +475,9 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
     assert comment["pinned"] is True
     assert comment["timestamp"] == posted
     assert comment["timestamp_display"] == "11-30"
+    assert comment["device"] == "OnePlus PLU110"
     assert comment["replies"][0]["reply_to"] == "Reader"
+    assert comment["replies"][0]["device"] == ""
     assert comment["replies"][0]["text"] == "Reply"
     assert comment["replies"][0]["timestamp_display"] == [3, "minute"]
     assert comment["body"][0] == {"text": "Hello "}

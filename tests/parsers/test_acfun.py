@@ -11,12 +11,18 @@ from urllib.parse import urlsplit
 import pytest
 from aiohttp import web
 
+from data.plugins.astrbot_plugin_parser.core.constants import COMMON_HEADER
 from data.plugins.astrbot_plugin_parser.core.downloaders import YtDlpDownloader
 from data.plugins.astrbot_plugin_parser.core.exception import (
     ParseException,
     SizeLimitException,
 )
-from data.plugins.astrbot_plugin_parser.core.models import MediaSource, SearchResult
+from data.plugins.astrbot_plugin_parser.core.models import (
+    MediaSource,
+    SearchResult,
+    StickerContent,
+    TextContent,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers.acfun import AcfunParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
 
@@ -162,6 +168,69 @@ async def test_moment_extracts_text_and_uses_each_image_once(
         "momentId": urlsplit(MOMENT.url).path.rstrip("/").rsplit("/", 1)[-1]
     }
     assert download_calls(downloader, ".jpg")[-1].args == (image,)
+    http.request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False], ids=["available", "unavailable"])
+async def test_moment_loads_optional_comments(
+    available, make_parser, http, response, body_response, downloader
+):
+    parser = make_parser(AcfunParser)
+    parser.cfg.rules.max_comments = 1
+    http.get.side_effect = [response({"moment": {"text": "Community post"}})]
+    payload = {
+        "result": 0,
+        "commentCount": 2,
+        "rootComments": [
+            {
+                "userName": "Bob",
+                "content": "First comment",
+                "timestamp": 1_700_000_000_123,
+                "likeCount": 5,
+                "subCommentCount": 1,
+                "deviceModel": " OnePlus PLU110 ",
+                "isSticky": True,
+                "avatarImage": "https://tx-free-imgs.acfun.cn/frame.png",
+                "headUrl": [{"url": "https://tx-free-imgs2.acfun.cn/avatar.png"}],
+            },
+            {"userName": "Carol", "content": "Second comment"},
+        ],
+    }
+    http.request.side_effect = [
+        body_response(json.dumps(payload)) if available else response(status=503)
+    ]
+
+    result = await parser.parse(*parser.search_url(MOMENT.url))
+
+    assert result.text == "Community post"
+    assert http.request.call_args.kwargs["params"] == {
+        "sourceId": urlsplit(MOMENT.url).path.rsplit("/", 1)[-1],
+        "sourceType": 4,
+        "page": 1,
+    }
+    if not available:
+        assert result.comments == []
+        assert result.comment_count is None
+        return
+    assert result.comment_count == 2
+    (comment,) = result.comments
+    assert (comment.author, comment.text) == ("Bob", "First comment")
+    assert comment.timestamp == 1_700_000_000
+    assert comment.like_count == 5
+    assert comment.reply_count == 1
+    assert comment.device == "OnePlus PLU110"
+    assert (
+        result.comments_text.splitlines()[-1]
+        == "Bob（5 赞 · OnePlus PLU110）：First comment"
+    )
+    assert comment.pinned
+    assert comment.avatar is downloader.download.return_value
+    downloader.download.assert_called_once_with(
+        "https://tx-free-imgs2.acfun.cn/avatar.png",
+        default_suffix=".jpg",
+        backup_urls=(),
+    )
 
 
 @pytest.mark.asyncio
@@ -174,10 +243,79 @@ async def test_moment_rejects_deleted_post(make_parser, http, response):
 
 
 @pytest.mark.asyncio
-async def test_video_extracts_playlist_and_separates_preview_card(
-    make_parser, http, response, tmp_path, ytdlp_downloader
+@pytest.mark.parametrize("available", [True, False], ids=["available", "unavailable"])
+async def test_comment_stickers_preserve_order_and_unknown_text(
+    available, make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(AcfunParser)
+    parser.cfg.rules.max_comments = 1
+    token = "[emot=acfun,2789/]"
+    unknown = "[emot=acfun,999999/]"
+    heading = "Before "
+    text = f"{heading}{token}{token}{unknown}"
+    image_url = "https://tx-free-imgs2.acfun.cn/sticker"
+    http.get.side_effect = [
+        response({"moment": {"text": "Community post"}}) for _ in range(2)
+    ]
+    comments = json.dumps({"result": 0, "rootComments": [{"content": text}]})
+    catalog = {
+        "result": 0,
+        "emotionPackageList": [
+            {
+                "emotions": [
+                    {
+                        "id": 2789,
+                        "bigImageInfo": {
+                            "thumbnailImage": {
+                                "cdnUrls": [
+                                    {"url": image_url.replace("https:", "http:")}
+                                ]
+                            }
+                        },
+                    }
+                ]
+            }
+        ],
+    }
+    http.request.side_effect = [
+        body_response(comments),
+        body_response(json.dumps(catalog)) if available else response(status=503),
+        body_response(comments),
+    ]
+
+    for _ in range(2):
+        result = await parser.parse(*parser.search_url(MOMENT.url))
+        (comment,) = result.comments
+        assert comment.text == text
+        if available:
+            before, first, second, after = comment.body
+            assert isinstance(before, TextContent) and before.text == heading
+            assert isinstance(first, StickerContent) and first.fallback_text == token
+            assert second is first
+            assert isinstance(after, TextContent) and after.text == unknown
+        else:
+            assert comment.body == ()
+
+    assert [request.args[0] for request in http.request.call_args_list] == [
+        "GET",
+        "POST",
+        "GET",
+    ]
+    if available:
+        assert download_calls(downloader, ".png") == [
+            call(image_url, default_suffix=".png"),
+            call(image_url, default_suffix=".png"),
+        ]
+    else:
+        downloader.download.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_video_extracts_playlist_and_separates_preview_card(
+    make_parser, http, response, body_response, tmp_path, downloader, ytdlp_downloader
+):
+    parser = make_parser(AcfunParser, cookies="acfun_cookie=example")
+    parser.cfg.rules.max_comments = 3
     playlist = "https://cdn.example/playlist.m3u8"
     metadata = {
         "title": "Sample video",
@@ -201,6 +339,35 @@ async def test_video_extracts_playlist_and_separates_preview_card(
     script_data = json.dumps(json.dumps(metadata))[1:-1]
     http.get.side_effect = [
         response(html=f"<script>window.videoInfo = {script_data}</script>")
+    ]
+    http.request.side_effect = [
+        body_response(
+            json.dumps(
+                {
+                    "result": 0,
+                    "commentCount": 2,
+                    "rootComments": [
+                        {
+                            "userName": "Bob",
+                            "content": "Video comment",
+                            "avatarImage": "https://tx-free-imgs.acfun.cn/frame.png",
+                            "headUrl": [
+                                {"url": "https://tx-free-imgs2.acfun.cn/avatar.png"}
+                            ],
+                            "userHeadImgInfo": {
+                                "thumbnailImageCdnUrl": "https://imgs.aixifan.com/avatar.png"
+                            },
+                        },
+                        {
+                            "userName": "Carol",
+                            "content": "Comment with a frame only",
+                            "avatarImage": "https://tx-free-imgs.acfun.cn/frame.png",
+                            "deviceModel": 123,
+                        },
+                    ],
+                }
+            )
+        )
     ]
     case = CASES["acfun"]["video"]
     acid = int(urlsplit(case.url).path.rstrip("/").rsplit("/ac", 1)[-1])
@@ -227,6 +394,24 @@ async def test_video_extracts_playlist_and_separates_preview_card(
     assert result.author and result.author.name == "Alice"
     assert result.contents == [video]
     assert result.send_groups == []
+    comment, framed_comment = result.comments
+    assert (comment.author, comment.text) == ("Bob", "Video comment")
+    assert comment.avatar is downloader.download.return_value
+    assert comment.device == ""
+    assert framed_comment.avatar is None
+    assert framed_comment.device == ""
+    downloader.download.assert_called_once_with(
+        "https://tx-free-imgs2.acfun.cn/avatar.png",
+        default_suffix=".jpg",
+        backup_urls=("https://imgs.aixifan.com/avatar.png",),
+    )
+    http.request.assert_called_once_with(
+        "GET",
+        "https://www.acfun.cn/rest/pc-direct/comment/list",
+        params={"sourceId": str(acid), "sourceType": 3, "page": 1},
+        headers=COMMON_HEADER,
+        allow_redirects=False,
+    )
 
 
 @pytest.mark.asyncio

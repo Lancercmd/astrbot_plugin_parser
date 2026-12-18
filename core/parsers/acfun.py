@@ -1,6 +1,8 @@
 import json
 import re
+from asyncio import Lock
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import ClassVar
 
 from aiohttp import ClientError
@@ -9,7 +11,21 @@ from ..config import PluginConfig
 from ..constants import COMMON_HEADER
 from ..downloaders import AiohttpDownloader, YtDlpDownloader
 from ..exception import ParseException
-from ..models import Author, Content, ImageContent, SearchResult, VideoContent
+from ..models import (
+    Author,
+    Comment,
+    Content,
+    ImageContent,
+    SearchResult,
+    StickerContent,
+    VideoContent,
+)
+from ..utils.comments import (
+    comment_media_url,
+    fetch_comment_json,
+    parse_comment_count,
+    split_comment_body,
+)
 from ..utils.cookie import CookieJar
 from .base import BaseParser, Platform, handle
 
@@ -19,6 +35,14 @@ class AcfunParser(BaseParser):
 
     platform: ClassVar[Platform] = Platform(name="acfun", display_name="A站")
     BASE_URL: ClassVar[str] = "https://www.acfun.cn"
+    COMMENT_MEDIA_HOSTS: ClassVar[tuple[str, ...]] = (
+        "imgs.aixifan.com",
+        "tx-free-imgs.acfun.cn",
+        "tx-free-imgs2.acfun.cn",
+        "ali-imgs.acfun.cn",
+        "tx2.a.kwimgs.com",
+    )
+    COMMENT_STICKER_PATTERN = re.compile(r"\[emot=acfun,[0-9]+/\]")
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
@@ -33,6 +57,13 @@ class AcfunParser(BaseParser):
         )
         self.ytdlp = YtDlpDownloader(config, headers=self.headers, proxy=self.proxy)
         self._resources.push_async_callback(self.downloader.close)
+        self.comment_downloader = AiohttpDownloader(
+            config, proxy=self.proxy, trusted_hosts=self.COMMENT_MEDIA_HOSTS
+        )
+        self._resources.push_async_callback(self.comment_downloader.close)
+        self._comment_sticker_urls: dict[str, str] = {}
+        self._comment_stickers_refresh_at = 0.0
+        self._comment_stickers_lock = Lock()
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
@@ -186,13 +217,141 @@ class AcfunParser(BaseParser):
             ImageContent(self.downloader.download(url, default_suffix=".jpg"))
             for url in dict.fromkeys(image_urls)
         ]
+        comments, comment_count = await self._fetch_comments(moment_id, source_type=4)
         return self.result(
             url=f"https://m.acfun.cn/communityCircle/moment/{moment_id}",
             text=body,
             author=author,
             timestamp=self._parse_timestamp(str(moment.get("createTime") or "")),
             contents=contents,
+            comments=comments,
+            comment_count=comment_count,
         )
+
+    async def _fetch_comments(
+        self, source_id: str, *, source_type: int
+    ) -> tuple[list[Comment], int | None]:
+        limit = self.cfg.rules.max_comments or 0
+        if limit <= 0:
+            return [], None
+
+        payload = await fetch_comment_json(
+            self.session,
+            f"{self.BASE_URL}/rest/pc-direct/comment/list",
+            params={"sourceId": source_id, "sourceType": source_type, "page": 1},
+            headers=COMMON_HEADER,
+        )
+        if payload.get("result") != 0:
+            return [], None
+
+        comments = []
+        rows = payload.get("rootComments")
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                text = row.get("content")
+                if not isinstance(text, str) or not (text := text.strip()):
+                    continue
+                stickers = {}
+                if tokens := set(self.COMMENT_STICKER_PATTERN.findall(text)):
+                    sticker_urls = await self._get_comment_sticker_urls()
+                    stickers = {
+                        token: StickerContent(
+                            self.comment_downloader.download(
+                                url, default_suffix=".png"
+                            ),
+                            token,
+                        )
+                        for token in tokens
+                        if (url := sticker_urls.get(token))
+                    }
+                timestamp = parse_comment_count(row.get("timestamp"))
+                if timestamp is not None and timestamp >= 10**12:
+                    timestamp //= 1000
+                # AcFun uses headUrl for the profile picture and avatarImage for its frame.
+                avatar_candidates = []
+                if isinstance(head_urls := row.get("headUrl"), list):
+                    avatar_candidates.extend(
+                        entry.get("url")
+                        for entry in head_urls
+                        if isinstance(entry, dict)
+                    )
+                if isinstance(avatar_info := row.get("userHeadImgInfo"), dict):
+                    avatar_candidates.append(avatar_info.get("thumbnailImageCdnUrl"))
+                avatar_urls = list(
+                    dict.fromkeys(
+                        url
+                        for candidate in avatar_candidates
+                        if (
+                            url := comment_media_url(
+                                candidate, self.COMMENT_MEDIA_HOSTS
+                            )
+                        )
+                    )
+                )
+                device = row.get("deviceModel")
+                comments.append(
+                    Comment(
+                        author=str(row.get("userName") or "AcFun 用户"),
+                        text=text,
+                        body=split_comment_body(text, stickers) if stickers else (),
+                        timestamp=timestamp,
+                        like_count=parse_comment_count(row.get("likeCount")),
+                        avatar=self.comment_downloader.download(
+                            avatar_urls[0],
+                            default_suffix=".jpg",
+                            backup_urls=tuple(avatar_urls[1:]),
+                        )
+                        if avatar_urls
+                        else None,
+                        reply_count=parse_comment_count(row.get("subCommentCount")),
+                        pinned=row.get("isSticky") is True,
+                        device=device.strip() if isinstance(device, str) else "",
+                    )
+                )
+                if len(comments) >= limit:
+                    break
+        return comments, parse_comment_count(payload.get("commentCount"))
+
+    async def _get_comment_sticker_urls(self) -> dict[str, str]:
+        async with self._comment_stickers_lock:
+            if monotonic() < self._comment_stickers_refresh_at:
+                return self._comment_sticker_urls
+
+            payload = await fetch_comment_json(
+                self.session,
+                f"{self.BASE_URL}/rest/pc-direct/emotion/getUserEmotion",
+                "POST",
+                headers=COMMON_HEADER,
+            )
+            urls = {}
+            packages = payload.get("emotionPackageList")
+            if payload.get("result") == 0 and isinstance(packages, list):
+                for package in packages:
+                    if not isinstance(package, dict) or not isinstance(
+                        emotions := package.get("emotions"), list
+                    ):
+                        continue
+                    for emotion in emotions:
+                        match emotion:
+                            case {
+                                "id": int() | str() as emotion_id,
+                                "bigImageInfo": {
+                                    "thumbnailImage": {
+                                        "cdnUrls": [{"url": str(raw_url)}, *_]
+                                    }
+                                },
+                            }:
+                                url = comment_media_url(
+                                    raw_url.removeprefix("http:"),
+                                    self.COMMENT_MEDIA_HOSTS,
+                                )
+                                if url:
+                                    urls[f"[emot=acfun,{emotion_id}/]"] = url
+            self._comment_sticker_urls = urls
+            self._comment_stickers_refresh_at = monotonic() + (3600 if urls else 60)
+            return urls
 
     def _parse_timestamp(self, value: str) -> int | None:
         """Convert AcFun timestamps and relative dates using the configured timezone.
@@ -262,6 +421,7 @@ class AcfunParser(BaseParser):
             dimensions=dimensions,
         )
 
+        comments, comment_count = await self._fetch_comments(str(acid), source_type=3)
         return self.result(
             url=url,
             title=title,
@@ -269,6 +429,8 @@ class AcfunParser(BaseParser):
             author=author,
             timestamp=self._parse_timestamp(upload_time),
             contents=[video],
+            comments=comments,
+            comment_count=comment_count,
         )
 
     async def parse_video_info(
