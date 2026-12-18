@@ -7,11 +7,119 @@ import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import (
     ContentUnavailableError,
+    ParseException,
     VerificationRequiredError,
 )
 from data.plugins.astrbot_plugin_parser.core.models import ImageContent, TextContent
 from data.plugins.astrbot_plugin_parser.core.parsers import DoubanParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+
+
+@pytest.mark.asyncio
+async def test_search_normalizes_both_subject_types_and_defers_covers(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(DoubanParser)
+    cover = "https://img3.doubanio.com/cover.jpg"
+    movie = {
+        "id": "1084336",
+        "title": " 小王子 ",
+        "year": "2015",
+        "sub_title": "Le Petit Prince",
+        "img": cover,
+        "url": "https://example.invalid/untrusted",
+    }
+    book = {
+        "id": "1084336",
+        "title": "小王子",
+        "year": "2003",
+        "author_name": "安东尼·德·圣-埃克苏佩里",
+        "pic": "https://doubanio.com.example.invalid/cover.jpg",
+    }
+    http.get.side_effect = [
+        body_response(json.dumps([movie, movie, None, {**movie, "id": "../1"}])),
+        body_response(json.dumps([book, {**book, "title": "  "}])),
+    ]
+
+    assert parser.supports_search
+    film, novel = await parser.search(" 小王子 ")
+
+    assert film.item_id == "movie:1084336"
+    assert novel.item_id == "book:1084336"
+    assert film.platform == novel.platform == "douban"
+    assert film.title == novel.title == "小王子"
+    assert film.subtitle == "电影 · 2015"
+    assert novel.subtitle == "图书 · 2003"
+    assert film.author == movie["sub_title"]
+    assert novel.author == book["author_name"]
+    assert film.thumbnail == cover and film.thumbnail_via_server
+    assert novel.thumbnail == ""
+    assert film.url == "https://movie.douban.com/subject/1084336/"
+    assert novel.url == "https://book.douban.com/subject/1084336/"
+    for item in (film, novel):
+        assert parser.search_url(item.url)[1][3] == "1084336"
+    assert not download_calls(downloader, ".jpg")
+    assert parser.search_thumbnail(novel) is None
+    assert parser.search_thumbnail(film) is not None
+    assert download_calls(downloader, ".jpg") == [
+        call(cover, default_suffix=".jpg", headers={"Referer": film.url})
+    ]
+    assert [request.args[0] for request in http.get.call_args_list] == [
+        "https://movie.douban.com/j/subject_suggest?q=%E5%B0%8F%E7%8E%8B%E5%AD%90",
+        "https://book.douban.com/j/subject_suggest?q=%E5%B0%8F%E7%8E%8B%E5%AD%90",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_slices_the_combined_suggestion_list(
+    make_parser, http, body_response
+):
+    parser = make_parser(DoubanParser)
+    movies = [{"id": str(n), "title": f"Movie {n}"} for n in (1, 2, 3)]
+    books = [{"id": str(n), "title": f"Book {n}"} for n in (1, 2)]
+    http.get.side_effect = lambda url, **kwargs: body_response(
+        json.dumps(movies if "movie.douban.com" in url else books)
+    )
+
+    first = await parser.search("sample", count=2)
+    second = await parser.search("sample", page=2, count=2)
+    third = await parser.search("sample", page=3, count=2)
+
+    assert [item.item_id for item in first + second + third] == [
+        "movie:1",
+        "book:1",
+        "movie:2",
+        "book:2",
+        "movie:3",
+    ]
+    assert await parser.search("sample", page=4, count=2) == []
+    http.get.reset_mock()
+    assert await parser.search("  ") == []
+    assert await parser.search("sample", count=0) == []
+    http.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("movie_body", "book_body", "expected"),
+    [
+        ('[{"id":"1","title":"Movie"}]', "<html>denied</html>", ["movie:1"]),
+        ('{"msg":"blocked"}', '[{"id":"1","title":"Book"}]', ["book:1"]),
+        ("[]", "[]", []),
+        ("<html>denied</html>", '{"msg":"blocked"}', None),
+    ],
+)
+async def test_search_preserves_available_results_and_rejects_failed_responses(
+    make_parser, http, body_response, movie_body, book_body, expected
+):
+    parser = make_parser(DoubanParser)
+    http.get.side_effect = [body_response(movie_body), body_response(book_body)]
+
+    if expected is None:
+        with pytest.raises(ParseException):
+            await parser.search("sample")
+    else:
+        assert [item.item_id for item in await parser.search("sample")] == expected
 
 
 @pytest.mark.asyncio

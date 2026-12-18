@@ -213,7 +213,7 @@ class SearchCandidateRenderer:
         )
         draw.text(
             (theme.title_left, theme.thumbnail_height + theme.author_top_gap),
-            result.author.strip() or "-",
+            result.subtitle.strip() or result.author.strip() or "-",
             font=font,
             fill=theme.subtitle_color,
         )

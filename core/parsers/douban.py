@@ -1,23 +1,30 @@
-"""Preview public Douban subjects and group topics."""
+"""Search public Douban subjects and preview subjects and group topics."""
 
 import json
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from re import Match, fullmatch
 from typing import ClassVar
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
+from aiohttp import ClientError
 from bs4 import BeautifulSoup
 
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
-from ..exception import ContentUnavailableError, VerificationRequiredError
+from ..exception import (
+    ContentUnavailableError,
+    ParseException,
+    VerificationRequiredError,
+)
 from ..models import (
     Author,
     Comment,
     ImageContent,
     ParseResult,
     Platform,
+    SearchResult,
     SendGroup,
     TextContent,
 )
@@ -41,6 +48,119 @@ class DoubanParser(BaseParser):
         super().__init__(config)
         self.downloader = AiohttpDownloader(config, proxy=self.proxy)
         self._resources.push_async_callback(self.downloader.close)
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Search anonymous movie and book suggestions.
+
+        Args:
+            keyword: Subject title to search for.
+            page: One-based page within the finite suggestion list.
+            count: Maximum number of results to return.
+
+        Returns:
+            Deduplicated movie and book suggestions in alternating order.
+
+        Raises:
+            ParseException: Both suggestion endpoints return unusable responses.
+            ClientError: Both endpoints fail and the first failure is an HTTP error.
+            TimeoutError: Both endpoints fail and the first failure is a timeout.
+        """
+        keyword = keyword.strip()
+        if not keyword or count < 1:
+            return []
+
+        batches: list[list[SearchResult]] = []
+        failures: list[Exception] = []
+        for kind, label, cover_key, author_key in (
+            ("movie", "电影", "img", "sub_title"),
+            ("book", "图书", "pic", "author_name"),
+        ):
+            host = f"{kind}.douban.com"
+            query = urlencode({"q": keyword})
+            try:
+                body, final_url = await fetch_public_page(
+                    self.session,
+                    f"https://{host}/j/subject_suggest?{query}",
+                    (host, "sec.douban.com"),
+                    headers=MOBILE_PAGE_HEADERS,
+                )
+                if urlsplit(final_url).hostname == "sec.douban.com":
+                    raise VerificationRequiredError("豆瓣要求在官方页面完成访问验证")
+                try:
+                    rows = json.loads(body)
+                except (ValueError, RecursionError) as exc:
+                    raise ParseException("豆瓣搜索返回了无效的 JSON") from exc
+                if not isinstance(rows, list):
+                    raise ParseException("豆瓣搜索返回了无效的候选列表")
+            except (ClientError, TimeoutError, ParseException) as exc:
+                failures.append(exc)
+                batches.append([])
+                continue
+
+            results: dict[str, SearchResult] = {}
+            for row in rows:
+                match row:
+                    case {"id": str(subject_id), "title": str(title)} if (
+                        fullmatch(r"[1-9][0-9]{0,18}", subject_id) and title.strip()
+                    ):
+                        pass
+                    case _:
+                        continue
+                year = row.get("year")
+                subtitle = " · ".join(
+                    part for part in (label, year) if isinstance(part, str) and part
+                )
+                author = row.get(author_key)
+                cover = row.get(cover_key)
+                results.setdefault(
+                    subject_id,
+                    SearchResult(
+                        platform=self.platform.name,
+                        item_id=f"{kind}:{subject_id}",
+                        title=title.strip(),
+                        url=f"https://{host}/subject/{subject_id}/",
+                        subtitle=subtitle,
+                        author=author if isinstance(author, str) else "",
+                        thumbnail=cover
+                        if isinstance(cover, str)
+                        and is_trusted_https_url(cover, self.IMAGE_DOMAINS)
+                        else "",
+                        thumbnail_via_server=True,
+                    ),
+                )
+            batches.append(list(results.values()))
+
+        if len(failures) == len(batches):
+            raise failures[0]
+        combined = [
+            result
+            for pair in zip_longest(*batches)
+            for result in pair
+            if result is not None
+        ]
+        start = (max(1, page) - 1) * count
+        return combined[start : start + count]
+
+    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
+        """Create a deferred cover download with Douban's subject referer.
+
+        Args:
+            result: Search candidate whose cover should be loaded.
+
+        Returns:
+            The cover image, or None when its URL is outside Douban's image hosts.
+        """
+        if not is_trusted_https_url(result.thumbnail, self.IMAGE_DOMAINS):
+            return None
+        return ImageContent(
+            self.downloader.download(
+                result.thumbnail,
+                default_suffix=".jpg",
+                headers={"Referer": result.url},
+            )
+        )
 
     @handle(
         "douban.com/",

@@ -14,6 +14,7 @@ from data.plugins.astrbot_plugin_parser.core.models import (
 from data.plugins.astrbot_plugin_parser.core.renderer import (
     SearchCandidateRenderer,
     SearchCardTheme,
+    search_renderer,
 )
 
 
@@ -44,6 +45,43 @@ async def test_render_places_all_candidates_in_numbered_grid(
     with Image.open(BytesIO(image_bytes)) as image:
         assert image.format == "JPEG"
         assert image.size == (964, 564)
+
+
+def test_search_card_shows_subtitle_before_author(
+    make_parser_config, monkeypatch, plugin_dir
+):
+    config = make_parser_config("bilibili")
+    config.font_path = plugin_dir / "resources" / "HYSongYunLangHeiW-1.ttf"
+    renderer = SearchCandidateRenderer(config)
+    renderer._font = object()
+    drawn_text = []
+
+    class RecordingDraw:
+        def __init__(self, image):
+            pass
+
+        def line(self, *args, **kwargs):
+            pass
+
+        def text(self, position, text, **kwargs):
+            drawn_text.append(text)
+
+        def rounded_rectangle(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(search_renderer.ImageDraw, "Draw", RecordingDraw)
+    result = SearchResult(
+        platform="douban",
+        item_id="movie:1292052",
+        title="Example",
+        url="https://movie.douban.com/subject/1292052/",
+        subtitle="电影 · 1994",
+        author="The Shawshank Redemption",
+    )
+
+    renderer._draw_card(result, 1, None)
+
+    assert drawn_text[-3:] == ["Example\n", "电影 · 1994", "1"]
 
 
 @pytest.mark.asyncio
