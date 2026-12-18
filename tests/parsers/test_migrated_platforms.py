@@ -162,6 +162,42 @@ async def test_steam_only_uses_store_media(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_profile", [True, False], ids=["profile", "game-icon"])
+async def test_steam_card_loads_developer_avatar_or_game_icon(
+    make_parser, http, body_response, downloader, has_profile
+):
+    parser = make_parser(SteamParser)
+    url = "https://store.steampowered.com/app/12345/"
+    icon = "https://shared.akamai.steamstatic.com/community_assets/images/apps/12345/icon.jpg"
+    avatar = "https://avatars.akamai.steamstatic.com/studio.jpg"
+    app = {"steam_appid": 12345, "name": "Game", "developers": ["Studio"]}
+    profile = "/developer/studio" if has_profile else "/search/?developer=Studio"
+    http.get.side_effect = [
+        body_response(json.dumps({"12345": {"success": True, "data": app}})),
+        body_response(
+            f'<div id="developers_list"><a href="{profile}">Studio</a></div>'
+            f'<div class="apphub_AppIcon"><img src="{icon}"></div>'
+        ),
+        *(
+            [body_response(f'<img class="curator_avatar" src="{avatar}">')]
+            if has_profile
+            else []
+        ),
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    assert result.author and result.author.name == "Studio"
+    downloader.download.assert_not_called()
+    assert (
+        await result.author.get_avatar_path() == downloader.download.return_value.path
+    )
+    downloader.download.assert_called_once_with(
+        avatar if has_profile else icon, default_suffix=".jpg"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("available", [True, False], ids=["reviews", "rate-limited"])
 async def test_steam_reviews_preserve_store_preview(
     make_parser, http, response, body_response, available

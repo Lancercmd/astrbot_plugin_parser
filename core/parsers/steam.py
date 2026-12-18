@@ -1,19 +1,25 @@
 """Preview public Steam store applications."""
 
 import json
+from contextlib import suppress
+from functools import partial
+from pathlib import Path
 from re import Match
 from typing import ClassVar
+from urllib.parse import urlsplit
 
+from aiohttp import ClientError
 from bs4 import BeautifulSoup
 
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader, YtDlpDownloader
-from ..exception import ContentUnavailableError
+from ..exception import ContentUnavailableError, ParseException
 from ..models import (
     Author,
     Comment,
     Content,
     ImageContent,
+    MediaSource,
     ParseResult,
     Platform,
     SendGroup,
@@ -65,9 +71,10 @@ class SteamParser(BaseParser):
         if not entry.get("success") or str(app.get("steam_appid")) != app_id:
             raise ContentUnavailableError("Steam 商店未公开提供该应用的信息")
 
+        header_image = app.get("header_image") or ""
         images = dict.fromkeys(
             [
-                app.get("header_image"),
+                header_image,
                 *(shot.get("path_full") for shot in app.get("screenshots", [])[:4]),
             ]
         )
@@ -143,7 +150,14 @@ class SteamParser(BaseParser):
         result = self.result(
             url=url,
             title=app["name"],
-            author=Author(developers) if developers else None,
+            author=Author(
+                developers,
+                avatar=MediaSource(
+                    partial(self._load_developer_avatar, url, header_image)
+                ),
+            )
+            if developers
+            else None,
             text="\n".join(filter(None, details)),
             contents=contents,
             comments=comments,
@@ -153,6 +167,42 @@ class SteamParser(BaseParser):
             summary = "\n".join(part for part in (result.header, result.text) if part)
             result.send_groups = [SendGroup(contents=[TextContent(summary), *contents])]
         return result
+
+    async def _load_developer_avatar(self, url: str, header_image: str) -> Path:
+        developer_avatar = ""
+        game_icon = ""
+        with suppress(ClientError, TimeoutError, ParseException):
+            page, _ = await fetch_public_page(
+                self.session, f"{url}?l=schinese&cc=cn", (self.STORE_HOST,)
+            )
+            store = BeautifulSoup(page, "html.parser")
+            if icon := store.select_one(".apphub_AppIcon img[src]"):
+                game_icon = icon.get("src", "")
+
+            for link in store.select("#developers_list a[href]"):
+                profile_url = str(link["href"])
+                if profile_url.startswith(("/developer/", "/curator/")):
+                    profile_url = f"https://{self.STORE_HOST}{profile_url}"
+                if not is_trusted_https_url(profile_url, (self.STORE_HOST,)):
+                    continue
+                if not urlsplit(profile_url).path.startswith(
+                    ("/developer/", "/curator/")
+                ):
+                    continue
+                profile, _ = await fetch_public_page(
+                    self.session, profile_url, (self.STORE_HOST,)
+                )
+                if avatar := BeautifulSoup(profile, "html.parser").select_one(
+                    "img.curator_avatar[src]"
+                ):
+                    developer_avatar = avatar.get("src", "")
+                break
+
+        for image in dict.fromkeys((developer_avatar, game_icon, header_image)):
+            if isinstance(image, str) and is_trusted_https_url(image, self.CDN_DOMAINS):
+                with suppress(ClientError, TimeoutError, ParseException):
+                    return await self.downloader.download(image, default_suffix=".jpg")
+        raise ContentUnavailableError("Steam avatar is unavailable")
 
     @staticmethod
     def _read_review(row: object) -> Comment | None:
