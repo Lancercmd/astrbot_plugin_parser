@@ -626,21 +626,6 @@
                     }
                 }
             },
-            "steam": {
-                "name": "Steam",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
             "linuxdo": {
                 "name": "Linux DO",
                 "items": {
@@ -999,6 +984,21 @@
                     }
                 }
             },
+            "steam": {
+                "name": "Steam",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": true
+                    }
+                }
+            },
             "youtube": {
                 "name": "YouTube",
                 "items": {
@@ -1295,11 +1295,6 @@
                 "cookies": ""
             },
             {
-                "__template_key": "steam",
-                "enable": false,
-                "use_proxy": true
-            },
-            {
                 "__template_key": "csdn",
                 "enable": false,
                 "use_proxy": false
@@ -1337,6 +1332,11 @@
             },
             {
                 "__template_key": "x",
+                "enable": false,
+                "use_proxy": true
+            },
+            {
+                "__template_key": "steam",
                 "enable": false,
                 "use_proxy": true
             },

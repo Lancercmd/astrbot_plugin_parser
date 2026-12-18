@@ -285,6 +285,9 @@ class YtDlpDownloader(BaseDownloader):
             ],
             "http_headers": self.default_headers if headers is None else headers,
             "proxy": self.proxy,
+            "socket_timeout": self.cfg.network.download_timeout,
+            "retries": self.cfg.network.download_retry_times,
+            "fragment_retries": self.cfg.network.download_retry_times,
             "quiet": True,
             "no_warnings": True,
         }
