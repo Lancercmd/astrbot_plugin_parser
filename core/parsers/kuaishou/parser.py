@@ -1,6 +1,8 @@
 import re
+from asyncio import Lock
 from collections import Counter
 from random import choice
+from time import monotonic
 from typing import ClassVar, TypeAlias
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
@@ -10,7 +12,7 @@ from aiohttp import ClientError, ClientTimeout
 from msgspec import Struct, field
 
 from ...config import PluginConfig
-from ...constants import IOS_HEADER
+from ...constants import COMMON_HEADER, IOS_HEADER
 from ...downloaders import AiohttpDownloader
 from ...models import (
     Author,
@@ -19,9 +21,15 @@ from ...models import (
     ParseResult,
     Platform,
     SearchResult,
+    StickerContent,
     VideoContent,
 )
-from ...utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
+from ...utils.comments import (
+    comment_media_url,
+    fetch_comment_json,
+    parse_comment_count,
+    split_comment_body,
+)
 from ...utils.cookie import CookieJar
 from ...utils.live_photo import live_photo
 from ...utils.redirect import resolve_redirect
@@ -38,6 +46,15 @@ class KuaiShouParser(BaseParser):
     PHOTO_URL = SHARE_PHOTO_URL
     PAGE_DOMAINS = ("kuaishou.com", "chenzhongtech.com", "gifshow.com")
     LIVE_VIDEO_HOSTS = ("v1-plat-fdl.wsukwai.com", "v4-plat-fdl.wsukwai.com")
+    COMMENT_STICKER_HOSTS = (
+        "hw2.a.kwimgs.com",
+        "p66-plat.wsbkwai.com",
+        "p66-plat.wskwai.com",
+        "p66.a.yximgs.com",
+        "tx2.a.yximgs.com",
+        "ty2.a.kwimgs.com",
+    )
+    COMMENT_STICKER_PATTERN = re.compile(r"\[[^\[\]\r\n]+\]")
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
@@ -56,6 +73,13 @@ class KuaiShouParser(BaseParser):
             trusted_hosts=self.LIVE_VIDEO_HOSTS,
         )
         self._resources.push_async_callback(self.live_downloader.close)
+        self.sticker_downloader = AiohttpDownloader(
+            config, proxy=self.proxy, trusted_hosts=self.COMMENT_STICKER_HOSTS
+        )
+        self._resources.push_async_callback(self.sticker_downloader.close)
+        self._comment_sticker_urls: dict[str, str] = {}
+        self._comment_stickers_refresh_at = 0.0
+        self._comment_stickers_lock = Lock()
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
@@ -238,7 +262,7 @@ class KuaiShouParser(BaseParser):
                 comments = [
                     comment
                     for row in rows[:limit]
-                    if (comment := self._read_comment(row, children)) is not None
+                    if (comment := await self._read_comment(row, children)) is not None
                 ]
         return self.result(
             url=f"{self.PHOTO_URL}{photo.photo_id}"
@@ -312,12 +336,26 @@ class KuaiShouParser(BaseParser):
             if path and path_counts[path] == 1 and (video := clips.get(path))
         }
 
-    def _read_comment(self, row: object, children: object = None) -> Comment | None:
+    async def _read_comment(
+        self, row: object, children: object = None
+    ) -> Comment | None:
         match row:
             case {"content": str(text), "author_name": str(name)} if text.strip():
                 pass
             case _:
                 return None
+        text = text.strip()
+        stickers = {}
+        if tokens := set(self.COMMENT_STICKER_PATTERN.findall(text)):
+            sticker_urls = await self._get_comment_sticker_urls()
+            stickers = {
+                token: StickerContent(
+                    self.sticker_downloader.download(url, default_suffix=".png"),
+                    token,
+                )
+                for token in tokens
+                if (url := sticker_urls.get(token))
+            }
         avatar = comment_media_url(
             row.get("headurl"),
             (*self.PAGE_DOMAINS, "kwai.net", "yximgs.com", "kwimgs.com"),
@@ -329,9 +367,19 @@ class KuaiShouParser(BaseParser):
             else None
         )
         replies = group.get("subComments") if isinstance(group, dict) else None
+        parsed_replies = (
+            [
+                comment
+                for child in replies[:5]
+                if (comment := await self._read_comment(child)) is not None
+            ]
+            if isinstance(replies, list)
+            else []
+        )
         return Comment(
             author=name,
-            text=text.strip(),
+            text=text,
+            body=split_comment_body(text, stickers) if stickers else (),
             avatar=self.downloader.download(avatar, default_suffix=".jpg")
             if avatar
             else None,
@@ -339,14 +387,39 @@ class KuaiShouParser(BaseParser):
             like_count=parse_comment_count(row.get("likedCount")),
             reply_count=parse_comment_count(row.get("subCommentCount")),
             location=str(row.get("authorArea") or ""),
-            replies=tuple(
-                comment
-                for child in replies[:5]
-                if (comment := self._read_comment(child)) is not None
-            )
-            if isinstance(replies, list)
-            else (),
+            replies=tuple(parsed_replies),
         )
+
+    async def _get_comment_sticker_urls(self) -> dict[str, str]:
+        async with self._comment_stickers_lock:
+            if monotonic() < self._comment_stickers_refresh_at:
+                return self._comment_sticker_urls
+
+            payload = await fetch_comment_json(
+                self.session,
+                "https://www.kuaishou.com/graphql",
+                "POST",
+                json={
+                    "operationName": "visionBaseEmoticons",
+                    "query": "query visionBaseEmoticons { visionBaseEmoticons { iconUrls } }",
+                },
+                headers=COMMON_HEADER,
+            )
+            urls = {}
+            match payload:
+                case {"data": {"visionBaseEmoticons": {"iconUrls": dict(icons)}}}:
+                    urls = {
+                        token: url
+                        for token, candidate in icons.items()
+                        if (
+                            url := comment_media_url(
+                                candidate, self.COMMENT_STICKER_HOSTS
+                            )
+                        )
+                    }
+            self._comment_sticker_urls = urls
+            self._comment_stickers_refresh_at = monotonic() + (3600 if urls else 60)
+            return urls
 
     def _page_headers(self, url: str) -> dict[str, str]:
         if cookie := self.cookiejar.get_cookie_header_for_url(url):

@@ -18,7 +18,7 @@
 
 ## 快手
 
-视频、图文和实况照片。覆盖移动分享域名、Gifshow 链接及实况照片图集，图集保留原始顺序。搜索需要快手网页版 Cookie。
+视频、图文和实况照片。覆盖移动分享域名、Gifshow 链接及实况照片图集，图集保留原始顺序。搜索需要快手网页版 Cookie。评论和楼中楼的表情通过免登录表情目录解析，找不到贴纸或图片加载失败时显示原标记。
 
 实现见 [kuaishou/](core/parsers/kuaishou/)。测试见 [解析](tests/parsers/test_kuaishou.py)、[搜索](tests/parsers/test_kuaishou_search.py)。
 

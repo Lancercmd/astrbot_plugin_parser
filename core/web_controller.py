@@ -24,6 +24,7 @@ from astrbot.api.web import (
     stream_response,
 )
 from astrbot.core import file_token_service
+from astrbot.core.utils.media_utils import detect_image_mime_type
 
 from .config import PluginConfig
 from .exception import (
@@ -681,9 +682,14 @@ class WebController:
                 or not path.is_file()
             ):
                 raise FileNotFoundError
-            mime = guess_type(path.name)[0] or ""
+            mime = guess_type(path.name)[0]
+            if item.kind == "image" and not mime:
+                mime = await asyncio.to_thread(
+                    detect_image_mime_type, path, default_mime_type=None
+                )
             if (
                 item.kind in {"image", "audio", "video"}
+                and mime
                 and mime.startswith(f"{item.kind}/")
                 and mime != "image/svg+xml"
             ):

@@ -8,6 +8,8 @@ import pytest
 from data.plugins.astrbot_plugin_parser.core.models import (
     ImageContent,
     LivePhotoContent,
+    StickerContent,
+    TextContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.kuaishou import KuaiShouParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
@@ -54,6 +56,75 @@ async def test_short_link_resolves_to_video_page(
     (item,) = result.video_contents
     assert item.duration == 11.18
     assert download_calls(downloader, ".mp4")[-1].args == (video,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False], ids=["available", "unavailable"])
+async def test_comment_stickers_preserve_unknown_tokens_in_comments_and_replies(
+    make_parser, http, response, body_response, available
+):
+    parser = make_parser(KuaiShouParser)
+    parser.cfg.rules.max_comments = 1
+    url = CASES["kuaishou"]["short_link"].url
+    state = {
+        "photoEntry": {
+            "result": 1,
+            "photo": {
+                "caption": "Kuaishou video",
+                "photoId": "12345",
+                "timestamp": 1700000000123,
+                "mainMvUrls": [
+                    {"cdn": "cdn.example", "url": "https://cdn.example/v.mp4"}
+                ],
+            },
+        }
+    }
+    http.get.side_effect = [
+        response(
+            status=302, headers={"Location": "https://m.gifshow.com/fw/photo/12345"}
+        ),
+        response(html=f"<script>window.INIT_STATE = {json.dumps(state)}</script>"),
+    ]
+    sticker = "[笑哭]"
+    unknown = "[未知表情]"
+    text = f"Comment {sticker}{unknown}{sticker}"
+    comment_payload = {
+        "commentCount": 2,
+        "rootComments": [{"comment_id": 1, "author_name": "Alice", "content": text}],
+        "subCommentsMap": {
+            "1": {"subComments": [{"author_name": "Bob", "content": sticker}]}
+        },
+    }
+    catalog = {
+        "data": {
+            "visionBaseEmoticons": {
+                "iconUrls": {sticker: "//p66-plat.wsbkwai.com/sticker.webp"}
+            }
+        }
+    }
+    http.request.side_effect = [
+        body_response(json.dumps(comment_payload)),
+        body_response(json.dumps(catalog)) if available else response(status=503),
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    (comment,) = result.comments
+    (reply,) = comment.replies
+    assert (comment.text, reply.text) == (text, sticker)
+    if available:
+        before, first, middle, second = comment.body
+        assert isinstance(before, TextContent) and before.text == "Comment "
+        assert isinstance(first, StickerContent) and first.fallback_text == sticker
+        assert isinstance(middle, TextContent) and middle.text == unknown
+        assert second is first
+        (reply_sticker,) = reply.body
+        assert isinstance(reply_sticker, StickerContent)
+        assert reply_sticker.fallback_text == sticker
+    else:
+        assert comment.body == reply.body == ()
+    assert http.request.call_count == 2
+    assert http.request.call_args.args == ("POST", "https://www.kuaishou.com/graphql")
 
 
 @pytest.mark.asyncio

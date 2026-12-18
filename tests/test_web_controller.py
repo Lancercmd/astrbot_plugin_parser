@@ -490,6 +490,46 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
 
 
 @pytest.mark.asyncio
+async def test_webp_comment_sticker_has_preview_without_system_mime_mapping(
+    controller: WebController, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    path = tmp_path / "sticker.webp"
+    Image.new("RGB", (1, 1)).save(path, format="WEBP")
+    monkeypatch.setattr(web_controller, "guess_type", lambda _: (None, None))
+    token_text = "[捂脸]"
+    parsed = ParseResult(
+        Platform("kuaishou", "Kuaishou"),
+        comments=[
+            Comment(
+                "Reader",
+                token_text,
+                body=(StickerContent(MediaSource.from_path(path), token_text),),
+            )
+        ],
+    )
+    monkeypatch.setattr(controller.service, "parse_url", AsyncMock(return_value=parsed))
+
+    with bind_request({"text": "https://example.org/post"}):
+        response = await controller.parse()
+    key = json.loads(bytes(response.body))["id"]
+    task = controller.jobs[key].task
+    assert task is not None
+    await task
+
+    with bind_request(query=f"id={key}"):
+        response = await controller.result()
+    payload = json.loads(bytes(response.body))
+    (comment,) = payload["result"]["comments"]
+    (sticker,) = comment["body"]
+    assert sticker["text"] == token_text
+    media = payload["media"][sticker["image"]]
+    assert media["status"] == "ready"
+    assert media["url"].startswith("/api/v1/files/tokens/")
+    preview = await get_token_file(media["url"].rsplit("/", 1)[-1], FileService())
+    assert Path(preview.path) == path.resolve()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "message"),
     [
