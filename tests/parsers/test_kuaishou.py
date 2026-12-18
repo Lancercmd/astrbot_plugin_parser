@@ -5,6 +5,10 @@ from unittest.mock import call
 
 import pytest
 
+from data.plugins.astrbot_plugin_parser.core.models import (
+    ImageContent,
+    LivePhotoContent,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers.kuaishou import KuaiShouParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
 
@@ -83,6 +87,7 @@ async def test_mobile_aliases_return_the_same_gallery_url(
         response(
             html=f"<script>window.INIT_STATE = {json.dumps(state, indent=2)};\n</script>"
         ),
+        response(status=503),
     ]
 
     result = await parser.parse(*parser.search_url(url))
@@ -92,4 +97,116 @@ async def test_mobile_aliases_return_the_same_gallery_url(
     assert image.dimensions == (1280, 720)
     assert download_calls(downloader, ".jpg") == [
         call("https://cdn.example/album.jpg", default_suffix=".jpg")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [True, False], ids=["clip", "timeout"])
+async def test_single_live_photo_uses_original_cover(
+    make_parser, http, response, body_response, downloader, available
+):
+    parser = make_parser(KuaiShouParser)
+    url = CASES["kuaishou"]["live_photo"].url
+    cover = "https://p5.a.yximgs.com/cover.jpg"
+    clip = "https://v1-plat-fdl.wsukwai.com/clip.mp4"
+    state = {
+        "entry": {
+            "result": 1,
+            "photo": {
+                "caption": "Single photo",
+                "timestamp": 1700000000123,
+                "photoType": "SINGLE_PICTURE",
+                "width": 1080,
+                "height": 1440,
+                "coverUrls": [{"cdn": "p5.a.yximgs.com", "url": cover}],
+                "mainMvUrls": [],
+                "ext_params": {"single": {"type": 3}},
+            },
+        }
+    }
+    payload = {"code": 200, "data": {"type": "live", "live_photo": [{"video": clip}]}}
+    http.get.side_effect = [
+        response(status=302, headers={"Location": "https://m.gifshow.com/fw/photo/id"}),
+        response(html=f"<script>window.INIT_STATE = {json.dumps(state)}</script>"),
+        body_response(json.dumps(payload)) if available else TimeoutError(),
+    ]
+
+    result = await parser.parse(
+        *parser.search_url(f"{url}?shareToken=example#fragment")
+    )
+
+    assert http.get.call_count == 3
+    request = http.get.call_args
+    assert request.args == ("https://api.bugpk.com/api/ksjx",)
+    assert request.kwargs["params"] == {"url": url}
+    assert "Cookie" not in request.kwargs["headers"]
+    assert download_calls(downloader, ".jpg") == [call(cover, default_suffix=".jpg")]
+    (item,) = result.contents
+    if available:
+        assert isinstance(item, LivePhotoContent)
+        assert item.url == clip
+        image = item.preview
+    else:
+        assert not download_calls(downloader, ".mp4")
+        image = item
+    assert isinstance(image, ImageContent)
+    assert image.dimensions == (1080, 1440)
+
+
+@pytest.mark.asyncio
+async def test_gallery_matches_clips_to_original_images_in_order(
+    make_parser, http, response, body_response, downloader
+):
+    parser = make_parser(KuaiShouParser)
+    url = CASES["kuaishou"]["live_photo_album"].url
+    first = "https://v1-plat-fdl.wsukwai.com/first.mp4"
+    third = "https://v1-plat-fdl.wsukwai.com/third.mp4"
+    state = {
+        "entry": {
+            "result": 1,
+            "photo": {
+                "caption": "Mixed album",
+                "timestamp": 1700000000123,
+                "ext_params": {
+                    "atlas": {
+                        "cdnList": [{"cdn": "p5.a.yximgs.com"}],
+                        "list": [f"/atlas/{index}.webp" for index in range(1, 5)],
+                    }
+                },
+            },
+        }
+    }
+    payload = {
+        "code": 200,
+        "data": {
+            "type": "live",
+            "live_photo": [
+                {"image": "http://ws2.a.kwimgs.com/atlas/3.webp", "video": third},
+                {"image": "http://ws2.a.kwimgs.com/atlas/1.webp", "video": first},
+                {"image": "https://ws2.a.kwimgs.com/atlas/2.webp"},
+                {
+                    "image": "https://ws2.a.kwimgs.com/atlas/4.webp",
+                    "video": "https://elsewhere.example/clip.mp4",
+                },
+            ],
+        },
+    }
+    http.get.side_effect = [
+        response(status=302, headers={"Location": "https://m.gifshow.com/fw/photo/id"}),
+        response(html=f"<script>window.INIT_STATE = {json.dumps(state)}</script>"),
+        body_response(json.dumps(payload)),
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    assert http.get.call_count == 3
+    assert [type(item) for item in result.contents] == [
+        LivePhotoContent,
+        ImageContent,
+        LivePhotoContent,
+        ImageContent,
+    ]
+    assert [item.url for item in result.live_photo_contents] == [first, third]
+    assert [request.args[0] for request in download_calls(downloader, ".jpg")] == [
+        f"https://p5.a.yximgs.com/atlas/{index}.webp" for index in range(1, 5)
     ]

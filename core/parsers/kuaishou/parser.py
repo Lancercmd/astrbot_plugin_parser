@@ -1,10 +1,12 @@
 import re
+from collections import Counter
 from random import choice
 from typing import ClassVar, TypeAlias
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 import msgspec
+from aiohttp import ClientError, ClientTimeout
 from msgspec import Struct, field
 
 from ...config import PluginConfig
@@ -21,8 +23,10 @@ from ...models import (
 )
 from ...utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
 from ...utils.cookie import CookieJar
+from ...utils.live_photo import live_photo
 from ...utils.redirect import resolve_redirect
 from ...utils.url import is_trusted_https_url
+from ...utils.webpage import read_page_body
 from ..base import BaseParser, ParseException, handle
 from .search import COVER_DOMAINS, SHARE_PHOTO_URL, search_works
 
@@ -33,6 +37,7 @@ class KuaiShouParser(BaseParser):
     platform: ClassVar[Platform] = Platform(name="kuaishou", display_name="快手")
     PHOTO_URL = SHARE_PHOTO_URL
     PAGE_DOMAINS = ("kuaishou.com", "chenzhongtech.com", "gifshow.com")
+    LIVE_VIDEO_HOSTS = ("v1-plat-fdl.wsukwai.com", "v4-plat-fdl.wsukwai.com")
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
@@ -44,6 +49,13 @@ class KuaiShouParser(BaseParser):
             config, headers=self.ios_headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self.live_downloader = AiohttpDownloader(
+            config,
+            headers=self.ios_headers,
+            proxy=self.proxy,
+            trusted_hosts=self.LIVE_VIDEO_HOSTS,
+        )
+        self._resources.push_async_callback(self.live_downloader.close)
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
@@ -138,23 +150,63 @@ class KuaiShouParser(BaseParser):
                 )
             )
 
-        if (atlas := photo.ext_params and photo.ext_params.atlas) and (
-            img_urls := atlas.img_urls
-        ):
+        images: list[tuple[str, ImageContent]] = []
+        atlas = photo.ext_params and photo.ext_params.atlas
+        single = photo.ext_params and photo.ext_params.single
+        if atlas and (img_urls := atlas.img_urls):
             sizes = atlas.size
-            for index, url in enumerate(img_urls):
+            for index, image_url in enumerate(img_urls):
                 image_size = sizes[index] if len(sizes) == len(img_urls) else {}
                 width, height = image_size.get("width"), image_size.get("height")
-                contents.append(
-                    ImageContent(
-                        self.downloader.download(url, default_suffix=".jpg"),
-                        dimensions=(width, height)
-                        if isinstance(width, int)
-                        and isinstance(height, int)
-                        and min(width, height) > 0
-                        else None,
+                images.append(
+                    (
+                        image_url,
+                        ImageContent(
+                            self.downloader.download(image_url, default_suffix=".jpg"),
+                            dimensions=(width, height)
+                            if isinstance(width, int)
+                            and isinstance(height, int)
+                            and min(width, height) > 0
+                            else None,
+                        ),
                     )
                 )
+        elif not video_url and (single or photo.photo_type == "SINGLE_PICTURE"):
+            cover_url = next(
+                (
+                    cover.url
+                    for cover in photo.cover_urls
+                    if cover.url and is_trusted_https_url(cover.url, COVER_DOMAINS)
+                ),
+                None,
+            )
+            if cover_url:
+                images.append(
+                    (
+                        cover_url,
+                        ImageContent(
+                            self.downloader.download(cover_url, default_suffix=".jpg"),
+                            dimensions=(photo.width, photo.height)
+                            if photo.width
+                            and photo.height
+                            and min(photo.width, photo.height) > 0
+                            else None,
+                        ),
+                    )
+                )
+
+        clips = {}
+        single_live = not atlas and single is not None and single.type == 3
+        if images and not video_url and (atlas or single_live):
+            clips = await self._fetch_live_clips(
+                url, [image_url for image_url, _ in images], single_live=single_live
+            )
+        contents.extend(
+            live_photo(self.live_downloader, clip, image)
+            if (clip := clips.get(image_url))
+            else image
+            for image_url, image in images
+        )
 
         author = Author(
             photo.name,
@@ -199,6 +251,66 @@ class KuaiShouParser(BaseParser):
             comments=comments,
             comment_count=total,
         )
+
+    async def _fetch_live_clips(
+        self, share_url: str, image_urls: list[str], *, single_live: bool
+    ) -> dict[str, str]:
+        share_url = urlsplit(share_url)._replace(query="", fragment="").geturl()
+        try:
+            async with self.session.get(
+                "https://api.bugpk.com/api/ksjx",
+                params={"url": share_url},
+                headers=self.ios_headers,
+                allow_redirects=False,
+                timeout=ClientTimeout(total=8),
+            ) as response:
+                if response.status != 200:
+                    return {}
+                payload = msgspec.json.decode(await read_page_body(response))
+        except (ClientError, TimeoutError, msgspec.DecodeError, ParseException):
+            return {}
+
+        match payload:
+            case {
+                "code": 200 | "200",
+                "data": {"type": "live", "live_photo": list(rows)},
+            }:
+                pass
+            case _:
+                return {}
+
+        clips: dict[str, str | None] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            video = row.get("video")
+            if not (
+                isinstance(video, str)
+                and is_trusted_https_url(video, self.LIVE_VIDEO_HOSTS)
+                and urlsplit(video).hostname in self.LIVE_VIDEO_HOSTS
+            ):
+                continue
+            # The API can omit the still URL for a confirmed single Live Photo.
+            if single_live and len(rows) == 1:
+                return {image_urls[0]: video}
+            image = row.get("image")
+            if not isinstance(image, str):
+                continue
+            # Bugpk also returns HTTP image identifiers. Only use their CDN paths.
+            if image.startswith("http://"):
+                image = "https://" + image.removeprefix("http://")
+            if is_trusted_https_url(image, COVER_DOMAINS):
+                path = urlsplit(image).path.lstrip("/")
+                clips[path] = video if path not in clips else None
+
+        # Match assets across CDN mirrors without assuming matching array positions.
+        image_paths = [urlsplit(url).path.lstrip("/") for url in image_urls]
+        path_counts = Counter(image_paths)
+        return {
+            url: video
+            for url, path in zip(image_urls, image_paths, strict=True)
+            if path and path_counts[path] == 1 and (video := clips.get(path))
+        }
 
     def _read_comment(self, row: object, children: object = None) -> Comment | None:
         match row:
@@ -258,17 +370,25 @@ class Atlas(Struct):
         if len(self.cdn_list) == 0 or len(self.img_route_list) == 0:
             return []
         cdn = choice(self.cdn_list).cdn
-        return [f"https://{cdn}/{url}" for url in self.img_route_list]
+        return [f"https://{cdn}/{url.lstrip('/')}" for url in self.img_route_list]
+
+
+class SinglePicture(Struct):
+    type: int | None = None
 
 
 class ExtParams(Struct):
     atlas: Atlas | None = None
+    single: SinglePicture | None = None
 
 
 class Photo(Struct):
     caption: str
     timestamp: int
     photo_id: str | None = field(default=None, name="photoId")
+    photo_type: str | None = field(default=None, name="photoType")
+    width: int | None = None
+    height: int | None = None
     duration: int | None = None
     user_name: str = field(default="未知用户", name="userName")
     head_url: str | None = field(default=None, name="headUrl")

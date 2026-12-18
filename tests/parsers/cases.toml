@@ -147,6 +147,14 @@ url = "https://m.gifshow.com/fw/photo/3xburnkmj3auazc"
 live = true
 media = "video"
 
+[kuaishou.live_photo]
+desc = "快手单张实况照片，用于检查动态片段和原站封面。"
+url = "https://v.kuaishou.com/KJ8piAZ8"
+
+[kuaishou.live_photo_album]
+desc = "九张快手实况照片，用于检查动态片段与原图配对和原始顺序。"
+url = "https://v.kuaishou.com/K9ZLZuba"
+
 [metube.video]
 desc = "解析 YouTube 短链接并验证视频时长限制。"
 url = "https://youtu.be/EKkzbbLYPuI"
