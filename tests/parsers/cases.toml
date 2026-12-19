@@ -223,6 +223,10 @@ url = "https://x.com/jack/status/20"
 desc = "解析 X 引用帖及原帖中的配图。"
 url = "https://x.com/miratsu169/status/2100143798215114806"
 
+[x.gif]
+desc = "解析 X 帖子中的 GIF 动图。"
+url = "https://x.com/guan0724cn/status/2133765318459965864"
+
 [weibo.status]
 desc = "移动端博文与转发原文。"
 url = "https://m.weibo.cn/detail/5234367615996775"

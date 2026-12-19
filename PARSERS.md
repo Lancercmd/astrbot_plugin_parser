@@ -216,7 +216,7 @@ WebUI 通过头条移动网页的公开表情目录将 `[捂脸]` 等评论标�
 
 ## X
 
-X/Twitter 文字、媒体和引用帖。引用帖保留原帖配图，公开解析通过 FxTwitter。
+X/Twitter 文字、媒体和引用帖。引用帖保留原帖配图。通过 FxTwitter 免登录解析公开帖子及首批一级评论，评论数量沿用全局「评论展示数量」设置。
 
 实现见 [x.py](core/parsers/x.py)。测试见 [解析](tests/parsers/test_x.py)。
 

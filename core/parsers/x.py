@@ -13,6 +13,7 @@ from ..downloaders import AiohttpDownloader
 from ..exception import ParseException
 from ..models import (
     Author,
+    Comment,
     Content,
     ImageContent,
     LinkContent,
@@ -22,11 +23,12 @@ from ..models import (
     PollOption,
     VideoContent,
 )
-from ..utils.comments import parse_comment_count
+from ..utils.comments import fetch_comment_json, parse_comment_count
 from ..utils.url import is_trusted_https_url
 from .base import BaseParser, handle
 
 _FXTWITTER_STATUS_URL = "https://api.fxtwitter.com/2/status"
+_FXTWITTER_CONVERSATION_URL = "https://api.fxtwitter.com/2/conversation"
 _MEDIA_DOMAINS = ("twimg.com",)
 _POST_DOMAINS = ("x.com", "twitter.com")
 
@@ -96,7 +98,66 @@ class XParser(BaseParser):
                 raise ParseException("FxTwitter 返回了无效的帖子数据")
         if not (result.text or result.contents or result.repost):
             raise ParseException("帖子没有可解析的内容")
+        result.comment_count = parse_comment_count(post.get("replies"))
+        await self._add_comments(result, post_id)
         return self._with_chat_text(result)
+
+    async def _add_comments(self, result: ParseResult, post_id: str) -> None:
+        limit = self.cfg.rules.max_comments or 0
+        if limit <= 0 or result.comment_count == 0:
+            return
+
+        payload = await fetch_comment_json(
+            self.session,
+            f"{_FXTWITTER_CONVERSATION_URL}/{post_id}",
+            headers={"Accept": "application/json"},
+        )
+        match payload:
+            case {
+                "code": 200,
+                "status": {"type": "status", "id": status_id},
+                "replies": list(replies),
+            } if status_id == post_id:
+                pass
+            case _:
+                return
+
+        for reply in replies:
+            match reply:
+                case {"type": "status", "replying_to": {"status": parent_id}} if (
+                    parent_id == post_id
+                ):
+                    pass
+                case _:
+                    continue
+            text = reply.get("text")
+            text = text.strip() if isinstance(text, str) else ""
+            pictures = tuple(
+                content.origin
+                for content in self._parse_media(reply.get("media"))
+                if isinstance(content, ImageContent)
+            )
+            if not text and not pictures:
+                continue
+            author = reply.get("author")
+            author = author if isinstance(author, dict) else {}
+            name = author.get("name") or author.get("screen_name")
+            avatar = _trusted_media_url(author.get("avatar_url"))
+            result.comments.append(
+                Comment(
+                    author=name if isinstance(name, str) else "无用户名",
+                    text=text,
+                    timestamp=parse_comment_count(reply.get("created_timestamp")),
+                    like_count=parse_comment_count(reply.get("likes")),
+                    reply_count=parse_comment_count(reply.get("replies")),
+                    avatar=self.downloader.download(avatar, default_suffix=".jpg")
+                    if avatar
+                    else None,
+                    pictures=pictures,
+                )
+            )
+            if len(result.comments) >= limit:
+                break
 
     def _build_post(self, post: dict[str, Any], url: str) -> ParseResult:
         author = None

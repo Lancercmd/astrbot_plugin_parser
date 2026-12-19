@@ -52,7 +52,7 @@ _✨ 万能解析 ✨_
 | GitLab | 🚫 | ❌ | 🚫 | ❌ | ✅ | — | 公开项目和 Issue 预览 |
 | Tiktok | ✅ | ✅ | 🚫 | ❌ | ❌ | — | 海外抖音 |
 | Instagram | ✅* | ✅* | 🚫 | ❌ | ❌ | ❌ | Stories 需要 Cookie |
-| X | ✅ | ✅ | 🚫 | ❌ | ❌ | — | 通过 FxTwitter 解析 |
+| X | ✅ | ✅ | 🚫 | ✅ | ❌ | — | 通过 FxTwitter 解析，评论取首批 |
 | Steam | ✅ | ✅ | 🚫 | ✅ | ✅ | — | 商店游戏搜索、商店页及玩家评测 |
 | YouTube | ✅* | ❌ | 🚫 | ❌ | ❌ | ❌ | 部分视频需要 Cookie |
 | Metube | ✅ | 🚫 | 🚫 | 🚫 | ❌ | — | 需独立服务；启用后接管YouTube |

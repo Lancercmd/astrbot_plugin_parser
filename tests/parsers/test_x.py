@@ -206,7 +206,7 @@ async def test_gif_uses_direct_mp4_when_formats_are_missing(
     make_parser, http, response, downloader, monkeypatch
 ):
     parser = make_parser(XParser)
-    url = "https://x.com/i/web/status/42"
+    url = CASES["x"]["gif"].url
     gif = "https://video.twimg.com/animated.mp4?tag=12"
     http.get.side_effect = None
     http.get.return_value = response(
@@ -214,7 +214,7 @@ async def test_gif_uses_direct_mp4_when_formats_are_missing(
             "code": 200,
             "status": {
                 "type": "status",
-                "id": "42",
+                "id": url.rsplit("/", 1)[-1],
                 "media": {"all": [{"type": "gif", "url": gif}]},
             },
         }
@@ -252,3 +252,63 @@ async def test_status_reports_upstream_errors(
 
     with pytest.raises(ParseException, match=message):
         await parser.parse(*parser.search_url(CASES["x"]["text"].url))
+
+
+@pytest.mark.asyncio
+async def test_status_adds_ranked_direct_replies_up_to_the_limit(
+    make_parser, http, response, body_response
+):
+    parser = make_parser(XParser)
+    parser.cfg.rules.max_comments = 1
+    url = CASES["x"]["text"].url
+    post = {"type": "status", "id": "20", "text": "Main post", "replies": 4}
+    http.get.side_effect = [response({"code": 200, "status": post})]
+    http.request.side_effect = [
+        body_response(
+            """
+            {"code": 200, "status": {"type": "status", "id": "20"}, "replies": [
+                {"type": "status", "id": "21", "text": "Nested reply",
+                 "replying_to": {"status": "22"}},
+                {"type": "status", "id": "22", "text": " First reply ",
+                 "replying_to": {"status": "20"}, "author": {"screen_name": "alice"},
+                 "likes": 12, "replies": 1, "created_timestamp": 1142974215},
+                {"type": "status", "id": "23", "text": "Another reply",
+                 "replying_to": {"status": "20"}}
+            ]}
+            """
+        )
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    (comment,) = result.comments
+    assert (comment.author, comment.text) == ("alice", "First reply")
+    assert (comment.like_count, comment.reply_count, comment.timestamp) == (
+        12,
+        1,
+        1142974215,
+    )
+    assert result.comment_count == 4
+    assert "First reply" in result.comments_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 3], ids=["disabled", "unavailable"])
+async def test_status_survives_unavailable_or_disabled_comments(
+    make_parser, http, response, limit
+):
+    parser = make_parser(XParser)
+    parser.cfg.rules.max_comments = limit
+    url = CASES["x"]["text"].url
+    post = {"type": "status", "id": "20", "text": "Main post", "replies": 4}
+    http.get.side_effect = [response({"code": 200, "status": post})]
+    http.request.side_effect = [response(status=503)]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    assert result.text == "Main post"
+    assert not result.comments
+    if limit:
+        http.request.assert_called_once()
+    else:
+        http.request.assert_not_called()
