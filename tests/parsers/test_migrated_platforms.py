@@ -141,13 +141,27 @@ async def test_cnblogs_keeps_direct_videos_in_article_order(
 
 
 @pytest.mark.asyncio
-async def test_mobile_hupu_uses_public_main_post(make_parser, http, body_response):
+@pytest.mark.parametrize(
+    ("header", "avatar_url"),
+    [
+        (
+            "//i3.hoopchina.com.cn/user/ada.png",
+            "https://i3.hoopchina.com.cn/user/ada.png",
+        ),
+        (None, None),
+        ("https://example.com/ada.png", None),
+    ],
+)
+async def test_mobile_hupu_uses_public_main_post(
+    make_parser, http, body_response, header, avatar_url
+):
     parser = make_parser(HupuParser)
     page_props = {
         "threadData": {
             "data": {
                 "basicInfo": {"tid": 12345, "status": 0},
                 "visibleRange": "ALL_SEE",
+                "moduleConfigList": {"user": {"moduleContent": {"header": header}}},
             }
         },
         "threadInfo": {
@@ -156,7 +170,7 @@ async def test_mobile_hupu_uses_public_main_post(make_parser, http, body_respons
                 "title": "Thread",
                 "content": '<p>Main post</p><video src="//v.hupu.com/clip.mp4"></video>',
             },
-            "t_author": {"username": "Ada"},
+            "t_author": {"username": "Ada", "header": None},
         },
         "initialRepliesData": {"content": "Do not show replies"},
     }
@@ -168,6 +182,13 @@ async def test_mobile_hupu_uses_public_main_post(make_parser, http, body_respons
 
     assert result.url == "https://bbs.hupu.com/12345.html"
     assert result.author and result.author.name == "Ada"
+    avatar_calls = download_calls(parser.downloader, ".jpg")
+    if avatar_url:
+        assert result.author.avatar is parser.downloader.download.return_value
+        assert [request.args[0] for request in avatar_calls] == [avatar_url]
+    else:
+        assert result.author.avatar is None
+        assert not avatar_calls
     assert result.text == "Main post"
     assert len(result.video_contents) == 1
     assert len(download_calls(parser.downloader, ".mp4")) == 1

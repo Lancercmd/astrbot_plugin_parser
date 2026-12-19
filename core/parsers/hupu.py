@@ -188,6 +188,7 @@ class HupuParser(BaseParser):
         props = json.loads(state.string).get("props") or {}
         page_props = props.get("pageProps") or {}
         thread = (page_props.get("detail") or {}).get("thread") or {}
+        avatar_url = None
         mobile_video = {}
         if not thread:
             mobile = (page_props.get("threadData") or {}).get("data") or {}
@@ -198,7 +199,14 @@ class HupuParser(BaseParser):
                 raise ContentUnavailableError("虎扑主帖标识不一致")
             thread["status"] = basic.get("status")
             thread["visibleRange"] = mobile.get("visibleRange")
-            thread["author"] = {"puname": (info.get("t_author") or {}).get("username")}
+            mobile_author = info.get("t_author") or {}
+            thread["author"] = {
+                "puname": mobile_author.get("username"),
+                "header": mobile_author.get("header"),
+            }
+            match mobile.get("moduleConfigList"):
+                case {"user": {"moduleContent": {"header": str(header)}}}:
+                    avatar_url = comment_media_url(header, self.MEDIA_DOMAINS)
             mobile_video = mobile.get("video_info") or {}
         if (
             str(thread.get("tid")) != thread_id
@@ -271,7 +279,20 @@ class HupuParser(BaseParser):
         if not contents:
             raise ContentUnavailableError("虎扑主帖未返回正文或可用媒体")
         title = unescape(thread.get("title") or "")
-        author = (thread.get("author") or {}).get("puname")
+        author_data = thread.get("author") or {}
+        author = None
+        if name := author_data.get("puname"):
+            avatar_url = avatar_url or comment_media_url(
+                author_data.get("header"), self.MEDIA_DOMAINS
+            )
+            author = Author(
+                name,
+                avatar=self.downloader.download(
+                    avatar_url, default_suffix=".jpg", headers={"Referer": final_url}
+                )
+                if avatar_url
+                else None,
+            )
         created = str(thread.get("createdAt") or "")
         comments = []
         limit = self.cfg.rules.max_comments or 0
@@ -323,7 +344,7 @@ class HupuParser(BaseParser):
         return self.result(
             url=url,
             title=title,
-            author=Author(author) if author else None,
+            author=author,
             timestamp=(
                 int(created) // (1000 if len(created) > 10 else 1)
                 if created.isdecimal()
