@@ -20,3 +20,4 @@
 - 搜索是解析器的可选能力。覆盖 `BaseParser.search()` 并返回 `SearchResult`，不新增全局搜索开关。只在确有平台专属需求时新增平台配置。
 - 搜索封面按需加载。使用 `search_thumbnail()` 和解析器下载器。WebUI 需要服务端提供封面时，按现有 `thumbnail_via_server` 流程接入。
 - WebUI 变更同步更新 `core/web_controller.py`、`views/parser/` 及对应测试。新增用户可见的平台或搜索能力时，同步更新 README 适配矩阵和 `CHANGELOG.md`。
+- README 适配矩阵的「备注」只简短补充左侧各列和图例未表达的范围、限制或前置条件。没有补充信息时留空。
