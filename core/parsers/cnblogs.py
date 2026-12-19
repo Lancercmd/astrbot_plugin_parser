@@ -1,21 +1,24 @@
 """Parse public CNBlogs articles."""
 
+from asyncio import timeout
 from datetime import datetime
 from functools import partial
 from re import Match, fullmatch
 from typing import ClassVar
 from urllib.parse import urljoin, urlsplit
 
+from aiohttp import ClientError
 from bs4 import BeautifulSoup
 from bs4.element import Comment, NavigableString, Tag
 
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
-from ..exception import ContentUnavailableError
+from ..exception import ContentUnavailableError, ParseException
 from ..models import (
     Author,
     CodeBlockContent,
     MathContent,
+    MediaSource,
     ParseResult,
     Platform,
     SendGroup,
@@ -23,6 +26,7 @@ from ..models import (
     VideoContent,
 )
 from ..utils.article import article_contents
+from ..utils.comments import comment_media_url
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import fetch_public_page
 from .base import BaseParser, handle
@@ -106,6 +110,38 @@ class CNBlogsParser(BaseParser):
                         return MathContent(latex, display)
         return None
 
+    async def _find_author_avatar(
+        self, blog: str, article_url: str
+    ) -> MediaSource | None:
+        author_url = f"https://www.cnblogs.com/{blog}".casefold()
+        try:
+            async with timeout(3):
+                for page_number in range(1, 4):
+                    html, _ = await fetch_public_page(
+                        self.session,
+                        f"https://www.cnblogs.com/sitehome/p/{page_number}",
+                        ("cnblogs.com",),
+                    )
+                    for row in BeautifulSoup(html, "html.parser").select(".post-item"):
+                        author = row.select_one("a.post-item-author[href]")
+                        if author is None or (
+                            str(author["href"]).rstrip("/").casefold() != author_url
+                        ):
+                            continue
+                        image = row.select_one("img.avatar[src]")
+                        if image is None:
+                            continue
+                        url = comment_media_url(image["src"], ("pic.cnblogs.com",))
+                        if url and urlsplit(url).hostname == "pic.cnblogs.com":
+                            return self.downloader.download(
+                                url,
+                                default_suffix=".jpg",
+                                headers={"Referer": article_url},
+                            )
+        except (ClientError, TimeoutError, ParseException):
+            return None
+        return None
+
     @handle(
         "cnblogs.com/",
         rf"(?<![\w.@/-])https?://(?:www\.)?cnblogs\.com{ARTICLE_PATH}(?=$|[\s?#<>\])，。！？])",
@@ -157,10 +193,13 @@ class CNBlogsParser(BaseParser):
         )
         if not contents:
             raise ContentUnavailableError("博客园文章正文为空")
+        avatar = (
+            await self._find_author_avatar(blog, final_url) if author_node else None
+        )
         return self.result(
             url=final_url,
             title=title,
-            author=Author(author),
+            author=Author(author, avatar=avatar),
             timestamp=timestamp,
             text="\n".join(
                 item.plain_text if isinstance(item, MathContent) else item.text

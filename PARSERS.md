@@ -118,6 +118,8 @@ Discourse 主题首帖和随主题返回的跟帖。部分内容会报告登录�
 
 正文内嵌的 WebM 和 MP4 直链按原文顺序显示。支持博客园和 Gitee 的直链，下载时检查跳转目标并沿用插件的大小限制。
 
+作者头像从公开文章列表的前三页按博客地址匹配。列表里有该作者的头像时，预览会显示头像。
+
 实现见 [cnblogs.py](core/parsers/cnblogs.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
 
 ## 今日头条

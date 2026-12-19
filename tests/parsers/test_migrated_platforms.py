@@ -142,6 +142,51 @@ async def test_cnblogs_keeps_direct_videos_in_article_order(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("feed_available", [True, False])
+async def test_cnblogs_uses_matching_public_feed_avatar(
+    make_parser, http, body_response, downloader, feed_available
+):
+    parser = make_parser(CNBlogsParser)
+    article = body_response(
+        '<h1 id="cb_post_title_url">Article</h1><div id="cnblogs_post_body">Body</div>'
+        '<div id="post_detail"><p class="postDesc">'
+        '<a href="https://www.cnblogs.com/ada">Ada</a></p></div>'
+    )
+    avatar = "https://pic.cnblogs.com/face/ada.jpg"
+    if feed_available:
+        http.get.side_effect = [
+            article,
+            body_response(
+                '<article class="post-item">'
+                '<a class="post-item-author" href="https://www.cnblogs.com/other">Ada</a>'
+                '<img class="avatar" src="https://pic.cnblogs.com/face/other.jpg">'
+                "</article>"
+            ),
+            body_response(
+                '<article class="post-item">'
+                '<a class="post-item-author" href="https://www.cnblogs.com/ada/">Ada</a>'
+                f'<img class="avatar" src="{avatar}">'
+                "</article>"
+            ),
+        ]
+    else:
+        http.get.side_effect = [article, TimeoutError()]
+    url = "https://www.cnblogs.com/ada/p/12345"
+    result = await parser.parse(*parser.search_url(url))
+
+    assert result.text == "Body"
+    assert result.author and result.author.name == "Ada"
+    if feed_available:
+        assert result.author.avatar is downloader.download.return_value
+        downloader.download.assert_called_once_with(
+            avatar, default_suffix=".jpg", headers={"Referer": result.url}
+        )
+    else:
+        assert result.author.avatar is None
+        downloader.download.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("header", "avatar_url"),
     [
