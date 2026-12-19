@@ -1,10 +1,14 @@
-"""Parse public Miyoushe posts."""
+"""Search and parse public Miyoushe posts."""
 
 import json
+from asyncio import Lock
 from contextlib import suppress
-from re import Match, fullmatch
+from re import Match, compile, fullmatch
+from time import monotonic
 from typing import ClassVar
 from urllib.parse import parse_qs, urlsplit
+
+from bs4 import BeautifulSoup
 
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
@@ -13,13 +17,20 @@ from ..models import (
     Author,
     Comment,
     ImageContent,
+    MediaSource,
     ParseResult,
     Platform,
+    SearchResult,
     TextContent,
     VideoContent,
 )
 from ..utils.article import article_contents
-from ..utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
+from ..utils.comments import (
+    catalog_comment_body,
+    comment_media_url,
+    fetch_comment_json,
+    parse_comment_count,
+)
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import MOBILE_PAGE_HEADERS, read_page_body
 from .base import BaseParser, handle
@@ -30,15 +41,153 @@ class MiyousheParser(BaseParser):
 
     platform: ClassVar[Platform] = Platform("miyoushe", "米游社")
     API_URL = "https://bbs-api.miyoushe.com/post/wapi/getPostFull"
+    SEARCH_API_URL = "https://bbs-api.miyoushe.com/post/wapi/searchPosts"
+    GAME_SLUGS: ClassVar[dict[int, str]] = {
+        1: "bh3",
+        2: "ys",
+        3: "bh2",
+        4: "wd",
+        5: "dby",
+        6: "sr",
+        8: "zzz",
+        9: "hna",
+        10: "planet",
+    }
     LEVEL_API_URL = (
         "https://bbs-api.miyoushe.com/community/ugc_community/web/api/level/full/info"
     )
     MEDIA_DOMAINS = ("miyoushe.com", "mihoyo.com")
+    COMMENT_STICKER_HOSTS = (
+        "bbs-static.miyoushe.com",
+        "img-static.mihoyo.com",
+        "upload-bbs.mihoyo.com",
+        "upload-bbs.miyoushe.com",
+    )
+    COMMENT_STICKER_PATTERN = compile(r"_\([^()\r\n]+\)")
 
     def __init__(self, config: PluginConfig) -> None:
         super().__init__(config)
         self.downloader = AiohttpDownloader(config, proxy=self.proxy)
         self._resources.push_async_callback(self.downloader.close)
+        self.sticker_downloader = AiohttpDownloader(
+            config, proxy=self.proxy, trusted_hosts=self.COMMENT_STICKER_HOSTS
+        )
+        self._resources.push_async_callback(self.sticker_downloader.close)
+        self._comment_sticker_urls: dict[str, str] = {}
+        self._comment_stickers_refresh_at = 0.0
+        self._comment_stickers_lock = Lock()
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Search public posts across Miyoushe game sections.
+
+        Args:
+            keyword: Text to search for.
+            page: One-based result page.
+            count: Maximum number of results to return.
+
+        Returns:
+            Search results with URLs handled by the post parser.
+
+        Raises:
+            ContentUnavailableError: The search endpoint returned an invalid or
+                unsuccessful response.
+        """
+        keyword = keyword.strip()
+        if not keyword or count <= 0:
+            return []
+
+        # The web endpoint uses the one-based page number as last_id.
+        async with self.session.get(
+            self.SEARCH_API_URL,
+            params={
+                "keyword": keyword,
+                "size": min(count, 50),
+                "last_id": max(page, 1),
+            },
+            headers=MOBILE_PAGE_HEADERS | {"Referer": "https://www.miyoushe.com/"},
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                raise ContentUnavailableError("米游社搜索暂不可用")
+            try:
+                payload = json.loads(await read_page_body(response))
+            except (ValueError, RecursionError) as exc:
+                raise ContentUnavailableError("米游社搜索数据无效") from exc
+
+        match payload:
+            case {"retcode": 0, "data": {"posts": list(rows)}}:
+                pass
+            case _:
+                raise ContentUnavailableError("米游社搜索暂不可用")
+
+        results: dict[str, SearchResult] = {}
+        for row in rows:
+            match row:
+                case {
+                    "post": {
+                        "post_id": post_id,
+                        "game_id": int(game_id),
+                        "subject": str(title),
+                    } as post
+                }:
+                    slug = self.GAME_SLUGS.get(game_id)
+                case _:
+                    continue
+
+            post_id = str(post_id)
+            if not slug or not fullmatch(r"[1-9][0-9]{0,19}", post_id):
+                continue
+            if post_id in results or not (title := title.strip()):
+                continue
+
+            thumbnail = ""
+            images = post.get("images")
+            for image in (
+                post.get("cover"),
+                *(images if isinstance(images, list) else ()),
+            ):
+                if isinstance(image, str) and is_trusted_https_url(
+                    image, self.MEDIA_DOMAINS
+                ):
+                    thumbnail = image
+                    break
+
+            author = ""
+            if isinstance(user := row.get("user"), dict):
+                if isinstance(nickname := user.get("nickname"), str):
+                    author = nickname.strip()
+
+            results[post_id] = SearchResult(
+                platform=self.platform.name,
+                item_id=post_id,
+                title=title,
+                url=f"https://www.miyoushe.com/{slug}/article/{post_id}",
+                author=author,
+                thumbnail=thumbnail,
+                thumbnail_via_server=bool(thumbnail),
+            )
+            if len(results) >= count:
+                break
+        return list(results.values())
+
+    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
+        """Build a deferred download for a trusted Miyoushe search cover.
+
+        Args:
+            result: Search result whose cover should be loaded.
+
+        Returns:
+            The deferred cover image when available.
+        """
+        if not is_trusted_https_url(result.thumbnail, self.MEDIA_DOMAINS):
+            return None
+        return ImageContent(
+            self.downloader.download(
+                result.thumbnail, default_suffix=".jpg", headers={"Referer": result.url}
+            )
+        )
 
     @handle(
         "miyoushe.com/",
@@ -88,13 +237,15 @@ class MiyousheParser(BaseParser):
             with suppress(ValueError, RecursionError):
                 if isinstance(parsed_body := json.loads(body), dict):
                     body = parsed_body.get("describe") or ""
-        contents: list = (
-            article_contents(body, url, self.MEDIA_DOMAINS, self.downloader)
-            if body.lstrip().startswith("<")
-            else [TextContent(body.strip())]
-            if body.strip()
-            else []
-        )
+        if body.lstrip().startswith("<"):
+            article = BeautifulSoup(body, "html.parser")
+            for overlay in article.select(".ql-image > .ql-image-mask"):
+                overlay.decompose()
+            contents = article_contents(
+                article, url, self.MEDIA_DOMAINS, self.downloader
+            )
+        else:
+            contents = [TextContent(body.strip())] if body.strip() else []
         seen = {item.url for item in contents if isinstance(item, ImageContent)}
         images = post.get("images") or [post.get("cover") or ""]
         for image in images:
@@ -173,12 +324,13 @@ class MiyousheParser(BaseParser):
                         reported := parse_comment_count(data.get("total_reply_num"))
                     ) is not None:
                         total = reported
+                    sticker_sources: dict[str, MediaSource] = {}
                     comments = [
                         comment
                         for row in rows[:limit]
                         if (
-                            comment := self._read_comment(
-                                row, headers, include_replies=True
+                            comment := await self._read_comment(
+                                row, headers, sticker_sources, include_replies=True
                             )
                         )
                         is not None
@@ -196,8 +348,13 @@ class MiyousheParser(BaseParser):
             comment_count=total,
         )
 
-    def _read_comment(
-        self, row: object, headers: dict[str, str], *, include_replies: bool = False
+    async def _read_comment(
+        self,
+        row: object,
+        headers: dict[str, str],
+        sticker_sources: dict[str, MediaSource],
+        *,
+        include_replies: bool = False,
     ) -> Comment | None:
         match row:
             case {"reply": dict(reply), "user": dict(user), "stat": dict(stat)}:
@@ -224,8 +381,27 @@ class MiyousheParser(BaseParser):
         text = "".join(parts).strip()
         if not text and not pictures:
             return None
+        body = ()
+        if tokens := set(self.COMMENT_STICKER_PATTERN.findall(text)):
+            body = catalog_comment_body(
+                text,
+                tokens,
+                await self._get_comment_sticker_urls(headers),
+                self.sticker_downloader,
+                sticker_sources,
+            )
         avatar = comment_media_url(user.get("avatar_url"), self.MEDIA_DOMAINS)
         replies = row.get("sub_replies")
+        parsed_replies = (
+            [
+                result
+                for child in replies[:5]
+                if (result := await self._read_comment(child, headers, sticker_sources))
+                is not None
+            ]
+            if include_replies and isinstance(replies, list)
+            else []
+        )
         return Comment(
             author=str(user.get("nickname") or ""),
             avatar=self.downloader.download(
@@ -234,19 +410,47 @@ class MiyousheParser(BaseParser):
             if avatar
             else None,
             text=text,
+            body=body,
             pictures=tuple(pictures),
             timestamp=parse_comment_count(reply.get("created_at")),
             like_count=parse_comment_count(stat.get("like_num")),
             reply_count=parse_comment_count(stat.get("sub_num")),
             location=str(user.get("ip_region") or ""),
-            replies=tuple(
-                result
-                for child in replies[:5]
-                if (result := self._read_comment(child, headers)) is not None
-            )
-            if include_replies and isinstance(replies, list)
-            else (),
+            replies=tuple(parsed_replies),
         )
+
+    async def _get_comment_sticker_urls(
+        self, headers: dict[str, str]
+    ) -> dict[str, str]:
+        async with self._comment_stickers_lock:
+            if monotonic() < self._comment_stickers_refresh_at:
+                return self._comment_sticker_urls
+
+            payload = await fetch_comment_json(
+                self.session,
+                "https://bbs-api.miyoushe.com/misc/api/emoticon_set",
+                headers=headers,
+            )
+            urls: dict[str, str] = {}
+            match payload:
+                case {"retcode": 0, "data": {"list": list(groups)}}:
+                    for group in groups:
+                        if not isinstance(group, dict) or not isinstance(
+                            items := group.get("list"), list
+                        ):
+                            continue
+                        for item in items:
+                            match item:
+                                case {"name": str(name), "icon": str(icon)} if (
+                                    url := comment_media_url(
+                                        icon, self.COMMENT_STICKER_HOSTS
+                                    )
+                                ):
+                                    urls.setdefault(f"_({name})", url)
+            if urls:
+                self._comment_sticker_urls = urls
+            self._comment_stickers_refresh_at = monotonic() + (3600 if urls else 60)
+            return self._comment_sticker_urls
 
     @handle(
         "act.miyoushe.com/ys/ugc_community/mx",

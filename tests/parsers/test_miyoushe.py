@@ -1,4 +1,4 @@
-"""Test public Miyoushe post parsing."""
+"""Test public Miyoushe post parsing and search."""
 
 import json
 from unittest.mock import AsyncMock, call
@@ -9,11 +9,86 @@ from data.plugins.astrbot_plugin_parser.core.exception import ContentUnavailable
 from data.plugins.astrbot_plugin_parser.core.models import (
     ImageContent,
     MediaSource,
+    StickerContent,
     TextContent,
     VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import MiyousheParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+
+
+@pytest.mark.asyncio
+async def test_guest_search_returns_parseable_posts_from_multiple_games(
+    make_parser, http, body_response, downloader
+):
+    image = "https://upload-bbs.miyoushe.com/preview.jpg"
+    genshin = {
+        "post": {
+            "post_id": "123",
+            "game_id": 2,
+            "subject": "Genshin guide",
+            "cover": "https://example.invalid/cover.jpg",
+            "images": [image],
+        },
+        "user": {"nickname": "Author"},
+    }
+    honkai = {"post": {"post_id": "456", "game_id": 6, "subject": "Honkai guide"}}
+    rows = [
+        {"post": {"post_id": "not-a-post", "game_id": 2, "subject": "Invalid ID"}},
+        genshin,
+        genshin,
+        honkai,
+        {"post": {"post_id": "789", "game_id": 8, "subject": "Another guide"}},
+    ]
+    http.get.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": {"posts": rows}}))
+    ]
+    parser = make_parser(MiyousheParser)
+
+    results = await parser.search(" guide ", page=2, count=2)
+
+    assert [result.url for result in results] == [
+        "https://www.miyoushe.com/ys/article/123",
+        "https://www.miyoushe.com/sr/article/456",
+    ]
+    assert [parser.search_url(result.url)[1]["id"] for result in results] == [
+        result.item_id for result in results
+    ]
+    assert results[0].title == "Genshin guide"
+    assert results[0].author == "Author"
+    assert results[0].thumbnail == image
+    assert results[0].thumbnail_via_server
+    downloader.download.assert_not_called()
+    assert parser.search_thumbnail(results[0]) is not None
+    assert parser.search_thumbnail(results[1]) is None
+    assert download_calls(downloader, ".jpg") == [
+        call(image, headers={"Referer": results[0].url}, default_suffix=".jpg")
+    ]
+    request = http.get.call_args
+    assert request.args == ("https://bbs-api.miyoushe.com/post/wapi/searchPosts",)
+    assert request.kwargs["params"] == {"keyword": "guide", "size": 2, "last_id": 2}
+    assert "cookie" not in {name.lower() for name in request.kwargs["headers"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ('{"retcode":-100,"data":null}', 200),
+        ('{"retcode":0,"data":{}}', 200),
+        ('{"retcode":0,"data":{"posts":[]}}', 503),
+    ],
+)
+async def test_search_reports_upstream_failure(
+    make_parser, http, body_response, body, status
+):
+    response = body_response(body)
+    response.status = status
+    http.get.side_effect = [response]
+    parser = make_parser(MiyousheParser)
+
+    with pytest.raises(ContentUnavailableError):
+        await parser.search("guide")
 
 
 @pytest.mark.asyncio
@@ -75,6 +150,45 @@ async def test_public_post_preserves_inline_images_and_adds_videos(
 
 
 @pytest.mark.asyncio
+async def test_public_post_omits_linked_image_overlays(
+    make_parser, http, body_response
+):
+    url = CASES["miyoushe"]["image_post"].url
+    first = "https://upload-bbs.miyoushe.com/first.png"
+    second = "https://upload-bbs.miyoushe.com/second.png"
+    overlay = (
+        '<div class="ql-image-mask"><div class="ql-image-link">超链图片</div></div>'
+    )
+    post = {
+        "post_id": url.rsplit("/", 1)[1],
+        "content": (
+            "<p>Before</p>"
+            f'<div class="ql-image"><div class="ql-image-box"><img src="{first}">'
+            f"</div>{overlay}</div>"
+            "<p>超链图片</p>"
+            f'<div class="ql-image"><div class="ql-image-box"><img src="{second}">'
+            f"</div>{overlay}</div>"
+            "<p>After</p>"
+        ),
+    }
+    http.get.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": {"post": {"post": post}}}))
+    ]
+    parser = make_parser(MiyousheParser)
+
+    result = await parser.parse(*parser.search_url(url))
+
+    assert result.text == "Before\n超链图片\nAfter"
+    assert list(map(type, result.contents)) == [
+        TextContent,
+        ImageContent,
+        TextContent,
+        ImageContent,
+        TextContent,
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [200, 403])
 async def test_post_preview_survives_optional_comment_request(
     make_parser, http, body_response, status
@@ -108,6 +222,87 @@ async def test_post_preview_survives_optional_comment_request(
         ["Example reply"] if status == 200 else []
     )
     assert result.comment_count == (2 if status == 200 else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catalog_status", [200, 503])
+async def test_comment_stickers_preserve_order_and_fallback(
+    make_parser, http, body_response, downloader, catalog_status
+):
+    url = "https://www.miyoushe.com/ys/article/58855369"
+    first = "_(芙宁娜-好无聊)"
+    second = "_(玛拉妮-观察)"
+    unknown = "_(未知表情)"
+    first_icon = "https://bbs-static.miyoushe.com/furina.png"
+    second_icon = "https://bbs-static.miyoushe.com/mualani.png"
+    post = {"post_id": "58855369", "content": "Post"}
+    parent = {
+        "reply": {
+            "struct_content": json.dumps([{"insert": f"Before{first}{unknown}"}])
+        },
+        "user": {},
+        "stat": {},
+        "sub_replies": [
+            {
+                "reply": {
+                    "struct_content": json.dumps([{"insert": f"{second}{first}After"}])
+                },
+                "user": {},
+                "stat": {},
+            }
+        ],
+    }
+    catalog = {
+        "retcode": 0,
+        "data": {
+            "list": [
+                {"list": [{"name": first[2:-1], "icon": first_icon}]},
+                {"list": [{"name": second[2:-1], "icon": second_icon}]},
+            ]
+        },
+    }
+    http.get.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": {"post": {"post": post}}}))
+    ]
+    catalog_response = body_response(json.dumps(catalog))
+    catalog_response.status = catalog_status
+    http.request.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": {"list": [parent]}})),
+        catalog_response,
+    ]
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
+        url, AsyncMock()
+    )
+    parser = make_parser(MiyousheParser)
+    parser.cfg.rules.max_comments = 1
+
+    result = await parser.parse(*parser.search_url(url))
+
+    (comment,) = result.comments
+    (reply,) = comment.replies
+    assert comment.text == f"Before{first}{unknown}"
+    assert reply.text == f"{second}{first}After"
+    if catalog_status != 200:
+        assert not comment.body and not reply.body
+        downloader.download.assert_not_called()
+        return
+
+    before, first_sticker, unknown_text = comment.body
+    assert isinstance(before, TextContent) and before.text == "Before"
+    assert (
+        isinstance(first_sticker, StickerContent) and first_sticker.layout == "inline"
+    )
+    assert first_sticker.source.url == first_icon
+    assert isinstance(unknown_text, TextContent) and unknown_text.text == unknown
+    second_sticker, repeated, after = reply.body
+    assert (
+        isinstance(second_sticker, StickerContent)
+        and second_sticker.source.url == second_icon
+    )
+    assert (
+        isinstance(repeated, StickerContent) and repeated.source is first_sticker.source
+    )
+    assert isinstance(after, TextContent) and after.text == "After"
 
 
 @pytest.mark.asyncio

@@ -122,9 +122,11 @@ Discourse 主题首帖和随主题返回的跟帖。部分内容会报告登录�
 
 ## 米游社
 
-公开图文帖、视频帖、移动分享页及原神千星奇域关卡。
+公开图文帖、视频帖、移动分享页及原神千星奇域关卡。图文帖按原文顺序展示文字和图片，省略图片遮罩上的“超链图片”提示。评论和楼中楼的文字表情通过米游社公开表情目录还原为行内图片，识别或加载失败时显示原文。
 
-实现见 [miyoushe.py](core/parsers/miyoushe.py)。测试见 [解析](tests/parsers/test_miyoushe.py)。
+通过网页 `/post/wapi/searchPosts` 接口免登录搜索各分区的公开帖子，按平台顺序展示结果。使用 `米游社找片 <关键词>` 或在插件 WebUI 选择米游社，选中候选后即可预览帖子。
+
+实现见 [miyoushe.py](core/parsers/miyoushe.py)。测试见 [解析与搜索](tests/parsers/test_miyoushe.py)。
 
 ## 微视
 
