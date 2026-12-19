@@ -10,10 +10,14 @@ from astrbot.core.utils.session_waiter import USER_SESSIONS, SessionFilter
 class SearchSelectionFilter(SessionFilter):
     """Route replies to the sender and conversation that requested a search."""
 
-    def __init__(self, event: AstrMessageEvent, selection_id: str):
+    def __init__(
+        self, event: AstrMessageEvent, selection_id: str, search_handler_name: str
+    ):
+        self.request_event = event
         self.session_id = event.unified_msg_origin
         self.sender_id = event.get_sender_id()
         self.selection_id = selection_id
+        self.search_handler_name = search_handler_name
         self.active = True
 
     def filter(self, event: AstrMessageEvent) -> str:
@@ -21,6 +25,12 @@ class SearchSelectionFilter(SessionFilter):
             self.active
             and event.unified_msg_origin == self.session_id
             and event.get_sender_id() == self.sender_id
+            # The waiter uses the original command event to register its session key.
+            and (
+                event is self.request_event
+                or self.search_handler_name
+                not in event.get_extra("handlers_parsed_params", {})
+            )
         ):
             return f"parser-search:{self.session_id}:{self.selection_id}"
         return f"parser-search-inactive:{self.selection_id}"
@@ -42,11 +52,14 @@ class SearchSelectionManager:
     def _key(event: AstrMessageEvent) -> str:
         return f"{event.unified_msg_origin}:{event.get_sender_id()}"
 
-    async def begin(self, event: AstrMessageEvent) -> tuple[str, SearchSelectionFilter]:
+    async def begin(
+        self, event: AstrMessageEvent, search_handler_name: str
+    ) -> tuple[str, SearchSelectionFilter]:
         """Start a selection and invalidate any older menu from this sender.
 
         Args:
             event: The new search request.
+            search_handler_name: The registered search handler's full name.
 
         Returns:
             The selection ID and its reply filter.
@@ -54,7 +67,9 @@ class SearchSelectionManager:
         key = self._key(event)
         previous = self._selections.get(key)
         selection_id = uuid.uuid4().hex
-        selection_filter = SearchSelectionFilter(event, selection_id)
+        selection_filter = SearchSelectionFilter(
+            event, selection_id, search_handler_name
+        )
         self._selections[key] = {
             "id": selection_id,
             "filter": selection_filter,

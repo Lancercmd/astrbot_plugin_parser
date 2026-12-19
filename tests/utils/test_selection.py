@@ -11,10 +11,12 @@ def test_search_selection_filter_is_limited_to_requesting_sender():
     selection_filter = SearchSelectionFilter(
         Mock(unified_msg_origin="session", get_sender_id=Mock(return_value="sender")),
         "selection",
+        "search_handler",
     )
     matching_event = Mock(
         unified_msg_origin="session",
         get_sender_id=Mock(return_value="sender"),
+        get_extra=Mock(return_value={}),
     )
     other_sender = Mock(
         unified_msg_origin="session",

@@ -705,9 +705,11 @@ async def test_new_search_selection_replaces_previous_sender_selection(
     sender.search_selections._recall_candidates = recall
     event = Mock(unified_msg_origin="session", get_sender_id=Mock(return_value="user"))
 
-    first_id, first_filter = await sender.search_selections.begin(event)
+    first_id, first_filter = await sender.search_selections.begin(
+        event, "search_handler"
+    )
     sender.search_selections.set_message(event, first_id, "message-1")
-    second_id, _ = await sender.search_selections.begin(event)
+    second_id, _ = await sender.search_selections.begin(event, "search_handler")
 
     assert not first_filter.active
     assert not sender.search_selections.is_current(event, first_id)

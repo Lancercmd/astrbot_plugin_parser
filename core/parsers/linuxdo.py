@@ -30,7 +30,7 @@ _MEDIA_DOMAINS = ("linux.do", "ldstatic.com")
 class LinuxDoParser(BaseParser):
     """Read the first post of a Linux DO topic through its Discourse JSON endpoint."""
 
-    platform: ClassVar[Platform] = Platform("linuxdo", "Linux DO")
+    platform: ClassVar[Platform] = Platform("linuxdo", "LinuxDO")
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)

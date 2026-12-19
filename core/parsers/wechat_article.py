@@ -31,7 +31,7 @@ from .base import BaseParser, handle
 class WeChatArticleParser(BaseParser):
     """Extract public article text and media in their original order."""
 
-    platform: ClassVar[Platform] = Platform("wechat_article", "微信公众号")
+    platform: ClassVar[Platform] = Platform("wechat_article", "公众号")
     IMAGE_DOMAINS = ("qpic.cn", "qlogo.cn", "mmbiz.qlogo.cn", "weixin.qq.com")
     VIDEO_HOSTS = ("mpvideo.qpic.cn",)
     USER_AGENT = (
@@ -89,7 +89,7 @@ class WeChatArticleParser(BaseParser):
                 if not is_trusted_https_url(destination, domains):
                     raise ContentUnavailableError("网页跳转到不受支持的地址")
                 if urlsplit(destination).path == "/mp/wappoc_appmsgcaptcha":
-                    raise VerificationRequiredError("微信公众号要求在官方页面完成验证")
+                    raise VerificationRequiredError("公众号要求在官方页面完成验证")
                 raise ContentUnavailableError(
                     "公众号文章链接发生跳转，请使用最终文章链接"
                 )
@@ -214,7 +214,7 @@ class WeChatArticleParser(BaseParser):
             try:
                 article_data = json5.loads(data)
             except (ValueError, RecursionError) as exc:
-                raise ContentUnavailableError("微信公众号图片帖数据无效") from exc
+                raise ContentUnavailableError("公众号图片帖数据无效") from exc
             if isinstance(article_data, dict):
                 return article_data
         return None
@@ -241,7 +241,7 @@ class WeChatArticleParser(BaseParser):
         if is_picture_post:
             picture_post = self._article_data(page)
             if picture_post is None:
-                raise ContentUnavailableError("微信公众号图片帖数据不可访问")
+                raise ContentUnavailableError("公众号图片帖数据不可访问")
             contents: list[Content] = []
             pictures = picture_post.get("picture_page_info_list")
             if isinstance(pictures, list):
@@ -266,7 +266,7 @@ class WeChatArticleParser(BaseParser):
                         )
                     )
             if not contents:
-                raise ContentUnavailableError("微信公众号图片帖没有可访问的图片")
+                raise ContentUnavailableError("公众号图片帖没有可访问的图片")
             if isinstance(caption := picture_post.get("content_noencode"), str):
                 if caption := unescape(caption).strip():
                     contents.append(TextContent(caption))
@@ -283,7 +283,7 @@ class WeChatArticleParser(BaseParser):
         else:
             body = page.select_one("#js_content")
             if body is None:
-                raise ContentUnavailableError("微信公众号文章正文不可访问")
+                raise ContentUnavailableError("公众号文章正文不可访问")
             videos = {}
             if body.select_one("iframe[data-mpvid]"):
                 try:
@@ -301,7 +301,7 @@ class WeChatArticleParser(BaseParser):
                             videos[video_id] = variants
             contents = self._article_contents(body, url, videos)
             if not contents:
-                raise ContentUnavailableError("微信公众号文章正文为空")
+                raise ContentUnavailableError("公众号文章正文为空")
             scripts = "\n".join(
                 script.string or "" for script in page.find_all("script")
             )
@@ -346,7 +346,7 @@ class WeChatArticleParser(BaseParser):
                         )
                     break
 
-        title_text = title_text or "微信公众号文章"
+        title_text = title_text or "公众号文章"
         header = title_text
         if timestamp:
             published_at = datetime.fromtimestamp(timestamp, self.cfg.timezone)

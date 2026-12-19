@@ -34,7 +34,7 @@ class ShipinhaoParser(BaseParser):
     """
 
     # 平台信息
-    platform: ClassVar[Platform] = Platform(name="shipinhao", display_name="微信视频号")
+    platform: ClassVar[Platform] = Platform(name="shipinhao", display_name="视频号")
     BASE_URL: ClassVar[str] = "https://channels.weixin.qq.com"
     YUANBAO_BASE_URL: ClassVar[str] = "https://yuanbao.tencent.com"
 
@@ -120,7 +120,7 @@ class ShipinhaoParser(BaseParser):
         raw = self.cfg.get_cookies(self.platform.name)
         if not raw.strip():
             raise LoginRequiredError(
-                "微信视频号解析需要配置「腾讯元宝」Cookie：\n"
+                "视频号解析需要配置「腾讯元宝」Cookie：\n"
                 "登录 yuanbao.tencent.com 后复制 Cookie 填入插件配置的视频号解析器中。"
             )
 

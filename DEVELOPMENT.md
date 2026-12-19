@@ -71,6 +71,8 @@ astrbot_plugin_parser/
 
 搜索无需新增平台级全局开关。仅启用并实现搜索接口的平台会被列出；平台专属的 Cookie 或结果数量设置按需放入对应解析器配置。新增搜索逻辑时，在 `tests/parsers/` 添加离线响应归一化、解析器委托和失败响应用例，并更新 README 与变更日志。
 
+给平台添加搜索能力时，在 `main.py` 的 `SEARCH_COMMANDS` 字典中以命令名为键、平台标识为值登记聊天命令。插件自动生成全小写别名。
+
 封面需要经服务端提供时，设置 `SearchResult.thumbnail_via_server`。WebUI 先收到候选列表，再用进入视口的候选所附带的 `thumbnail_id` 请求 `/search/thumbnail`。封面使用解析器的 `search_thumbnail()` 和共享媒体队列，预览地址沿用文件令牌接口。
 
 ## 实况照片

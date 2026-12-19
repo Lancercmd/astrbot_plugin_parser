@@ -519,7 +519,7 @@
                 }
             },
             "shipinhao": {
-                "name": "微信视频号",
+                "name": "视频号",
                 "items": {
                     "enable": {
                         "description": "启用",
@@ -540,7 +540,7 @@
                 }
             },
             "wechat_article": {
-                "name": "微信公众号",
+                "name": "公众号",
                 "items": {
                     "enable": {
                         "description": "启用",
@@ -554,7 +554,7 @@
                     },
                     "show_cover": {
                         "description": "发送文章封面",
-                        "hint": "发送微信公众号文章的封面图。正文里的配图按原文顺序发送。",
+                        "hint": "发送公众号文章的封面图。正文里的配图按原文顺序发送。",
                         "type": "bool",
                         "default": true
                     },
