@@ -1,8 +1,11 @@
 """CPP 无差别同人站（allcpp.cn）展品解析器"""
 
 import json
+from asyncio import gather
+from datetime import datetime
 from html import unescape
-from re import DOTALL, Match, findall, search, sub
+from itertools import zip_longest
+from re import DOTALL, Match, findall, fullmatch, search, sub
 from typing import Any, ClassVar
 from urllib.parse import urljoin, urlsplit
 
@@ -11,8 +14,18 @@ from aiohttp import ClientError
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
 from ..downloaders import AiohttpDownloader
-from ..models import Author, Content, ImageContent, Platform, TextContent
+from ..models import (
+    Author,
+    Comment,
+    Content,
+    ImageContent,
+    Platform,
+    SearchResult,
+    TextContent,
+)
+from ..utils.comments import parse_comment_count
 from ..utils.cookie import CookieJar
+from ..utils.url import is_trusted_https_url
 from .base import BaseParser, ParseException, handle
 
 # 图片 CDN，与页面 `getLookWebPicUrl()` 对应
@@ -32,6 +45,8 @@ class AllcppParser(BaseParser):
 
     platform: ClassVar[Platform] = Platform(name="allcpp", display_name="CPP")
     BASE_URL: ClassVar[str] = "https://www.allcpp.cn"
+    WORKS_URL: ClassVar[str] = "https://works.allcpp.cn"
+    IMAGE_DOMAINS = ("allcpp.cn",)
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
@@ -55,6 +70,139 @@ class AllcppParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Search public exhibits and works without login credentials.
+
+        Args:
+            keyword: Search terms to send to CPP.
+            page: One-based page of the merged results.
+            count: Maximum number of candidates to return.
+
+        Returns:
+            Exhibits and works interleaved in their respective result order.
+
+        Raises:
+            ParseException: Neither search endpoint returned a usable response.
+        """
+        keyword = keyword.strip()
+        if not keyword or count < 1:
+            return []
+
+        start = (max(1, page) - 1) * count
+        stop = start + count
+        exhibits, works = await gather(
+            self._search_source("d", keyword, stop),
+            self._search_source("w", keyword, stop),
+        )
+        if exhibits is None and works is None:
+            raise ParseException("CPP 搜索暂不可用")
+        combined = [
+            item
+            for pair in zip_longest(exhibits or (), works or ())
+            for item in pair
+            if item is not None
+        ]
+        return combined[start:stop]
+
+    async def _search_source(
+        self, kind: str, keyword: str, limit: int
+    ) -> list[SearchResult] | None:
+        # Both endpoints accept pages of up to 40 items.
+        size = min(limit, 40)
+        is_exhibit = kind == "d"
+        if is_exhibit:
+            url = f"{self.BASE_URL}/api/doujinshi/getDoujinshiList.do"
+            page_key = "pageindex"
+            params = {
+                "eventid": 0,
+                "ideaStatus": -1,
+                "ideaType": 0,
+                "orderbyid": 0,
+                "pagesize": size,
+                "searchstring": keyword,
+                "sellstatus": 0,
+                "typeid": -1,
+            }
+        else:
+            url = f"{self.WORKS_URL}/search/works/getList"
+            page_key = "index"
+            params = {"size": size, "search": keyword, "order": 1}
+
+        results: dict[str, SearchResult] = {}
+        page = 1
+        while len(results) < limit:
+            payload = await self._fetch_public_json(url, {**params, page_key: page})
+            if is_exhibit:
+                if isinstance(payload, dict) and payload.get("isSuccess") is True:
+                    payload = self._as_dict(payload.get("result")).get("list")
+                else:
+                    payload = None
+            if not isinstance(payload, list):
+                return list(results.values()) if page > 1 else None
+            previous = len(results)
+            for row in payload:
+                if isinstance(row, dict) and (item := self._search_item(kind, row)):
+                    results.setdefault(item.item_id, item)
+            if len(payload) < size or len(results) == previous:
+                break
+            page += 1
+        return list(results.values())[:limit]
+
+    def _search_item(self, kind: str, row: dict[str, Any]) -> SearchResult | None:
+        if kind == "d":
+            item_id = str(row.get("doujinshiId", ""))
+            title = row.get("doujinshiName")
+            author = row.get("nickname")
+            cover = row.get("coverPicUrl")
+            label = "展品"
+        else:
+            item_id = str(row.get("id", ""))
+            title = row.get("name")
+            author = self._as_dict(row.get("user")).get("nickname")
+            pics = row.get("pics")
+            first_pic = (
+                self._as_dict(pics[0]) if isinstance(pics, list) and pics else {}
+            )
+            cover = self._as_dict(first_pic.get("pic")).get("picUrl")
+            label = "图文"
+        if not fullmatch(r"[1-9][0-9]*", item_id):
+            return None
+        thumbnail = self._build_pic_url(cover) if isinstance(cover, str) else None
+        if thumbnail and not is_trusted_https_url(thumbnail, self.IMAGE_DOMAINS):
+            thumbnail = None
+        return SearchResult(
+            platform=self.platform.name,
+            item_id=f"{kind}:{item_id}",
+            title=(self._clean_text(title) if isinstance(title, str) else "")
+            or f"{label} {item_id}",
+            url=f"{self.BASE_URL}/{kind}/{item_id}.do",
+            subtitle=label,
+            author=author if isinstance(author, str) else "",
+            thumbnail=thumbnail or "",
+            thumbnail_via_server=bool(thumbnail),
+        )
+
+    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
+        """Create a deferred download for a CPP search cover.
+
+        Args:
+            result: Search candidate whose cover should be loaded.
+
+        Returns:
+            The cover image when it is hosted on CPP.
+        """
+        if not is_trusted_https_url(result.thumbnail, self.IMAGE_DOMAINS):
+            return None
+        return ImageContent(
+            self.downloader.download(
+                result.thumbnail,
+                default_suffix=".jpg",
+                headers=self._image_headers(result.url),
+            )
+        )
 
     # https://icp.red/WmBvrs8XK （短链，重定向到 allcpp 展品页）
     @handle("icp.red", r"icp\.red/(?P<short_code>[A-Za-z0-9]+)")
@@ -172,13 +320,102 @@ class AllcppParser(BaseParser):
             contents.append(TextContent(text))
         contents.extend(image_contents)
 
+        limit = self.cfg.rules.max_comments or 0
+        comments = await self._fetch_work_comments(wid, limit) if limit > 0 else []
         return self.result(
             title=title,
             text=text or "",
             author=author,
             contents=contents,
             url=page_url,
+            comments=comments,
         )
+
+    async def _fetch_work_comments(self, wid: str, limit: int) -> list[Comment]:
+        url = f"{self.WORKS_URL}/rest/works/v2/{wid}/discuss"
+        rows = await self._fetch_public_json(url, {"size": limit})
+        if not isinstance(rows, list):
+            return []
+
+        image_headers = self._image_headers(f"{self.BASE_URL}/w/{wid}.do")
+        comments = []
+        for row in rows[:limit]:
+            if not isinstance(row, dict):
+                continue
+            previews = row.get("previewReplies")
+            replies = previews if isinstance(previews, list) else []
+            reply_count = parse_comment_count(row.get("replyCount"))
+            reply_limit = min(reply_count or 0, 5)
+            floor_id = str(row.get("id", ""))
+            if len(replies) < reply_limit and fullmatch(r"[1-9][0-9]*", floor_id):
+                fetched = await self._fetch_public_json(
+                    f"{url}/{floor_id}/replies", {"size": reply_limit}
+                )
+                if isinstance(fetched, list) and len(fetched) > len(replies):
+                    replies = fetched
+            comment = self._read_comment(
+                row,
+                image_headers,
+                replies=tuple(
+                    reply
+                    for reply_row in replies[:5]
+                    if (reply := self._read_comment(reply_row, image_headers))
+                    is not None
+                ),
+            )
+            if comment is not None:
+                comments.append(comment)
+        return comments
+
+    def _read_comment(
+        self,
+        row: object,
+        headers: dict[str, str],
+        *,
+        replies: tuple[Comment, ...] = (),
+    ) -> Comment | None:
+        if not isinstance(row, dict) or not isinstance(text := row.get("content"), str):
+            return None
+        if not text.strip():
+            return None
+        user = self._as_dict(row.get("user"))
+        face = self._as_dict(user.get("face")).get("picUrl")
+        avatar = self._build_face_url(face) if isinstance(face, str) else None
+        reply_user = self._as_dict(row.get("replyUser")).get("nickname")
+        if row.get("replyToDiscussId") == row.get("replyDiscussId"):
+            reply_user = None
+        timestamp = None
+        if isinstance(created_at := row.get("createTime"), str):
+            try:
+                date = datetime.fromisoformat(created_at)
+                if date.tzinfo is not None:
+                    timestamp = int(date.timestamp())
+            except (ValueError, OverflowError, OSError):
+                pass
+        return Comment(
+            author=str(user.get("nickname") or row.get("userId") or ""),
+            text=text.strip(),
+            timestamp=timestamp,
+            avatar=self.downloader.download(
+                avatar, default_suffix=".jpg", headers=headers
+            )
+            if avatar and is_trusted_https_url(avatar, self.IMAGE_DOMAINS)
+            else None,
+            replies=replies,
+            reply_count=parse_comment_count(row.get("replyCount")),
+            reply_to=reply_user if isinstance(reply_user, str) else "",
+        )
+
+    async def _fetch_public_json(self, url: str, params: dict[str, int | str]) -> Any:
+        try:
+            async with self.session.get(
+                url, params=params, headers=self.headers, allow_redirects=False
+            ) as response:
+                if response.status == 200:
+                    return await response.json()
+        except (ClientError, TimeoutError, ValueError, RecursionError):
+            pass
+        return None
 
     async def _fetch_page(self, url: str) -> str:
         """拉取展品详情页 HTML"""
@@ -211,7 +448,7 @@ class AllcppParser(BaseParser):
 
     async def _fetch_work(self, wid: str) -> dict[str, Any]:
         """拉取图文（后花园文章）详情，接口在 works.allcpp.cn 子域"""
-        url = f"https://works.allcpp.cn/rest/works/{wid}"
+        url = f"{self.WORKS_URL}/rest/works/{wid}"
         try:
             async with self.session.get(url, headers=self.headers) as resp:
                 if resp.status >= 400:

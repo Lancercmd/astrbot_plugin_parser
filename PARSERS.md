@@ -150,7 +150,9 @@ WebUI 通过头条移动网页的公开表情目录将 `[捂脸]` 等评论标�
 
 展品和作品页，支持 `icp.red` 短链。试阅接口拒绝访问时回退到展品封面，未登录时仅返回公开可用内容。
 
-实现见 [allcpp.py](core/parsers/allcpp.py)。测试见 [解析](tests/parsers/test_allcpp.py)。
+支持免登录搜索公开展品和后花园图文，两类候选交替展示。公开图文可预览一级评论及每层最多五条回复，一级评论数量沿用全局「评论展示数量」设置。
+
+实现见 [allcpp.py](core/parsers/allcpp.py)。测试见 [解析与搜索](tests/parsers/test_allcpp.py)。
 
 ## Pixiv
 
