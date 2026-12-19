@@ -104,9 +104,11 @@ Discourse 主题首帖和随主题返回的跟帖。部分内容会报告登录�
 
 ## 虎扑
 
-支持桌面、移动端和分享链接，从页面数据读取主帖。启用评论预览后，通过移动端接口补取首批回帖，并按评论数量配置截取。
+支持桌面、移动端和分享链接，从页面数据读取主帖。启用评论预览后，通过移动端接口补取首批回帖，并按评论数量配置截取。聊天发送遵循插件的「渲染信息卡」设置。
 
-实现见 [hupu.py](core/parsers/hupu.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+通过移动网页的 `/api/v2/search2` 接口免登录搜索公开帖子。使用 `虎扑找片 <关键词>` 或在插件 WebUI 选择虎扑，选中候选后可预览主帖。
+
+实现见 [hupu.py](core/parsers/hupu.py)。测试见 [主帖解析](tests/parsers/test_migrated_platforms.py)和[搜索](tests/parsers/test_hupu_search.py)。
 
 ## 博客园
 

@@ -2,11 +2,12 @@
 
 import base64
 import json
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
+from astrbot.core.message.components import Image, Plain
 from data.plugins.astrbot_plugin_parser.core.exception import (
     ContentUnavailableError,
     ParseException,
@@ -36,6 +37,7 @@ from data.plugins.astrbot_plugin_parser.core.parsers import (
     V2EXParser,
     WeChatArticleParser,
 )
+from data.plugins.astrbot_plugin_parser.core.sender import MessageSender
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.core.utils.share import extract_qqchannel_card
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
@@ -108,6 +110,37 @@ async def test_mobile_hupu_uses_public_main_post(make_parser, http, body_respons
     assert result.text == "Main post"
     assert len(result.video_contents) == 1
     assert len(download_calls(parser.downloader, ".mp4")) == 1
+
+
+@pytest.mark.asyncio
+async def test_hupu_text_post_sends_preview_card(
+    make_parser, http, body_response, plugin_dir
+):
+    parser = make_parser(HupuParser)
+    config = parser.cfg
+    config.send.render_card = True
+    config.font_path = plugin_dir / "resources" / "HYSongYunLangHeiW-1.ttf"
+    config.video_button_path = plugin_dir / "resources" / "media_button.png"
+    config.logo_dir = plugin_dir / "views" / "parser" / "logos"
+    thread = {"tid": 644733506, "title": "Thread", "content": "<p>Main post</p>"}
+    state = json.dumps({"props": {"pageProps": {"detail": {"thread": thread}}}})
+    http.get.side_effect = [
+        body_response(f'<script id="__NEXT_DATA__">{state}</script>')
+    ]
+    result = await parser.parse(
+        *parser.search_url("https://bbs.hupu.com/644733506.html")
+    )
+    sender = MessageSender(config, ParserService(config))
+    sender.renderer.load_resources()
+    event = Mock(send=AsyncMock(), chain_result=lambda segments: segments)
+
+    assert await sender.send_parse_result(event, result)
+
+    (delivery,) = event.send.await_args_list
+    card, title, body = delivery.args[0]
+    assert isinstance(card, Image)
+    assert isinstance(title, Plain) and title.text == "Thread"
+    assert isinstance(body, Plain) and body.text == "Main post"
 
 
 @pytest.mark.asyncio

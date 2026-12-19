@@ -1,4 +1,4 @@
-"""Parse the main post of a public Hupu thread."""
+"""Search and parse public Hupu threads."""
 
 import json
 from hashlib import md5
@@ -15,8 +15,10 @@ from ..exception import ContentUnavailableError
 from ..models import (
     Author,
     Comment,
+    ImageContent,
     ParseResult,
     Platform,
+    SearchResult,
     SendGroup,
     TextContent,
     VideoContent,
@@ -30,7 +32,7 @@ from ..utils.comments import (
 )
 from ..utils.media_files import generate_file_name
 from ..utils.url import is_trusted_https_url
-from ..utils.webpage import MOBILE_PAGE_HEADERS, fetch_public_page
+from ..utils.webpage import MOBILE_PAGE_HEADERS, fetch_public_page, read_page_body
 from .base import BaseParser, handle
 
 
@@ -38,6 +40,7 @@ class HupuParser(BaseParser):
     """Read the main post from the public thread page state."""
 
     platform: ClassVar[Platform] = Platform("hupu", "虎扑")
+    SEARCH_URL = "https://m.hupu.com/api/v2/search2"
     THREAD_ID = r"(?P<id>[1-9]\d{0,19})(?:_\d+)?(?:\.html)?"
     MEDIA_DOMAINS = ("hupu.com", "hoopchina.com.cn")
 
@@ -46,6 +49,112 @@ class HupuParser(BaseParser):
         self.downloader = AiohttpDownloader(config, proxy=self.proxy)
         self._resources.push_async_callback(self.downloader.close)
         self.ytdlp = YtDlpDownloader(config, proxy=self.proxy)
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Search public Hupu threads through the mobile website.
+
+        Args:
+            keyword: Text to search for.
+            page: One-based page from the upstream search.
+            count: Maximum number of candidates to return from the page.
+
+        Returns:
+            Public thread candidates in the order returned by Hupu.
+
+        Raises:
+            ContentUnavailableError: The search response failed or was invalid.
+        """
+        keyword = keyword.strip()
+        if not keyword or count <= 0:
+            return []
+        async with self.session.get(
+            self.SEARCH_URL,
+            params={
+                "keyword": keyword,
+                "puid": 0,
+                "type": "posts",
+                "topicId": 0,
+                "page": max(page, 1),
+            },
+            headers=MOBILE_PAGE_HEADERS,
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                raise ContentUnavailableError("虎扑搜索暂不可用")
+            try:
+                payload = json.loads(await read_page_body(response))
+            except (ValueError, RecursionError) as exc:
+                raise ContentUnavailableError("虎扑搜索数据无效") from exc
+
+        match payload:
+            case {"status": "200" | 200, "data": {"result": None}}:
+                return []
+            case {"status": "200" | 200, "data": {"result": {"data": list(rows)}}}:
+                pass
+            case _:
+                raise ContentUnavailableError("虎扑搜索暂不可用")
+
+        results: dict[str, SearchResult] = {}
+        for row in rows:
+            match row:
+                case {"id": int() | str() as post_id, "title": str(title)}:
+                    post_id = str(post_id)
+                case _:
+                    continue
+            if (
+                post_id in results
+                or not fullmatch(r"[1-9][0-9]{0,19}", post_id)
+                or row.get("display_type", "threads") != "threads"
+            ):
+                continue
+
+            title = (
+                BeautifulSoup(title, "html.parser").get_text()
+                if "<" in title
+                else unescape(title)
+            ).strip()
+            if not title:
+                continue
+
+            author = row.get("username")
+            forum = row.get("forum_name")
+            thumbnail = row.get("picture")
+            if not isinstance(thumbnail, str) or not is_trusted_https_url(
+                thumbnail, self.MEDIA_DOMAINS
+            ):
+                thumbnail = ""
+            results[post_id] = SearchResult(
+                platform=self.platform.name,
+                item_id=post_id,
+                title=title,
+                url=f"https://bbs.hupu.com/{post_id}.html",
+                author=author.strip() if isinstance(author, str) else "",
+                subtitle=forum.strip() if isinstance(forum, str) else "",
+                thumbnail=thumbnail,
+                thumbnail_via_server=bool(thumbnail),
+            )
+            if len(results) == count:
+                break
+        return list(results.values())
+
+    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
+        """Build a deferred download for a Hupu search cover.
+
+        Args:
+            result: Search result whose cover should be loaded.
+
+        Returns:
+            The deferred cover image when available.
+        """
+        if not is_trusted_https_url(result.thumbnail, self.MEDIA_DOMAINS):
+            return None
+        return ImageContent(
+            self.downloader.download(
+                result.thumbnail, default_suffix=".jpg", headers={"Referer": result.url}
+            )
+        )
 
     @handle(
         "hupu.com/",
@@ -228,7 +337,6 @@ class HupuParser(BaseParser):
             send_groups=[
                 SendGroup(
                     contents=[TextContent(title), *contents] if title else contents,
-                    render_card=False,
                 )
             ],
         )
