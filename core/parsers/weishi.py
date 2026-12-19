@@ -10,7 +10,8 @@ from bs4 import BeautifulSoup
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
 from ..exception import ContentUnavailableError
-from ..models import Author, ParseResult, Platform, VideoContent
+from ..models import Author, Comment, ParseResult, Platform, VideoContent
+from ..utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import MOBILE_PAGE_HEADERS, fetch_public_page
 from .base import BaseParser, handle
@@ -23,6 +24,11 @@ class WeishiParser(BaseParser):
     FEED_ID = r"[A-Za-z0-9_-]{1,64}"
     SHARE_PATH = "/ws/app-pages/share/index.html"
     SHARE_FIELDS = r"[^\s#<>\])，。！？]+"
+    AVATAR_HOSTS = ("weishi.qq.com", "qlogo.cn", "qpic.cn")
+    COMMENTS_URL = (
+        "https://api.weishi.qq.com/trpc.weishi.weishi_h5_proxy.weishi_h5_proxy"
+        "/GetFeedCommentList"
+    )
 
     def __init__(self, config: PluginConfig) -> None:
         super().__init__(config)
@@ -100,7 +106,7 @@ class WeishiParser(BaseParser):
         for kind, value, domains in (
             ("video", feed.get("videoUrl"), ("weishi.qq.com",)),
             ("cover", feed.get("videoCover"), ("weishi.qq.com", "qpic.cn")),
-            ("avatar", poster.get("avatar"), ("weishi.qq.com", "qlogo.cn", "qpic.cn")),
+            ("avatar", poster.get("avatar"), self.AVATAR_HOSTS),
         ):
             if not isinstance(value, str):
                 continue
@@ -115,7 +121,7 @@ class WeishiParser(BaseParser):
         canonical = f"https://isee.weishi.qq.com{self.SHARE_PATH}?id={feed_id}"
         headers = MOBILE_PAGE_HEADERS | {"Referer": canonical}
         video = feed.get("video") or {}
-        return self.result(
+        result = self.result(
             url=canonical,
             title=title,
             author=Author(
@@ -129,6 +135,7 @@ class WeishiParser(BaseParser):
             if poster.get("nick")
             else None,
             timestamp=feed.get("createTime") or None,
+            comment_count=parse_comment_count(feed.get("totalCommentNum")),
             contents=[
                 VideoContent(
                     self.downloader.download(
@@ -145,3 +152,66 @@ class WeishiParser(BaseParser):
                 )
             ],
         )
+        await self._add_comments(result, feed_id, headers)
+        return result
+
+    async def _add_comments(
+        self, result: ParseResult, feed_id: str, headers: dict[str, str]
+    ) -> None:
+        limit = self.cfg.rules.max_comments or 0
+        if limit <= 0 or result.comment_count == 0:
+            return
+
+        payload = await fetch_comment_json(
+            self.session,
+            self.COMMENTS_URL,
+            method="POST",
+            headers={
+                **headers,
+                "Accept": "application/json",
+                "Origin": "https://isee.weishi.qq.com",
+            },
+            json={
+                "req_header": {},
+                "req_body": {"feed_id": feed_id, "attach_info": ""},
+            },
+        )
+        match payload:
+            case {"rsp_header": {"ret": 0}, "rsp_body": dict(body)}:
+                pass
+            case _:
+                return
+
+        total = parse_comment_count(body.get("total_comment_num"))
+        if total is not None:
+            result.comment_count = total
+        rows = body.get("comments")
+        if not isinstance(rows, list):
+            return
+
+        for row in rows:
+            match row:
+                case {"wording": str(text)} if text := text.strip():
+                    pass
+                case _:
+                    continue
+            poster = row.get("poster")
+            poster = poster if isinstance(poster, dict) else {}
+            name = poster.get("nick")
+            avatar = comment_media_url(poster.get("avatar"), self.AVATAR_HOSTS)
+            result.comments.append(
+                Comment(
+                    author=name if isinstance(name, str) else "",
+                    text=text,
+                    timestamp=parse_comment_count(row.get("createtime")),
+                    like_count=parse_comment_count(row.get("dingNum")),
+                    reply_count=parse_comment_count(row.get("replyNum")),
+                    avatar=self.downloader.download(
+                        avatar, default_suffix=".jpg", headers=headers
+                    )
+                    if avatar
+                    else None,
+                )
+            )
+            if len(result.comments) >= limit:
+                break

@@ -53,6 +53,65 @@ async def test_share_loads_the_requested_video(
     assert download_calls(downloader, ".mp4")[-1].args == (f"https://{video}",)
     assert download_calls(downloader, ".jpg")[-1].args == (f"https://{cover}",)
     assert http.get.call_args.args == (SHARE_PAGE,)
+    http.request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "comments_available", [True, False], ids=["comments", "api-error"]
+)
+async def test_share_loads_optional_public_comments(
+    make_parser, http, body_response, downloader, comments_available
+):
+    parser = make_parser(WeishiParser)
+    parser.cfg.rules.max_comments = 1
+    feed = {
+        "id": FEED_ID,
+        "feedDesc": "Example video",
+        "videoUrl": "https://v.weishi.qq.com/video.mp4",
+        "totalCommentNum": 2,
+    }
+    state = json.dumps({"feedsList": [feed]})
+    http.get.side_effect = [
+        body_response(f"<script>window.Vise.initState = {state}</script>")
+    ]
+    rows = [
+        {"wording": " "},
+        {
+            "wording": " First comment ",
+            "poster": {"nick": "Reader", "avatar": "http://q.qlogo.cn/avatar"},
+            "createtime": 1760000000,
+            "dingNum": 9,
+            "replyNum": 1,
+        },
+        {"wording": "Next comment"},
+    ]
+    payload = {
+        "rsp_header": {"ret": 0 if comments_available else 100},
+        "rsp_body": {"total_comment_num": 3, "comments": rows},
+    }
+    http.request.side_effect = [body_response(json.dumps(payload))]
+
+    result = await parser.parse(*parser.search_url(SHARE_PAGE))
+
+    assert result.title == "Example video"
+    assert result.video_contents
+    if comments_available:
+        (comment,) = result.comments
+        assert (comment.author, comment.text) == ("Reader", "First comment")
+        assert (comment.timestamp, comment.like_count, comment.reply_count) == (
+            1760000000,
+            9,
+            1,
+        )
+        assert comment.avatar
+        assert download_calls(downloader, ".jpg")[-1].args == (
+            "https://q.qlogo.cn/avatar",
+        )
+        assert result.comment_count == 3
+    else:
+        assert not result.comments
+        assert result.comment_count == 2
 
 
 @pytest.mark.asyncio
