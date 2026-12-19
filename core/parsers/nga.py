@@ -3,7 +3,10 @@ import json
 import random
 import re
 import time
-from typing import ClassVar
+from functools import partial
+from html import unescape
+from pathlib import Path
+from typing import Any, ClassVar
 
 from aiohttp import ClientError
 from bs4 import BeautifulSoup, Tag
@@ -12,8 +15,16 @@ from yarl import URL
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
 from ..downloaders import AiohttpDownloader
-from ..exception import LoginRequiredError, ParseException
-from ..models import Author, ImageContent
+from ..exception import ContentUnavailableError, LoginRequiredError, ParseException
+from ..models import (
+    Author,
+    Comment,
+    ImageContent,
+    MediaSource,
+    ParseResult,
+    SearchResult,
+)
+from ..utils.comments import comment_media_url, parse_comment_count
 from ..utils.cookie import CookieJar
 from .base import BaseParser, Platform, handle
 
@@ -24,6 +35,9 @@ class NGAParser(BaseParser):
     platform: ClassVar[Platform] = Platform(name="nga", display_name="NGA")
     BASE_URL: ClassVar[str] = "https://bbs.nga.cn"
     ATTACHMENTS_URL: ClassVar[str] = "https://img.nga.cn/attachments"
+    AVATAR_HOSTS: ClassVar[tuple[str, ...]] = ("img.nga.cn", "img4.nga.cn")
+    DEFAULT_SEARCH_FID: ClassVar[str] = "7"
+    SEARCH_BOARD_PAGES: ClassVar[int] = 3
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
@@ -46,80 +60,149 @@ class NGAParser(BaseParser):
             config, headers={"Referer": f"{self.BASE_URL}/"}, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self.avatar_downloader = AiohttpDownloader(
+            config,
+            headers={"Referer": f"{self.BASE_URL}/"},
+            proxy=self.proxy,
+            trusted_hosts=self.AVATAR_HOSTS,
+        )
+        self._resources.push_async_callback(self.avatar_downloader.close)
 
     @classmethod
     def nga_url(cls, tid: str | int) -> str:
+        """Build the canonical URL for a thread."""
         return f"{cls.BASE_URL}/read.php?tid={tid}"
 
-    # ("ngabbs.com", r"https?://ngabbs\.com/read\.php\?tid=(?P<tid>\d+)(?:[&#A-Za-z\d=_-]+)?"),
-    # ("nga.178.com", r"https?://nga\.178\.com/read\.php\?tid=(?P<tid>\d+)(?:[&#A-Za-z\d=_-]+)?"),
-    # ("bbs.nga.cn", r"https?://bbs\.nga\.cn/read\.php\?tid=(?P<tid>\d+)(?:[&#A-Za-z\d=_-]+)?"),
+    async def _fetch_page(self, url: URL) -> str:
+        try:
+            for attempt in range(2):
+                async with self.session.get(
+                    str(url), headers=self.headers, allow_redirects=True
+                ) as response:
+                    status = response.status
+                    text = await response.text(encoding="gb18030", errors="replace")
+                if status == 200:
+                    return text
+                if status != 403:
+                    raise ParseException(f"NGA returned HTTP {status}")
+                if attempt == 0 and (
+                    cookie := re.search(
+                        r"document\.cookie\s*=\s*['\"]guestJs=([^;'\"]+)", text
+                    )
+                ):
+                    self.session.cookie_jar.update_cookies(
+                        {"guestJs": cookie.group(1)}, response_url=url
+                    )
+                    await asyncio.sleep(0.3)
+                    url = url.update_query(rand=random.randint(0, 999))
+                    continue
+                break
+        except (ClientError, TimeoutError) as exc:
+            raise ParseException(f"NGA request failed: {exc}") from exc
+        raise LoginRequiredError("NGA denied access to this page")
+
+    async def _fetch_data(self, url: URL) -> dict[str, Any]:
+        try:
+            payload = json.loads(await self._fetch_page(url), strict=False)
+        except (ValueError, RecursionError) as exc:
+            raise ParseException("NGA returned invalid JSON") from exc
+        if not isinstance(payload, dict) or payload.get("error"):
+            raise ParseException("NGA did not return forum data")
+        data = payload.get("data")
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _rows(value: Any) -> list[dict[str, Any]]:
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, list):
+            return [row for row in value if isinstance(row, dict)]
+        return []
+
+    async def search(
+        self, keyword: str, *, page: int = 1, count: int = 10
+    ) -> list[SearchResult]:
+        """Find matching titles in the first pages of a board.
+
+        Args:
+            keyword: Search phrase, optionally prefixed by a board as fid:<id>.
+            page: One-based page of matching results.
+            count: Maximum number of results to return.
+
+        Returns:
+            Matching thread links in board order.
+        """
+        keyword = keyword.strip()
+        fid = self.DEFAULT_SEARCH_FID
+        if keyword.casefold().startswith("fid:"):
+            parts = keyword.split(maxsplit=1)
+            fid = parts[0][4:]
+            if len(parts) != 2 or not re.fullmatch(r"-?[0-9]+", fid):
+                return []
+            keyword = parts[1]
+        if not keyword or page < 1 or count < 1:
+            return []
+
+        board = URL(f"{self.BASE_URL}/thread.php").with_query(fid=fid)
+        if (
+            not self.cookiejar.cookies_str
+            and "guestJs" not in self.session.cookie_jar.filter_cookies(board)
+        ):
+            await self._fetch_page(board)
+
+        keyword = keyword.casefold()
+        offset = (page - 1) * count
+        seen = set()
+        results = []
+        for board_page in range(1, self.SEARCH_BOARD_PAGES + 1):
+            try:
+                data = await self._fetch_data(
+                    board.update_query(page=board_page, __output=8)
+                )
+            except ParseException:
+                if board_page == 1:
+                    raise
+                break
+            rows = self._rows(data.get("__T"))
+            if not rows:
+                break
+            for row in rows:
+                tid = str(row.get("tid") or "")
+                title = unescape(str(row.get("subject") or "")).strip()
+                if not tid.isascii() or not tid.isdecimal() or tid in seen:
+                    continue
+                if keyword not in title.casefold():
+                    continue
+                seen.add(tid)
+                results.append(
+                    SearchResult(
+                        platform=self.platform.name,
+                        item_id=tid,
+                        title=title,
+                        url=self.nga_url(tid),
+                        author=unescape(str(row.get("author") or "")),
+                    )
+                )
+                if len(results) == offset + count:
+                    return results[offset:]
+        return results[offset:]
+
     @handle("ngabbs.com", r"tid=(?P<tid>\d+)")
     @handle("nga.178.com", r"tid=(?P<tid>\d+)")
     @handle("bbs.nga.cn", r"tid=(?P<tid>\d+)")
-    async def _parse(self, searched: re.Match[str]):
-        # 从匹配对象中获取原始URL
+    async def _parse(self, searched: re.Match[str]) -> ParseResult:
         tid = searched.group("tid")
         url = self.nga_url(tid)
-        html = None
-        async with self.session.get(
-            url, headers=self.headers, allow_redirects=True
-        ) as resp:
-            try:
-                # 第一次请求可能返回403，但包含设置cookie的JavaScript
-                html = await resp.text(errors="replace")
-
-                # 如果返回403且包含guestJs cookie设置，提取cookie并重试
-                if resp.status == 403 and "guestJs" in html:
-                    # 从JavaScript中提取guestJs cookie值
-                    cookie_match = re.search(
-                        r"document\.cookie\s*=\s*['\"]guestJs=([^;'\"]+)",
-                        html,
-                    )
-                    if cookie_match:
-                        guest_js = cookie_match.group(1)
-                        # 保存 guestJs 及 session 维持的会话 cookie
-                        self.session.cookie_jar.update_cookies(
-                            {"guestJs": guest_js, "lastpath": "0"},
-                            response_url=URL(url),
-                        )
-                        # 等待一小段时间（模拟JavaScript的setTimeout）
-                        await asyncio.sleep(0.3)
-
-                        # 添加随机参数避免缓存（模拟JavaScript的行为）
-                        rand_param = random.randint(0, 999)
-                        retry_url = str(URL(url).update_query({"rand": rand_param}))
-                        async with self.session.get(
-                            retry_url,
-                            headers=self.headers,
-                            allow_redirects=True,
-                        ) as retry_resp:
-                            html = await retry_resp.text(errors="replace")
-                            # 用 retry_resp 的状态继续后面的检查
-                            resp = retry_resp
-                            if resp.status != 200:
-                                raise ParseException(
-                                    f"仍无法获取页面, HTTP {resp.status}"
-                                )
-
-            except ClientError as e:
-                raise ParseException(f"请求失败: {e}")
-
-        if resp.status != 200:
-            raise ParseException(f"无法获取页面, HTTP {resp.status}")
-
-        # 简单识别是否需要登录或被拦截
-        if "需要" in html and ("登录" in html or "请登录" in html):
-            raise LoginRequiredError("页面可能需要登录后访问")
-
-        # 使用 BeautifulSoup 解析 HTML
+        html = await self._fetch_page(URL(url))
         soup = BeautifulSoup(html, "html.parser")
 
-        # 提取 title - 从 postsubject0
-        title = ""
         title_tag = soup.find(id="postsubject0")
-        if title_tag and isinstance(title_tag, Tag):
-            title = title_tag.get_text(strip=True)
+        content_tag = soup.find(id="postcontent0")
+        if title_tag is None and content_tag is None:
+            if "\u767b\u5f55" in soup.get_text():
+                raise LoginRequiredError("NGA requires login to view this thread")
+            raise ParseException("NGA returned no thread content")
+        title = title_tag.get_text(strip=True) if isinstance(title_tag, Tag) else ""
 
         # 提取作者 - 先从 postauthor0 标签提取 uid，再从 JavaScript 中查找用户名
         author = None
@@ -153,7 +236,6 @@ class NGAParser(BaseParser):
 
         # 提取文本 - postcontent0
         text = ""
-        content_tag = soup.find(id="postcontent0")
         contents = []
         if content_tag and isinstance(content_tag, Tag):
             text = content_tag.get_text("\n", strip=True)
@@ -175,6 +257,16 @@ class NGAParser(BaseParser):
             )
             text = self.clean_nga_text(text)
 
+        comments = []
+        comment_count = None
+        limit = self.cfg.rules.max_comments or 0
+        if limit > 0:
+            page = URL(searched.string).query.get("page", "1")
+            if not re.fullmatch(r"[1-9][0-9]*", page):
+                page = "1"
+            comments, comment_count = await self._comments(
+                URL(url).update_query(page=page, __output=8), limit
+            )
         return self.result(
             title=title,
             text=text,
@@ -182,7 +274,101 @@ class NGAParser(BaseParser):
             author=author,
             contents=contents,
             timestamp=timestamp,
+            comments=comments,
+            comment_count=comment_count,
         )
+
+    async def _comments(self, url: URL, limit: int) -> tuple[list[Comment], int | None]:
+        try:
+            data = await self._fetch_data(url)
+        except ParseException:
+            return [], None
+
+        users = data.get("__U")
+        users = users if isinstance(users, dict) else {}
+        topic = data.get("__T")
+        count = (
+            parse_comment_count(topic.get("replies"))
+            if isinstance(topic, dict)
+            else None
+        )
+        comments = []
+        avatars: dict[str, MediaSource] = {}
+        for row in self._rows(data.get("__R")):
+            replies = []
+            for child in self._rows(row.get("comment")):
+                if reply := self._comment(child, users, avatars):
+                    replies.append(reply)
+                    if len(replies) == limit:
+                        break
+            if str(row.get("lou")) == "0":
+                comments.extend(replies)
+            elif comment := self._comment(row, users, avatars, replies=tuple(replies)):
+                comments.append(comment)
+            if len(comments) >= limit:
+                break
+        return comments[:limit], count
+
+    def _comment(
+        self,
+        row: dict[str, Any],
+        users: dict[str, Any],
+        avatars: dict[str, MediaSource],
+        *,
+        replies: tuple[Comment, ...] = (),
+    ) -> Comment | None:
+        content = unescape(str(row.get("content") or ""))
+        pictures = []
+        for url in re.findall(r"\[img\](.*?)\[/img\]", content):
+            if url.startswith("./"):
+                url = self.ATTACHMENTS_URL + url[1:]
+            if image_url := comment_media_url(url, ("nga.cn", "ngabbs.com")):
+                pictures.append(
+                    self.downloader.download(image_url, default_suffix=".jpg")
+                )
+        text = self.clean_nga_text(re.sub(r"<br\s*/?>", "\n", content, flags=re.I))
+        if not text and not pictures and not replies:
+            return None
+        uid = str(row.get("authorid") or "")
+        user = users.get(uid)
+        name = user.get("username") if isinstance(user, dict) else None
+        avatar = None
+        if uid.isascii() and uid.isdecimal() and uid != "0":
+            avatar = avatars.get(uid)
+            if avatar is None:
+                raw_avatar = user.get("avatar") if isinstance(user, dict) else None
+                avatar = MediaSource(
+                    partial(self._load_comment_avatar, uid, raw_avatar)
+                )
+                avatars[uid] = avatar
+        return Comment(
+            author=unescape(
+                str(name or (f"UID {uid}" if uid.isdecimal() else "匿名用户"))
+            ),
+            text=text,
+            timestamp=parse_comment_count(row.get("postdatetimestamp")),
+            like_count=parse_comment_count(row.get("score")),
+            avatar=avatar,
+            pictures=tuple(pictures),
+            replies=replies,
+        )
+
+    async def _load_comment_avatar(self, uid: str, avatar: object) -> Path:
+        # NGA may append additional avatars to the first URL.
+        image = avatar.split("|", 1)[0].strip() if isinstance(avatar, str) else ""
+        url = comment_media_url(image, self.AVATAR_HOSTS)
+        if not url:
+            data = await self._fetch_data(
+                URL(f"{self.BASE_URL}/nuke.php").with_query(
+                    __lib="ucp", __act="get_avatar", uid=uid, __output=8
+                )
+            )
+            value = data.get("0")
+            image = value.split("|", 1)[0].strip() if isinstance(value, str) else ""
+            url = comment_media_url(image, self.AVATAR_HOSTS)
+        if not url:
+            raise ContentUnavailableError("NGA did not provide an avatar")
+        return await self.avatar_downloader.download(url, default_suffix=".jpg")
 
     @staticmethod
     def clean_nga_text(text: str, max_length: int = 500) -> str:
