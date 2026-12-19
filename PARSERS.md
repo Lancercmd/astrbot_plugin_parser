@@ -82,18 +82,6 @@
 
 实现见 [fanqie/](core/parsers/fanqie/)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
 
-## V2EX
-
-公开主题。通过 topics API 读取内容，响应缺少可用 HTML 时保留纯文本正文。
-
-实现见 [v2ex.py](core/parsers/v2ex.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
-
-## Linux DO
-
-Discourse 主题首帖和随主题返回的跟帖。部分内容会报告登录或验证要求。
-
-实现见 [linuxdo.py](core/parsers/linuxdo.py)。测试见 [社区帖子测试](tests/parsers/test_community_posts.py)。
-
 ## TapTap
 
 动态图文、评论和探索区视频。内嵌图片按正文顺序保留，附件补入正文中未出现的图片。接口单独提供的置顶视频可解析为 HLS。评论和回复中的站内表情随文字行内显示，图片不可用时显示表情文字，正文和附件重复返回的评论配图只展示一次。
@@ -111,16 +99,6 @@ Discourse 主题首帖和随主题返回的跟帖。部分内容会报告登录�
 通过移动网页的 `/api/v2/search2` 接口免登录搜索公开帖子。使用 `虎扑找片 <关键词>` 或在插件 WebUI 选择虎扑，选中候选后可预览主帖。
 
 实现见 [hupu.py](core/parsers/hupu.py)。测试见 [主帖解析](tests/parsers/test_migrated_platforms.py)和[搜索](tests/parsers/test_hupu_search.py)。
-
-## 博客园
-
-公开博客文章。WebUI 使用 KaTeX 渲染行内公式和独立公式，代码块保留原始缩进和换行。聊天中含公式的连续正文通过 AstrBot 文转图服务发送，服务失败时回退到 LaTeX 源码。代码块以保留缩进的文本发送。
-
-正文内嵌的 WebM 和 MP4 直链按原文顺序显示。支持博客园和 Gitee 的直链，下载时检查跳转目标并沿用插件的大小限制。
-
-作者头像从公开文章列表的前三页按博客地址匹配。列表里有该作者的头像时，预览会显示头像。
-
-实现见 [cnblogs.py](core/parsers/cnblogs.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
 
 ## 今日头条
 
@@ -186,6 +164,22 @@ WebUI 通过头条移动网页的公开表情目录将 `[捂脸]` 等评论标�
 
 实现见 [csdn.py](core/parsers/csdn.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
 
+## 博客园
+
+公开博客文章。WebUI 使用 KaTeX 渲染行内公式和独立公式，代码块保留原始缩进和换行。聊天中含公式的连续正文通过 AstrBot 文转图服务发送，服务失败时回退到 LaTeX 源码。代码块以保留缩进的文本发送。
+
+正文内嵌的 WebM 和 MP4 直链按原文顺序显示。支持博客园和 Gitee 的直链，下载时检查跳转目标并沿用插件的大小限制。
+
+作者头像从公开文章列表的前三页按博客地址匹配。列表里有该作者的头像时，预览会显示头像。
+
+实现见 [cnblogs.py](core/parsers/cnblogs.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## Linux DO
+
+Discourse 主题首帖和随主题返回的跟帖。部分内容会报告登录或验证要求。
+
+实现见 [linuxdo.py](core/parsers/linuxdo.py)。测试见 [社区帖子测试](tests/parsers/test_community_posts.py)。
+
 ## GitHub
 
 公开仓库搜索和仓库主页预览。搜索结果限定为可解析的仓库主页。
@@ -222,12 +216,6 @@ X/Twitter 文字、媒体和引用帖。引用帖保留原帖配图。通过 FxT
 
 实现见 [x.py](core/parsers/x.py)。测试见 [解析](tests/parsers/test_x.py)。
 
-## Steam
-
-商店游戏搜索、商店页、截图、预告片和玩家评测。评论接口受限时仍保留可访问的商店信息。
-
-实现见 [steam.py](core/parsers/steam.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
-
 ## YouTube
 
 YouTube 视频链接，由 yt-dlp 负责媒体信息和来源解析。部分视频需要 Cookie，不提供关键词搜索。
@@ -239,3 +227,15 @@ YouTube 视频链接，由 yt-dlp 负责媒体信息和来源解析。部分视�
 将 YouTube 下载任务提交给独立 MeTube 服务，再轮询任务并取回文件。启用后接管 YouTube 解析入口，不提供关键词搜索。
 
 实现见 [metube.py](core/parsers/metube.py)。测试见 [解析](tests/parsers/test_metube.py)。
+
+## V2EX
+
+默认使用插件配置的代理访问公开主题。通过 topics API 读取内容，响应缺少可用 HTML 时保留纯文本正文。
+
+实现见 [v2ex.py](core/parsers/v2ex.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+
+## Steam
+
+商店游戏搜索、商店页、截图、预告片和玩家评测。评论接口受限时仍保留可访问的商店信息。
+
+实现见 [steam.py](core/parsers/steam.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。

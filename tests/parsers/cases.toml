@@ -2,22 +2,6 @@
 # Set live = true on a public URL to include it in opt-in smoke tests.
 
 
-[acfun.video]
-desc = "从稿件页提取视频播放列表。"
-url = "https://www.acfun.cn/v/ac49074211"
-
-[acfun.moment]
-desc = "社区动态正文和图片解析，重复图片只保留一张。"
-url = "https://m.acfun.cn/communityCircle/moment/5149844"
-
-[allcpp.exhibit]
-desc = "试阅接口拒绝访问时仍能解析展品封面。"
-url = "https://www.allcpp.cn/d/1749197.do"
-
-[allcpp.short_link]
-desc = "识别 icp.red 展品短链。"
-url = "https://icp.red/WmBvrs8XK"
-
 [bilibili.regular_video]
 desc = "普通视频"
 url = "https://www.bilibili.com/video/BV1uukYzeEHo"
@@ -91,6 +75,10 @@ expected_part = 1
 desc = "直播间"
 url = "https://live.bilibili.com/23585383"
 
+[bilibili.bangumi_episode]
+desc = "B 站番剧分集介绍。"
+url = "https://www.bilibili.com/bangumi/play/ep812"
+
 [douyin.explicit_id]
 desc = "识别显式标注的抖音作品 ID。"
 url = "aweme_id:7521023890996514083"
@@ -125,9 +113,9 @@ url = "https://www.iesdouyin.com/share/slides/7450744229229235491/"
 desc = "多张实况照片共用配乐，可测试聊天中合成一条视频。"
 url = "https://v.douyin.com/gkvq96OtbT8/"
 
-[instagram.carousel]
-desc = "保留轮播帖中图片和视频的原始顺序。"
-url = "https://www.instagram.com/p/BtOvDOfhvRr/?img_index=2"
+[douyin.live_room]
+desc = "抖音直播间信息。"
+url = "https://live.douyin.com/98765"
 
 [kuaishou.short_link]
 desc = "短链跳到长视频路径后按作品页解析。"
@@ -155,77 +143,37 @@ url = "https://v.kuaishou.com/KJ8piAZ8"
 desc = "九张快手实况照片，用于检查动态片段与原图配对和原始顺序。"
 url = "https://v.kuaishou.com/K9ZLZuba"
 
-[metube.video]
-desc = "解析 YouTube 短链接并验证视频时长限制。"
-url = "https://youtu.be/EKkzbbLYPuI"
+[xiaohongshu.explore]
+desc = "视频笔记网页。"
+url = "https://www.xiaohongshu.com/explore/69ca6c4f000000001a020ca9?xsec_token=CBYDbUYJ2XiyYP1PiUgexCZq9G2moOzzH3P_K7f6iBRPc%3D&xsec_source=app_share"
 
-[metube.youtube_watch]
-desc = "识别 youtube.com/watch 链接。"
-url = "https://www.youtube.com/watch?v=EKkzbbLYPuI"
+[xiaohongshu.search_result]
+desc = "识别带分享参数的搜索结果笔记链接。"
+url = "https://www.xiaohongshu.com/search_result/69ca6c4f000000001a020ca9?xsec_token=CBYDbUYJ2XiyYP1PiUgexCZq9G2moOzzH3P_K7f6iBRPc%3D&xsec_source=app_share"
 
-[nga.thread]
-desc = "带页码的主题链接仍能提取主题 ID，解析首帖和图片。"
-url = "https://nga.178.com/read.php?tid=45263995&page=2"
+[xiaohongshu.short_com]
+desc = "包含四张实况照片的小红书分享短链。"
+url = "https://xhslink.com/o/ye5zDwYi9O"
 
-[nga.ngabbs_domain]
-desc = "识别 ngabbs.com 主题链接。"
-url = "https://ngabbs.com/read.php?tid=45263995"
+[xiaohongshu.short_cn]
+desc = "从分享文案识别 .cn 短链，预览含实况照片的图集。"
+url = "看看这篇笔记 https://xhslink.cn/o/8FKGfNCXZpB"
 
-[nga.bbs_domain]
-desc = "识别 bbs.nga.cn 主题链接。"
-url = "https://bbs.nga.cn/read.php?tid=45263995"
+[xiaohongshu.watermark]
+desc = "解析并下载小红书分享短链中的图片，供人工检查水印。"
+url = "https://xhslink.com/o/A6HnFnUSFeK"
+live = true
+media = "img"
 
-[pixiv.novel]
-desc = "识别小说链接并将正文转换为文本文件。"
-url = "https://www.pixiv.net/novel/show.php?id=29789175"
+# Source: LC9999216/Clip-to-Markdown, commit 8c3004b.
 
-[pixiv.illustration]
-desc = "公开插画"
-url = "https://www.pixiv.net/artworks/100000000"
+[xiaoheihe.post]
+desc = "解析帖子并保留正文图片的插入位置。"
+url = "https://www.xiaoheihe.cn/app/bbs/link/187550351"
 
-[qzone.public_share]
-desc = "公开 QQ 空间说说，用于验证正文、图片和评论解析。"
-url = "https://mobile.qzone.qq.com/l?a=311&banner_type=0&feed_action_domain_type=1&i=4277bd189b6b6b6a5b3e0100&sharetag=e10061dc-fa8c-11f1-a5eb-5254004610ce&u=415070018&sg=84&jumptoqzone=1&loginfrom=4&g=1502"
-
-[shipinhao.short_link]
-desc = "识别视频号分享短链，获取预览参数后解析视频。"
-url = "https://weixin.qq.com/sph/AuCZlx1A3C"
-
-[shipinhao.browser_link]
-desc = "识别浏览器复制的视频号长链接。"
-url = "https://channels.weixin.qq.com/finder-preview/pages/sph?id=AuCZlx1A3C"
-
-[shipinhao.picture_post]
-desc = "微信视频号图文分享短链，用于测试正文和图片解析。"
-url = "https://weixin.qq.com/sph/AKYKNxmZVb"
-
-[tiktok.video]
-desc = "短视频（H.264）"
-url = "https://www.tiktok.com/@pokemonlife22/video/7059698374567611694"
-
-[tiktok.photo_short_link]
-desc = "短链跳到照片集后使用图文接口。"
-url = "https://vt.tiktok.com/ZS5BPSg49/"
-
-[x.status]
-desc = "解析带分享参数的 X 图文帖。"
-url = "https://x.com/fortnitegame/status/1870484479980052921?s=46"
-
-[x.legacy_mobile_status]
-desc = "旧域名帖子链接"
-url = "https://mobile.twitter.com/fortnitegame/status/1870484479980052921?s=46"
-
-[x.text]
-desc = "解析 X 纯文字帖。"
-url = "https://x.com/jack/status/20"
-
-[x.quote]
-desc = "解析 X 引用帖及原帖中的配图。"
-url = "https://x.com/miratsu169/status/2100143798215114806"
-
-[x.gif]
-desc = "解析 X 帖子中的 GIF 动图。"
-url = "https://x.com/guan0724cn/status/2133765318459965864"
+[xiaoheihe.post_share]
+desc = "从社区帖子分享链接读取帖子 ID。"
+url = "https://www.xiaoheihe.cn/bbs/post_share?link_id=31607282a342"
 
 [weibo.status]
 desc = "移动端博文与转发原文。"
@@ -263,41 +211,6 @@ url = "https://card.weibo.com/article/m/show/id/2309404962180771742222"
 desc = "从网页入口解析文章并保留图文顺序。"
 url = "https://weibo.com/ttarticle/p/show?id=2309404962180771742222"
 
-[xiaohongshu.explore]
-desc = "视频笔记网页。"
-url = "https://www.xiaohongshu.com/explore/69ca6c4f000000001a020ca9?xsec_token=CBYDbUYJ2XiyYP1PiUgexCZq9G2moOzzH3P_K7f6iBRPc%3D&xsec_source=app_share"
-
-[xiaohongshu.search_result]
-desc = "识别带分享参数的搜索结果笔记链接。"
-url = "https://www.xiaohongshu.com/search_result/69ca6c4f000000001a020ca9?xsec_token=CBYDbUYJ2XiyYP1PiUgexCZq9G2moOzzH3P_K7f6iBRPc%3D&xsec_source=app_share"
-
-[xiaohongshu.short_com]
-desc = "包含四张实况照片的小红书分享短链。"
-url = "https://xhslink.com/o/ye5zDwYi9O"
-
-[xiaohongshu.short_cn]
-desc = "从分享文案识别 .cn 短链，预览含实况照片的图集。"
-url = "看看这篇笔记 https://xhslink.cn/o/8FKGfNCXZpB"
-
-[xiaohongshu.watermark]
-desc = "解析并下载小红书分享短链中的图片，供人工检查水印。"
-url = "https://xhslink.com/o/A6HnFnUSFeK"
-live = true
-media = "img"
-
-# Source: LC9999216/Clip-to-Markdown, commit 8c3004b.
-[xiaoheihe.post]
-desc = "解析帖子并保留正文图片的插入位置。"
-url = "https://www.xiaoheihe.cn/app/bbs/link/187550351"
-
-[xiaoheihe.post_share]
-desc = "从社区帖子分享链接读取帖子 ID。"
-url = "https://www.xiaoheihe.cn/bbs/post_share?link_id=31607282a342"
-
-[youtube.video]
-desc = "带播放列表参数的视频链接。"
-url = "https://www.youtube.com/watch?v=wH65b_4kTHA&list=RDwH65b_4kTHA&start_radio=1"
-
 [zhihu.article]
 desc = "解析带分享参数的专栏，覆盖长文按图文顺序转发和 API 兜底。"
 url = "https://zhuanlan.zhihu.com/p/2042634867461051063?utm_source=share"
@@ -314,17 +227,21 @@ url = "https://www.zhihu.com/question/22164041/answer/148128347"
 desc = "从想法 API 提取正文和图片。"
 url = "https://www.zhihu.com/pin/2064649194275714554"
 
-[fanqie.book]
-desc = "番茄小说公开作品详情。"
-url = "https://fanqienovel.com/page/7638459797838236696"
+[qzone.public_share]
+desc = "公开 QQ 空间说说，用于验证正文、图片和评论解析。"
+url = "https://mobile.qzone.qq.com/l?a=311&banner_type=0&feed_action_domain_type=1&i=4277bd189b6b6b6a5b3e0100&sharetag=e10061dc-fa8c-11f1-a5eb-5254004610ce&u=415070018&sg=84&jumptoqzone=1&loginfrom=4&g=1502"
 
-[github.repository]
-desc = "GitHub 公开仓库主页。"
-url = "https://github.com/AstrBotDevs/AstrBot"
+[shipinhao.short_link]
+desc = "识别视频号分享短链，获取预览参数后解析视频。"
+url = "https://weixin.qq.com/sph/AuCZlx1A3C"
 
-[tieba.thread]
-desc = "植物大战僵尸吧公开帖子《轨道读本提要 V3.0》。"
-url = "https://tieba.baidu.com/p/5288403187"
+[shipinhao.browser_link]
+desc = "识别浏览器复制的视频号长链接。"
+url = "https://channels.weixin.qq.com/finder-preview/pages/sph?id=AuCZlx1A3C"
+
+[shipinhao.picture_post]
+desc = "微信视频号图文分享短链，用于测试正文和图片解析。"
+url = "https://weixin.qq.com/sph/AKYKNxmZVb"
 
 [wechat_article.public_article]
 desc = "微信公众号图文测试贴"
@@ -342,27 +259,19 @@ url = "https://mp.weixin.qq.com/s/Jh6yi4MC-RkY-BCVBgr_mA"
 live = true
 media = "video"
 
-[bilibili.bangumi_episode]
-desc = "B 站番剧分集介绍。"
-url = "https://www.bilibili.com/bangumi/play/ep812"
-
-[douyin.live_room]
-desc = "抖音直播间信息。"
-url = "https://live.douyin.com/98765"
-
 [qqchannel.phira_post]
 desc = "Phira 频道公开帖子，包含视频。"
 url = "https://pd.qq.com/g/r48eajexth/post/B_0498d869e7f90d001441152208621974300X60"
 live = true
 media = "video"
 
-[steam.store]
-desc = "《黑神话：悟空》Steam 商店页，包含截图、预告片和玩家评测。"
-url = "https://store.steampowered.com/app/2358720/"
+[tieba.thread]
+desc = "植物大战僵尸吧公开帖子《轨道读本提要 V3.0》。"
+url = "https://tieba.baidu.com/p/5288403187"
 
-[v2ex.topic]
-desc = "V2EX 公开主题。"
-url = "https://www.v2ex.com/t/1246997"
+[fanqie.book]
+desc = "番茄小说公开作品详情。"
+url = "https://fanqienovel.com/page/7638459797838236696"
 
 [taptap.moment]
 desc = "TapTap 动态图文帖"
@@ -371,10 +280,6 @@ url = "https://www.taptap.cn/moment/882580330047866667"
 [taptap.explore]
 desc = "TapTap 探索区视频帖。"
 url = "https://www.taptap.cn/explore/314449397112898515"
-
-[linuxdo.topic]
-desc = "Linux DO 主题链接。"
-url = "https://linux.do/t/topic/3281768"
 
 [hupu.thread]
 desc = "虎扑公开主帖"
@@ -387,20 +292,6 @@ url = "https://m.hupu.com/bbs/37927471.html"
 [hupu.share]
 desc = "从移动端分享页解析虎扑主帖。"
 url = "https://m.hupu.com/bbs-share/639669147.html"
-
-[cnblogs.article]
-desc = "博客园 TreeSet 源码分析文章。"
-url = "https://www.cnblogs.com/skywang12345/p/3311268.html"
-
-[cnblogs.formula]
-desc = "博客园公式渲染测试文章。"
-url = "https://www.cnblogs.com/iris-water/p/24006465"
-
-[cnblogs.video]
-desc = "博客园内嵌 WebM 视频测试文章。"
-url = "https://www.cnblogs.com/netcasewqs/p/23930914"
-live = true
-media = "video"
 
 [toutiao.article]
 desc = "今日头条公开文章。"
@@ -415,56 +306,6 @@ desc = "今日头条公开游戏视频。"
 url = "https://m.toutiao.com/video/7711527149354385955/"
 live = true
 media = "video"
-
-[douban.movie]
-desc = "《肖申克的救赎》豆瓣电影条目。"
-url = "https://movie.douban.com/subject/1292052/"
-live = true
-media = "img"
-
-[douban.book]
-desc = "《小王子》豆瓣图书条目。"
-url = "https://book.douban.com/subject/1084336/"
-
-[douban.desktop_group_topic]
-desc = "预览正文之后附带相册的豆瓣公开小组帖。"
-url = "https://www.douban.com/group/topic/490753319/"
-live = true
-media = "img"
-
-[douban.mobile_group_topic]
-desc = "预览正文含内嵌图片的豆瓣移动端小组帖。"
-url = "https://m.douban.com/group/topic/472573751"
-live = true
-media = "img"
-
-[csdn.article]
-desc = "CSDN 账号管理规范公开博客文章。"
-url = "https://blog.csdn.net/blogdevteam/article/details/126135357"
-live = true
-
-[gitee.repository]
-desc = "OpenHarmony 文档公开仓库。"
-url = "https://gitee.com/openharmony/docs"
-
-[gitee.issue]
-desc = "OpenHarmony 文档公开 Issue。"
-url = "https://gitee.com/openharmony/docs/issues/ICK440"
-live = true
-
-[gitlab.project]
-desc = "GitLab 的公共项目。"
-url = "https://gitlab.com/gitlab-org/gitlab"
-
-[gitlab.issue]
-desc = "GitLab 公开 Issue，访问后会跳转到 Work Item。"
-url = "https://gitlab.com/gitlab-org/gitlab/-/issues/1"
-live = true
-
-[gitlab.work_item]
-desc = "GitLab 公开 Issue 的新版 Work Item 链接。"
-url = "https://gitlab.com/gitlab-org/gitlab/-/work_items/1"
-
 
 [miyoushe.image_post]
 desc = "米游社公开图文帖"
@@ -497,3 +338,162 @@ media = "video"
 [weishi.share_page]
 desc = "微视视频分享页"
 url = "https://isee.weishi.qq.com/ws/app-pages/share/index.html?wxplay=1&id=7BHJE5R6Z1VZLexao"
+
+[douban.movie]
+desc = "《肖申克的救赎》豆瓣电影条目。"
+url = "https://movie.douban.com/subject/1292052/"
+live = true
+media = "img"
+
+[douban.book]
+desc = "《小王子》豆瓣图书条目。"
+url = "https://book.douban.com/subject/1084336/"
+
+[douban.desktop_group_topic]
+desc = "预览正文之后附带相册的豆瓣公开小组帖。"
+url = "https://www.douban.com/group/topic/490753319/"
+live = true
+media = "img"
+
+[douban.mobile_group_topic]
+desc = "预览正文含内嵌图片的豆瓣移动端小组帖。"
+url = "https://m.douban.com/group/topic/472573751"
+live = true
+media = "img"
+
+[acfun.video]
+desc = "从稿件页提取视频播放列表。"
+url = "https://www.acfun.cn/v/ac49074211"
+
+[acfun.moment]
+desc = "社区动态正文和图片解析，重复图片只保留一张。"
+url = "https://m.acfun.cn/communityCircle/moment/5149844"
+
+[allcpp.exhibit]
+desc = "试阅接口拒绝访问时仍能解析展品封面。"
+url = "https://www.allcpp.cn/d/1749197.do"
+
+[allcpp.short_link]
+desc = "识别 icp.red 展品短链。"
+url = "https://icp.red/WmBvrs8XK"
+
+[pixiv.novel]
+desc = "识别小说链接并将正文转换为文本文件。"
+url = "https://www.pixiv.net/novel/show.php?id=29789175"
+
+[pixiv.illustration]
+desc = "公开插画"
+url = "https://www.pixiv.net/artworks/100000000"
+
+[nga.thread]
+desc = "带页码的主题链接仍能提取主题 ID，解析首帖和图片。"
+url = "https://nga.178.com/read.php?tid=45263995&page=2"
+
+[nga.ngabbs_domain]
+desc = "识别 ngabbs.com 主题链接。"
+url = "https://ngabbs.com/read.php?tid=45263995"
+
+[nga.bbs_domain]
+desc = "识别 bbs.nga.cn 主题链接。"
+url = "https://bbs.nga.cn/read.php?tid=45263995"
+
+[csdn.article]
+desc = "CSDN 账号管理规范公开博客文章。"
+url = "https://blog.csdn.net/blogdevteam/article/details/126135357"
+live = true
+
+[cnblogs.article]
+desc = "博客园 TreeSet 源码分析文章。"
+url = "https://www.cnblogs.com/skywang12345/p/3311268.html"
+
+[cnblogs.formula]
+desc = "博客园公式渲染测试文章。"
+url = "https://www.cnblogs.com/iris-water/p/24006465"
+
+[cnblogs.video]
+desc = "博客园内嵌 WebM 视频测试文章。"
+url = "https://www.cnblogs.com/netcasewqs/p/23930914"
+live = true
+media = "video"
+
+[linuxdo.topic]
+desc = "Linux DO 主题链接。"
+url = "https://linux.do/t/topic/3281768"
+
+[github.repository]
+desc = "GitHub 公开仓库主页。"
+url = "https://github.com/AstrBotDevs/AstrBot"
+
+[gitee.repository]
+desc = "OpenHarmony 文档公开仓库。"
+url = "https://gitee.com/openharmony/docs"
+
+[gitee.issue]
+desc = "OpenHarmony 文档公开 Issue。"
+url = "https://gitee.com/openharmony/docs/issues/ICK440"
+live = true
+
+[gitlab.project]
+desc = "GitLab 的公共项目。"
+url = "https://gitlab.com/gitlab-org/gitlab"
+
+[gitlab.issue]
+desc = "GitLab 公开 Issue，访问后会跳转到 Work Item。"
+url = "https://gitlab.com/gitlab-org/gitlab/-/issues/1"
+live = true
+
+[gitlab.work_item]
+desc = "GitLab 公开 Issue 的新版 Work Item 链接。"
+url = "https://gitlab.com/gitlab-org/gitlab/-/work_items/1"
+
+[tiktok.video]
+desc = "短视频（H.264）"
+url = "https://www.tiktok.com/@pokemonlife22/video/7059698374567611694"
+
+[tiktok.photo_short_link]
+desc = "短链跳到照片集后使用图文接口。"
+url = "https://vt.tiktok.com/ZS5BPSg49/"
+
+[instagram.carousel]
+desc = "保留轮播帖中图片和视频的原始顺序。"
+url = "https://www.instagram.com/p/BtOvDOfhvRr/?img_index=2"
+
+[x.status]
+desc = "解析带分享参数的 X 图文帖。"
+url = "https://x.com/fortnitegame/status/1870484479980052921?s=46"
+
+[x.legacy_mobile_status]
+desc = "旧域名帖子链接"
+url = "https://mobile.twitter.com/fortnitegame/status/1870484479980052921?s=46"
+
+[x.text]
+desc = "解析 X 纯文字帖。"
+url = "https://x.com/jack/status/20"
+
+[x.quote]
+desc = "解析 X 引用帖及原帖中的配图。"
+url = "https://x.com/miratsu169/status/2100143798215114806"
+
+[x.gif]
+desc = "解析 X 帖子中的 GIF 动图。"
+url = "https://x.com/guan0724cn/status/2133765318459965864"
+
+[youtube.video]
+desc = "带播放列表参数的视频链接。"
+url = "https://www.youtube.com/watch?v=wH65b_4kTHA&list=RDwH65b_4kTHA&start_radio=1"
+
+[metube.video]
+desc = "解析 YouTube 短链接并验证视频时长限制。"
+url = "https://youtu.be/EKkzbbLYPuI"
+
+[metube.youtube_watch]
+desc = "识别 youtube.com/watch 链接。"
+url = "https://www.youtube.com/watch?v=EKkzbbLYPuI"
+
+[v2ex.topic]
+desc = "V2EX 公开主题。"
+url = "https://www.v2ex.com/t/1246997"
+
+[steam.store]
+desc = "《黑神话：悟空》Steam 商店页，包含截图、预告片和玩家评测。"
+url = "https://store.steampowered.com/app/2358720/"

@@ -491,66 +491,6 @@
                     }
                 }
             },
-            "tieba": {
-                "name": "贴吧",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    },
-                    "cookies": {
-                        "description": "Cookies",
-                        "hint": "可手填百度贴吧 Cookie 或扫码保存。",
-                        "type": "text",
-                        "default": ""
-                    }
-                }
-            },
-            "wechat_article": {
-                "name": "微信公众号",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    },
-                    "show_cover": {
-                        "description": "发送文章封面",
-                        "hint": "发送微信公众号文章的封面图。正文里的配图按原文顺序发送。",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "video_quality": {
-                        "description": "清晰度上限",
-                        "hint": "公众号原生视频按画面短边选择清晰度，在清晰度和资源大小上限内选最清晰的一档。",
-                        "type": "string",
-                        "options": [
-                            "270",
-                            "480",
-                            "720",
-                            "1080"
-                        ],
-                        "labels": [
-                            "最高 270p",
-                            "最高 480p",
-                            "最高 720p",
-                            "最高 1080p"
-                        ],
-                        "default": "720"
-                    }
-                }
-            },
             "qzone": {
                 "name": "QQ空间",
                 "items": {
@@ -599,6 +539,45 @@
                     }
                 }
             },
+            "wechat_article": {
+                "name": "微信公众号",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "show_cover": {
+                        "description": "发送文章封面",
+                        "hint": "发送微信公众号文章的封面图。正文里的配图按原文顺序发送。",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "video_quality": {
+                        "description": "清晰度上限",
+                        "hint": "公众号原生视频按画面短边选择清晰度，在清晰度和资源大小上限内选最清晰的一档。",
+                        "type": "string",
+                        "options": [
+                            "270",
+                            "480",
+                            "720",
+                            "1080"
+                        ],
+                        "labels": [
+                            "最高 270p",
+                            "最高 480p",
+                            "最高 720p",
+                            "最高 1080p"
+                        ],
+                        "default": "720"
+                    }
+                }
+            },
             "qqchannel": {
                 "name": "腾讯频道",
                 "items": {
@@ -611,6 +590,27 @@
                         "description": "使用代理",
                         "type": "bool",
                         "default": false
+                    }
+                }
+            },
+            "tieba": {
+                "name": "贴吧",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "可手填百度贴吧 Cookie 或扫码保存。",
+                        "type": "text",
+                        "default": ""
                     }
                 }
             },
@@ -629,42 +629,6 @@
                     }
                 }
             },
-            "github": {
-                "name": "GitHub",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
-            "linuxdo": {
-                "name": "Linux DO",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    },
-                    "cookies": {
-                        "description": "Cookies",
-                        "hint": "需要登录时，填写自己的 Linux DO 会话 Cookie。",
-                        "type": "text",
-                        "default": ""
-                    }
-                }
-            },
             "taptap": {
                 "name": "TapTap",
                 "items": {
@@ -680,38 +644,8 @@
                     }
                 }
             },
-            "v2ex": {
-                "name": "V2EX",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
             "hupu": {
                 "name": "虎扑",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
-            "cnblogs": {
-                "name": "博客园",
                 "items": {
                     "enable": {
                         "description": "启用",
@@ -772,51 +706,6 @@
             },
             "douban": {
                 "name": "豆瓣",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
-            "csdn": {
-                "name": "CSDN",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
-            "gitee": {
-                "name": "Gitee",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
-            "gitlab": {
-                "name": "GitLab",
                 "items": {
                     "enable": {
                         "description": "启用",
@@ -932,6 +821,102 @@
                     }
                 }
             },
+            "csdn": {
+                "name": "CSDN",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "cnblogs": {
+                "name": "博客园",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "linuxdo": {
+                "name": "Linux DO",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "需要登录时，填写自己的 Linux DO 会话 Cookie。",
+                        "type": "text",
+                        "default": ""
+                    }
+                }
+            },
+            "github": {
+                "name": "GitHub",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "gitee": {
+                "name": "Gitee",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "gitlab": {
+                "name": "GitLab",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
             "tiktok": {
                 "name": "Tiktok",
                 "items": {
@@ -989,21 +974,6 @@
             },
             "x": {
                 "name": "X",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": true
-                    }
-                }
-            },
-            "steam": {
-                "name": "Steam",
                 "items": {
                     "enable": {
                         "description": "启用",
@@ -1141,6 +1111,36 @@
                         "default": true
                     }
                 }
+            },
+            "v2ex": {
+                "name": "V2EX",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": true
+                    }
+                }
+            },
+            "steam": {
+                "name": "Steam",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": true
+                    }
+                }
             }
         },
         "default": [
@@ -1241,28 +1241,12 @@
                 "use_proxy": false
             },
             {
-                "__template_key": "linuxdo",
-                "enable": false,
-                "use_proxy": false,
-                "cookies": ""
-            },
-            {
                 "__template_key": "taptap",
                 "enable": false,
                 "use_proxy": false
             },
             {
-                "__template_key": "v2ex",
-                "enable": false,
-                "use_proxy": false
-            },
-            {
                 "__template_key": "hupu",
-                "enable": false,
-                "use_proxy": false
-            },
-            {
-                "__template_key": "cnblogs",
                 "enable": false,
                 "use_proxy": false
             },
@@ -1319,6 +1303,17 @@
                 "use_proxy": false
             },
             {
+                "__template_key": "cnblogs",
+                "enable": false,
+                "use_proxy": false
+            },
+            {
+                "__template_key": "linuxdo",
+                "enable": false,
+                "use_proxy": false,
+                "cookies": ""
+            },
+            {
                 "__template_key": "github",
                 "enable": true,
                 "use_proxy": true
@@ -1355,11 +1350,6 @@
                 "use_proxy": true
             },
             {
-                "__template_key": "steam",
-                "enable": false,
-                "use_proxy": true
-            },
-            {
                 "__template_key": "youtube",
                 "enable": false,
                 "use_proxy": true,
@@ -1375,6 +1365,16 @@
                 "video_format": "mp4",
                 "wait_timeout": 600,
                 "delete_after_fetch": true
+            },
+            {
+                "__template_key": "v2ex",
+                "enable": false,
+                "use_proxy": true
+            },
+            {
+                "__template_key": "steam",
+                "enable": false,
+                "use_proxy": true
             }
         ]
     }
