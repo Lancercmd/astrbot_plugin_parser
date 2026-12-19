@@ -2,8 +2,10 @@
 
 import base64
 import json
+from asyncio import Lock
 from binascii import Error as Base64Error
-from re import Match, fullmatch
+from re import Match, compile, fullmatch
+from time import monotonic
 from typing import Any, ClassVar
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
@@ -15,7 +17,9 @@ from ..downloaders import AiohttpDownloader
 from ..exception import ContentUnavailableError
 from ..models import (
     Author,
+    Comment,
     ImageContent,
+    MediaSource,
     ParseResult,
     Platform,
     SendGroup,
@@ -23,6 +27,12 @@ from ..models import (
     VideoContent,
 )
 from ..utils.article import article_contents
+from ..utils.comments import (
+    catalog_comment_body,
+    comment_media_url,
+    fetch_comment_json,
+    parse_comment_count,
+)
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import MOBILE_PAGE_HEADERS, fetch_public_page, read_page_body
 from .base import BaseParser, handle
@@ -35,12 +45,29 @@ class ToutiaoParser(BaseParser):
     CONTENT_PATH = r"/(?P<kind>article|video|w)/(?P<id>[1-9]\d{0,19})/?"
     PAGE_DOMAINS = ("toutiao.com",)
     IMAGE_DOMAINS = ("toutiaoimg.com", "toutiaostatic.com", "byteimg.com", "pstatp.com")
+    COMMENT_AVATAR_HOSTS = ("p3-sign.toutiaoimg.com",)
+    COMMENT_STICKER_HOST = "lf-tt-sourcecdn-tos.bytegecko.com"
+    COMMENT_STICKER_BASE = (
+        f"https://{COMMENT_STICKER_HOST}/obj/byte-gurd-source/1381/"
+        "gecko/resource/ugc_emoji/emoticon"
+    )
+    COMMENT_STICKER_PATTERN = compile(r"\[[^\[\]\r\n]+\]")
     VIDEO_DOMAINS = ("toutiaovod.com", "bytecdn.cn", "pstatp.com")
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
         self.downloader = AiohttpDownloader(config, proxy=self.proxy)
         self._resources.push_async_callback(self.downloader.close)
+        self.comment_downloader = AiohttpDownloader(
+            config,
+            proxy=self.proxy,
+            trusted_hosts=(*self.COMMENT_AVATAR_HOSTS, self.COMMENT_STICKER_HOST),
+            preserve_url_encoding=True,
+        )
+        self._resources.push_async_callback(self.comment_downloader.close)
+        self._comment_sticker_urls: dict[str, str] = {}
+        self._comment_stickers_refresh_at = 0.0
+        self._comment_stickers_lock = Lock()
 
     @handle(
         "toutiao.com/",
@@ -180,6 +207,7 @@ class ToutiaoParser(BaseParser):
             or (((base.get("user") or {}).get("info") or {}).get("name"))
         )
         created = str(article.get("publishTime") or base.get("createTime") or "")
+        comments, comment_count = await self._fetch_comments(kind, content_id)
         return self.result(
             url=url,
             title=title,
@@ -191,6 +219,8 @@ class ToutiaoParser(BaseParser):
                 item.text for item in contents if isinstance(item, TextContent)
             ),
             contents=contents,
+            comments=comments,
+            comment_count=comment_count,
             send_groups=[
                 SendGroup(
                     contents=[TextContent(title), *contents] if title else contents,
@@ -198,6 +228,97 @@ class ToutiaoParser(BaseParser):
                 )
             ],
         )
+
+    async def _fetch_comments(
+        self, kind: str, content_id: str
+    ) -> tuple[list[Comment], int | None]:
+        limit = self.cfg.rules.max_comments or 0
+        if limit <= 0:
+            return [], None
+
+        payload = await fetch_comment_json(
+            self.session,
+            "https://www.toutiao.com/article/v2/tab_comments/",
+            params={
+                "aid": 24,
+                "app_name": "toutiao_web",
+                "group_id": content_id,
+                "item_id": content_id,
+                "offset": 0,
+                "count": limit,
+            },
+            headers={
+                **MOBILE_PAGE_HEADERS,
+                "Accept": "application/json",
+                "Referer": f"https://www.toutiao.com/{kind}/{content_id}/",
+            },
+        )
+        if payload.get("err_no") != 0:
+            return [], None
+
+        comments = []
+        sticker_sources: dict[str, MediaSource] = {}
+        rows = payload.get("data")
+        if isinstance(rows, list):
+            for entry in rows:
+                match entry:
+                    case {"comment": {"text": str(text)} as row} if (
+                        text := text.strip()
+                    ):
+                        author = row.get("user_name")
+                        avatar_url = comment_media_url(
+                            row.get("user_profile_image_url"), self.COMMENT_AVATAR_HOSTS
+                        )
+                        body = ()
+                        if tokens := set(self.COMMENT_STICKER_PATTERN.findall(text)):
+                            body = catalog_comment_body(
+                                text,
+                                tokens,
+                                await self._get_comment_sticker_urls(),
+                                self.comment_downloader,
+                                sticker_sources,
+                            )
+                        comments.append(
+                            Comment(
+                                author=author if isinstance(author, str) else "",
+                                text=text,
+                                body=body,
+                                timestamp=parse_comment_count(row.get("create_time")),
+                                like_count=parse_comment_count(row.get("digg_count")),
+                                avatar=self.comment_downloader.download(
+                                    avatar_url, default_suffix=".jpg"
+                                )
+                                if avatar_url
+                                else None,
+                                reply_count=parse_comment_count(row.get("reply_count")),
+                            )
+                        )
+                        if len(comments) == limit:
+                            break
+        return comments, parse_comment_count(payload.get("total_number"))
+
+    async def _get_comment_sticker_urls(self) -> dict[str, str]:
+        async with self._comment_stickers_lock:
+            if monotonic() < self._comment_stickers_refresh_at:
+                return self._comment_sticker_urls
+
+            payload = await fetch_comment_json(
+                self.session, f"{self.COMMENT_STICKER_BASE}/emoticon.conf"
+            )
+            urls = {}
+            if isinstance(rows := payload.get("emoji_mapping"), list):
+                for row in rows:
+                    match row:
+                        case {"value": str(token), "code": code} if (
+                            type(code) is int and code > 0
+                        ):
+                            urls[token] = (
+                                f"{self.COMMENT_STICKER_BASE}/emoji_{code}@3x.png"
+                            )
+            if urls:
+                self._comment_sticker_urls = urls
+            self._comment_stickers_refresh_at = monotonic() + (3600 if urls else 60)
+            return self._comment_sticker_urls
 
     async def _video(
         self,
