@@ -19,7 +19,9 @@ from bilibili_api.video import (
     VideoStreamDownloadURL,
 )
 
-from data.plugins.astrbot_plugin_parser.core.exception import DownloadException
+from data.plugins.astrbot_plugin_parser.core.exception import (
+    DownloadException,
+)
 from data.plugins.astrbot_plugin_parser.core.models import (
     Comment,
     MediaSource,
@@ -682,3 +684,28 @@ async def test_article_dynamic_reuses_opus_content_order(
     assert [comment.text for comment in result.comments] == ["A comment"]
     assert fetch_comments.await_args.args == (456, CommentResourceType.ARTICLE)
     get_info.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_bilibili_episode_returns_introduction(make_parser, http, response):
+    parser = make_parser(
+        BilibiliParser, video_quality="_720P", video_codec_list=["AVC"]
+    )
+    url = "https://www.bilibili.com/bangumi/play/ep812"
+    http.get.side_effect = [
+        response(
+            {
+                "code": 0,
+                "result": {
+                    "season_title": "Season",
+                    "evaluate": "Synopsis",
+                    "episodes": [{"id": 812, "long_title": "Episode"}],
+                },
+            }
+        )
+    ]
+    result = await parser.parse(*parser.search_url(url))
+    assert result.title == "Season"
+    assert "Episode" in result.text
+    assert not result.video_contents
+    assert http.get.call_args.kwargs["params"] == {"ep_id": "812"}

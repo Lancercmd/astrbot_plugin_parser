@@ -1,4 +1,4 @@
-"""Test anonymous GitHub repository search with offline API responses."""
+"""Exercise GitHub repository parsing and search."""
 
 import pytest
 
@@ -73,3 +73,24 @@ async def test_github_search_reports_rate_limit(
 
     with pytest.raises(ParseException, match="请求过于频繁"):
         await parser.search("example")
+
+
+@pytest.mark.asyncio
+async def test_github_only_accepts_repository_homepage(
+    make_parser, http, body_response
+):
+    parser = make_parser(GitHubParser)
+    url = "https://github.com/example/project"
+    with pytest.raises(ParseException):
+        parser.search_url(f"{url}/issues/1")
+    http.get.side_effect = [
+        body_response(
+            '<meta property="og:image" content="https://opengraph.githubassets.com/code/example/project">'
+        )
+    ]
+    result = await parser.parse(*parser.search_url(url))
+    assert result.title == "example/project"
+    assert len(result.img_contents) == 1
+    (group,) = result.send_groups
+    assert group.contents == result.img_contents
+    assert group.render_card is False

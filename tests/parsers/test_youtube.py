@@ -1,11 +1,7 @@
 """Test YouTube media selection."""
 
-from pathlib import Path
-from unittest.mock import MagicMock
-
 import pytest
 
-from data.plugins.astrbot_plugin_parser.core.downloaders import YtDlpDownloader, ytdlp
 from data.plugins.astrbot_plugin_parser.core.downloaders.ytdlp import YtDlpVideoInfo
 from data.plugins.astrbot_plugin_parser.core.parsers.youtube import YouTubeParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
@@ -84,89 +80,3 @@ async def test_video_uses_cover_only_when_over_duration_limit(
         assert len(result.img_contents) == 1
         assert not result.video_contents
         ytdlp_downloader.download.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["single", "merged", "fragmented", "unavailable"])
-async def test_ytdlp_retains_only_complete_media_url(
-    mode, monkeypatch, make_parser_config
-):
-    direct_url = "https://cdn.example/video.mp4"
-    raw = {
-        "title": "Sample video",
-        "channel": "Sample channel",
-        "uploader": "alice",
-        "duration": 35,
-        "timestamp": 1700000000,
-        "thumbnail": "https://cdn.example/cover.jpg",
-        "description": "",
-        "channel_id": "UCsample",
-        "url": None if mode == "unavailable" else direct_url,
-        "filesize": 123456,
-    }
-    if mode == "merged":
-        raw["requested_formats"] = [
-            {"url": direct_url, "acodec": "none"},
-            {"url": "https://cdn.example/audio.m4a", "vcodec": "none"},
-        ]
-    if mode == "fragmented":
-        raw["protocol"] = "http_dash_segments"
-    extractor = MagicMock()
-    extractor.__enter__.return_value.extract_info.return_value = raw
-    monkeypatch.setattr(ytdlp.yt_dlp, "YoutubeDL", lambda _opts: extractor)
-    downloader = YtDlpDownloader(make_parser_config("youtube"))
-    url = CASES["youtube"]["video"].url
-    info = await downloader.extract_info(url)
-    raw["url"] = f"{direct_url}?signature=fresh"
-    refreshed = await downloader.extract_info(url)
-
-    assert info.url == (direct_url if mode == "single" else "")
-    assert info.size == (123456 if mode == "single" else 0)
-    if mode == "single":
-        assert refreshed.url == f"{direct_url}?signature=fresh"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["download", "download_video_relaxed"])
-async def test_ytdlp_uses_backup_when_first_file_exceeds_limit(
-    method, monkeypatch, make_parser_config, tmp_path
-):
-    primary = "https://example.invalid/primary"
-    backup = "https://example.invalid/backup"
-    attempts = []
-
-    def client(options):
-        def write_video(urls):
-            (url,) = urls
-            attempts.append(url)
-            path = Path(options["outtmpl"].replace("%(ext)s", "mp4"))
-            path.write_bytes(b"oversized" if url == primary else b"clip")
-            return 0
-
-        manager = MagicMock()
-        manager.__enter__.return_value.download.side_effect = write_video
-        return manager
-
-    config = make_parser_config("youtube")
-    config.max_size = 4
-    downloader = YtDlpDownloader(config)
-    monkeypatch.setattr(downloader, "client", client)
-    info = YtDlpVideoInfo(
-        title="Sample video",
-        channel="Sample channel",
-        uploader="alice",
-        duration=1,
-        timestamp=0,
-        thumbnail="",
-        description="",
-        channel_id="sample",
-    )
-    for url in (primary, backup):
-        downloader.info_cache[url, "best", False] = info
-
-    source = getattr(downloader, method)(primary, backup_urls=(backup,))
-    assert attempts == []
-    path = await source.get_path()
-    assert path.read_bytes() == b"clip"
-    assert attempts == [primary, backup]
-    assert list(tmp_path.iterdir()) == [path]

@@ -47,7 +47,7 @@ astrbot_plugin_parser/
 │   ├── downloaders/                 # 媒体下载和清理
 │   ├── renderer/                    # 预览卡片和搜索结果图片
 │   ├── utils/                       # 共享工具
-│   ├── smoke/                       # 手动启用的在线冒烟测试
+│   ├── test_live_parser.py          # 手动启用的在线冒烟测试
 │   ├── test_main_*.py               # main.py 的消息与命令入口
 │   └── test_<module>.py             # core 顶层模块，例如 test_web_controller.py
 ├── _conf_schema.json               # AstrBot 配置项定义和初始平台条目
@@ -115,7 +115,7 @@ astrbot_plugin_parser/
 
 ### 5. 添加测试并更新说明
 
-在 `tests/parsers/test_<平台名>.py` 添加离线用例。面向用户发布新平台支持时，更新 README 的适配矩阵和 `CHANGELOG.md`。如平台同时支持搜索，也应更新搜索能力说明和对应测试。
+按 `core/parsers/` 的平台结构在 `tests/parsers/` 添加离线用例。单文件实现对应 `test_<平台名>.py`，包实现对应 `<平台名>/` 测试包，按需使用 `test_parser.py`、`test_search.py`、`test_login.py` 等文件。面向用户发布新平台支持时，更新 README 的适配矩阵和 `CHANGELOG.md`。如平台同时支持搜索，也应更新搜索能力说明和对应测试。
 
 参考 [测试目录](tests/parsers)、[适配矩阵](README.md) 和 [更新日志](CHANGELOG.md)。
 
@@ -264,6 +264,8 @@ async with self.session.get(url, headers=headers) as response:
 
 - 直链缓存由 `download_http()` 处理。显式提供 `file_name` 时使用指定名称，自动命名时依次采用可识别的 URL 后缀、文件头、响应 `Content-Type` 和 `default_suffix`。 [直链下载](core/downloaders/common.py) · [文件工具](core/utils/media_files.py)
 
+- 下载器专属用例放在 `tests/downloaders/test_<模块名>.py`。直链缓存和备用地址等共用行为在 `test_common.py` 中对各 HTTP 下载器运行同一组用例。 [下载器测试](tests/downloaders/)
+
 - 需要使用 HTTPX 时，可从 `core.downloaders` 导入 `HttpxDownloader` 下载 HTTP(S) 直链。媒体直链需要浏览器指纹时，可使用 `CurlCffiDownloader`，并通过 `impersonate` 选择浏览器，默认值为 `"chrome"`。通过 MeTube 服务下载时，使用 `MetubeDownloader` 提交任务并取回文件。独立下载器都要注册 `close` 回调。 [HTTPX 下载器](core/downloaders/httpx.py) · [curl_cffi 下载器](core/downloaders/curl_cffi.py) · [MeTube 下载器](core/downloaders/metube.py)
 
 - 媒体组件的 `size` 记录解析阶段已知的文件大小，未知时为 `0`。下载完成后，可从 `MediaUpdate.size_bytes` 读取本地文件的实际大小。 [内容模型](core/models/content.py) · [加载结果](core/models/media.py)
@@ -325,7 +327,7 @@ except ServiceUnavailableError:
 
 ## 测试
 
-在 `tests/parsers` 复用 `make_parser`、`http`、`response` 和 `downloader` fixtures。从 `search_url()` 走到 `parse()`，通过模拟 HTML、JSON 或 SDK 响应断言实际生成的结果。为新增的链接类型、回退路径和预期错误补用例。 [共享 fixtures](tests/parsers/conftest.py) · [知乎回归测试](tests/parsers/test_zhihu.py)
+在 `tests/parsers` 复用 `make_parser`、`http`、`response` 和 `downloader` fixtures。从 `search_url()` 走到 `parse()`，通过模拟 HTML、JSON 或 SDK 响应断言实际生成的结果。为新增的链接类型、回退路径和预期错误补用例。 [共享 fixtures](tests/parsers/conftest.py) · [知乎回归测试](tests/parsers/zhihu/)
 
 ```python
 import pytest
@@ -353,6 +355,7 @@ async def test_sample_video(make_parser, http, response, downloader):
 
 ```bash
 python -m pytest -q data/plugins/astrbot_plugin_parser/tests/parsers/test_sample.py
+python -m pytest -q data/plugins/astrbot_plugin_parser/tests/parsers/bilibili
 python -m pytest -q data/plugins/astrbot_plugin_parser/tests
 ```
 
@@ -364,11 +367,11 @@ python -m pytest -q data/plugins/astrbot_plugin_parser/tests --cov=data.plugins.
 
 解析样本统一维护在 `tests/parsers/cases.toml`，使用 `[平台.场景]` 命名。`url` 填平台支持的原始输入，可以是链接、分享文案或作品号，`desc` 用一句话说明测试目的。新增记录会自动纳入离线匹配测试。B 站分集用例可用 `expected_part` 指定应选中的分集。换链时保留 `desc` 描述的场景特征。 [链接样本](tests/parsers/cases.toml) · [离线匹配测试](tests/parsers/test_cases.py)
 
-可公开访问的链接可加 `live = true`，让同一条记录参与在线冒烟。指定 `media = "video"` 等媒体类型可验证解析结果包含对应内容。默认测试使用离线样本、模拟响应和本地 HTTP 服务。在线冒烟需要可访问上游平台的网络，可按平台或场景筛选。 [在线冒烟测试](tests/smoke/test_live.py)
+可公开访问的链接可加 `live = true`，让同一条记录参与在线冒烟。指定 `media = "video"` 等媒体类型可验证解析结果包含对应内容。默认测试使用离线样本、模拟响应和本地 HTTP 服务。在线冒烟需要可访问上游平台的网络，可按平台或场景筛选。 [在线冒烟测试](tests/test_live_parser.py)
 
 WebUI 输入框旁的「测试链接」菜单列出 `cases.toml` 中当前平台的样例。点击样例会用当前平台的配置在线解析。 [链接样本](tests/parsers/cases.toml)
 
 ```bash
-python -m pytest -q data/plugins/astrbot_plugin_parser/tests/smoke/test_live.py --live-parser -k bilibili
-python -m pytest -q "data/plugins/astrbot_plugin_parser/tests/smoke/test_live.py::test_live_parser[bilibili.shared_part]" --live-parser
+python -m pytest -q data/plugins/astrbot_plugin_parser/tests/test_live_parser.py --live-parser -k bilibili
+python -m pytest -q "data/plugins/astrbot_plugin_parser/tests/test_live_parser.py::test_live_parser[bilibili.shared_part]" --live-parser
 ```

@@ -1,21 +1,14 @@
 """Test AcFun videos and community posts."""
 
-import asyncio
 import json
-import socket
-import subprocess
-from shutil import which
 from unittest.mock import call
 from urllib.parse import urlsplit
 
 import pytest
-from aiohttp import web
 
 from data.plugins.astrbot_plugin_parser.core.constants import COMMON_HEADER
-from data.plugins.astrbot_plugin_parser.core.downloaders import YtDlpDownloader
 from data.plugins.astrbot_plugin_parser.core.exception import (
     ParseException,
-    SizeLimitException,
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
     MediaSource,
@@ -411,125 +404,4 @@ async def test_video_extracts_playlist_and_separates_preview_card(
         params={"sourceId": str(acid), "sourceType": 3, "page": 1},
         headers=COMMON_HEADER,
         allow_redirects=False,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["fresh", "legacy-cache", "over-limit", "backup"])
-@pytest.mark.skipif(
-    not which("ffmpeg") or not which("ffprobe"), reason="Requires FFmpeg"
-)
-async def test_video_packages_transport_stream_as_mp4(
-    mode, make_parser_config, tmp_path
-):
-    config = make_parser_config("acfun")
-    headers = {"referer": "https://www.acfun.cn/", "cookie": "example=test"}
-    downloader = YtDlpDownloader(config, headers=headers)
-    legacy_cache_name = "acfun_39477926.mp4"
-    video_name = "acfun_39477926_remuxed.mp4"
-    cached = mode == "legacy-cache"
-    transport_stream = tmp_path / (legacy_cache_name if cached else "sample.ts")
-    await asyncio.to_thread(
-        subprocess.run,
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=32x32",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine",
-            "-t",
-            "1",
-            "-c:v",
-            "mpeg2video",
-            "-c:a",
-            "mp2",
-            "-f",
-            "mpegts",
-            str(transport_stream),
-        ],
-        check=True,
-    )
-
-    segment_requests = []
-
-    async def manifest(request):
-        assert request.headers["Referer"] == headers["referer"]
-        assert request.cookies.get("example") == "test"
-        return web.Response(
-            text="#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
-            "#EXTINF:1,\nsegment0.ts\n#EXTINF:1,\nsegment1.ts\n#EXT-X-ENDLIST\n"
-        )
-
-    async def segment(request):
-        assert request.headers["Referer"] == headers["referer"]
-        assert request.cookies.get("example") == "test"
-        segment_requests.append(request.path)
-        return web.FileResponse(transport_stream)
-
-    app = web.Application()
-    app.router.add_get("/playlist.m3u8", manifest)
-    app.router.add_get("/segment{index}.ts", segment)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    try:
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-            await web.SockSite(runner, listener).start()
-            playlist = f"http://127.0.0.1:{port}/playlist.m3u8"
-            source = downloader.download_hls_video(
-                playlist.replace("/playlist.m3u8", "/missing.m3u8")
-                if mode == "backup"
-                else playlist,
-                video_name=video_name,
-                legacy_cache_name=legacy_cache_name,
-                backup_urls=(playlist,) if mode == "backup" else (),
-            )
-            assert source.url.endswith(
-                "/missing.m3u8" if mode == "backup" else "/playlist.m3u8"
-            )
-            if mode == "over-limit":
-                config.max_size = transport_stream.stat().st_size + 1
-                with pytest.raises(SizeLimitException):
-                    await source.get_path()
-                assert list(tmp_path.iterdir()) == [transport_stream]
-                return
-            result = await source.get_path()
-    finally:
-        await runner.cleanup()
-
-    probe = await asyncio.to_thread(
-        subprocess.run,
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=format_name:stream=codec_name,profile",
-            "-of",
-            "json",
-            str(result),
-        ],
-        capture_output=True,
-        check=True,
-    )
-    media = json.loads(probe.stdout)
-    assert "mp4" in media["format"]["format_name"].split(",")
-    assert media["streams"][0]["codec_name"] == "mpeg2video"
-    assert (media["streams"][1]["codec_name"], media["streams"][1]["profile"]) == (
-        "aac",
-        "LC",
-    )
-    assert result != transport_stream
-    assert (
-        await downloader.download_hls_video(playlist, video_name=video_name) == result
-    )
-    assert sorted(segment_requests) == (
-        [] if cached else ["/segment0.ts", "/segment1.ts"]
     )

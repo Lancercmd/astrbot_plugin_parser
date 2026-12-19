@@ -9,8 +9,11 @@ from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import StickerContent, TextContent
 from data.plugins.astrbot_plugin_parser.core.parsers import QQChannelParser
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
+from data.plugins.astrbot_plugin_parser.core.utils.share import extract_qqchannel_card
 
 POST_URL = "https://pd.qq.com/g/channel123/post/B_post1"
+
+
 DETAIL = {
     "feed": {
         "title": {"contents": [{"text_content": {"text": "Post title"}}]},
@@ -246,3 +249,64 @@ async def test_qqchannel_search_reports_api_failure(make_parser, http, body_resp
 
     with pytest.raises(ParseException):
         await parser.search("topic")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_id", [True, False])
+async def test_qqchannel_routes_card_and_has_preview_fallback(
+    make_parser, http, body_response, with_id
+):
+    parser = make_parser(QQChannelParser)
+    service = ParserService(parser.cfg)
+    service._parsers[parser.platform.name] = parser
+    share_url = "https://pd.qq.com/qqweb/qunpro/share?contentID=PUBLIC"
+    card = extract_qqchannel_card(
+        json.dumps(
+            {
+                "meta": {
+                    "feed": {
+                        "jumpUrl": share_url,
+                        "title": "Preview",
+                        "cover": "https://channel.qpic.cn/cover",
+                        "busiData": json.dumps(
+                            {"share_biz_data": {"feed_id": "B_public123"}}
+                        )
+                        if with_id
+                        else "",
+                    }
+                }
+            }
+        )
+    )
+    assert card is not None
+    http.post.side_effect = [
+        body_response(
+            json.dumps(
+                {
+                    "retcode": 0,
+                    "data": {
+                        "feed": {
+                            "title": {
+                                "contents": [{"text_content": {"text": "Full title"}}]
+                            },
+                            "contents": {
+                                "contents": [{"text_content": {"text": "Full body"}}]
+                            },
+                            "images": [{"url": "https://channel.qpic.cn/detail"}],
+                            "videos": [{"play_url": "https://video.qq.com/clip.mp4"}],
+                        }
+                    },
+                }
+            )
+        )
+    ]
+    result = await service.parse_message(card.url, "test-session", channel_card=card)
+    assert result and result.title == ("Full title" if with_id else "Preview")
+    if with_id:
+        assert result.text == "Full body"
+        assert result.img_contents and result.video_contents
+        assert http.post.call_args.kwargs["json"]["feedId"] == "B_public123"
+    else:
+        assert len(result.img_contents) == 1
+        http.post.assert_not_called()
+    assert await service.parse_message(card.url, "test-session") is None
