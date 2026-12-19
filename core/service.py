@@ -16,6 +16,7 @@ from .config import PluginConfig
 from .exception import ParseException, SizeLimitException, UnsupportedLinkError
 from .models import (
     AudioContent,
+    CodeBlockContent,
     Content,
     FileContent,
     GraphicsContent,
@@ -23,6 +24,7 @@ from .models import (
     LinkContent,
     LoginEvent,
     LoginStatus,
+    MathContent,
     MediaSource,
     MediaUpdate,
     ParseResult,
@@ -309,9 +311,11 @@ class ParserService:
                 elif isinstance(content, GraphicsContent):
                     add(content.text)
                     add(content.alt)
-                elif isinstance(content, TextContent):
+                elif isinstance(content, (TextContent, CodeBlockContent)):
                     add(content.text)
-                elif isinstance(content, (LinkContent, PollContent, QuoteContent)):
+                elif isinstance(
+                    content, (LinkContent, MathContent, PollContent, QuoteContent)
+                ):
                     add(content.plain_text)
                 elif isinstance(content, StickerContent):
                     add(content.fallback_text)

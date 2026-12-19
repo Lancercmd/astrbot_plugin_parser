@@ -29,6 +29,7 @@ const mediaUpdates = [];
 let selectedPlatform;
 let searchKeyword = "";
 let showingSearchCandidates = false;
+let katexReady;
 const searchCoverObserver = new IntersectionObserver((entries, observer) => {
   for (const { isIntersecting, target } of entries) {
     if (!isIntersecting) continue;
@@ -90,10 +91,61 @@ function localText(key, className) {
   return node;
 }
 
+function loadKatex() {
+  katexReady ??= Promise.all([
+    ["link", "href", "katex.min.css", "sha384-Pu5+C18nP5dwykLJOhd2U4Xen7rjScHN/qusop27hdd2drI+lL5KvX7YntvT8yew"],
+    ["script", "src", "katex.min.js", "sha384-2B8pfmZZ6JlVoScJm/5hQfNS2TI/6hPqDZInzzPc8oHpN5SgeNOf4LzREO6p5YtZ"],
+  ].map(([tag, attribute, filename, integrity]) => new Promise((resolve, reject) => {
+    const asset = makeElement(tag);
+    if (tag === "link") asset.rel = "stylesheet";
+    asset[attribute] = `https://cdn.jsdelivr.net/npm/katex@0.16.27/dist/${filename}`;
+    asset.integrity = integrity;
+    asset.crossOrigin = "anonymous";
+    asset.addEventListener("load", resolve, { once: true });
+    asset.addEventListener("error", reject, { once: true });
+    document.head.append(asset);
+  })));
+  return katexReady;
+}
+
+function renderMath(latex, displayMode, fallback) {
+  const node = displayMode
+    ? makeElement("div", "article-math", fallback)
+    : makeElement("span", "", fallback);
+  loadKatex().then(() => {
+    if (node.isConnected) {
+      window.katex.render(latex, node, { displayMode, trust: false, maxSize: 20 });
+    }
+  }).catch(() => { node.textContent = fallback; });
+  return node;
+}
+
 function renderMedia(index, parent, stickerText = null) {
   const container = makeElement("div", stickerText === null ? "item" : "item comment-sticker-block");
   parent.append(container);
   const item = media[index];
+  if (item.kind === "math") {
+    container.append(renderMath(item.latex, item.display, item.text));
+    return;
+  }
+  if (item.kind === "code") {
+    const pre = makeElement("pre", "article-code");
+    const code = makeElement("code", "", item.text);
+    if (item.language) code.dataset.language = item.language;
+    pre.append(code);
+    container.append(pre);
+    return;
+  }
+  if (item.inline_parts?.length) {
+    const paragraph = makeElement("p", "copy");
+    for (const part of item.inline_parts) {
+      paragraph.append(typeof part === "string"
+        ? part
+        : renderMath(part.latex, false, `\\(${part.latex}\\)`));
+    }
+    container.append(paragraph);
+    return;
+  }
   if (item.text) container.append(makeElement("p", "copy", item.text));
   if (item.kind === "text") return;
 

@@ -14,7 +14,9 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     VerificationRequiredError,
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
+    CodeBlockContent,
     ImageContent,
+    MathContent,
     MediaSource,
     SearchResult,
     TextContent,
@@ -45,7 +47,7 @@ from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, downlo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("parser_type", "url", "page"),
+    ("parser_type", "url", "page", "code_type"),
     [
         (
             CNBlogsParser,
@@ -53,6 +55,7 @@ from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, downlo
             '<h1 id="cb_post_title_url">Article</h1><div id="cnblogs_post_body">'
             '<pre>  code\n    indented</pre><img src="//img2024.cnblogs.com/p.png">'
             "<p>After</p></div>",
+            CodeBlockContent,
         ),
         (
             CSDNParser,
@@ -60,11 +63,12 @@ from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, downlo
             '<h1 id="articleContentId">Article</h1><div id="content_views">'
             '<pre>  code\n    indented</pre><img src="//i-blog.csdnimg.cn/p.png">'
             "<p>After</p></div>",
+            TextContent,
         ),
     ],
 )
 async def test_dev_articles_keep_code_and_inline_image_order(
-    make_parser, http, body_response, parser_type, url, page
+    make_parser, http, body_response, parser_type, url, page, code_type
 ):
     parser = make_parser(parser_type)
     http.get.side_effect = [body_response(page + "<aside>Unrelated</aside>")]
@@ -73,9 +77,66 @@ async def test_dev_articles_keep_code_and_inline_image_order(
     assert result.title == "Article"
     assert result.text == "  code\n    indented\nAfter"
     assert [type(item) for item in result.contents] == [
-        TextContent,
+        code_type,
         ImageContent,
         TextContent,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cnblogs_preserves_formula_modes_and_code_language(
+    make_parser, http, body_response
+):
+    parser = make_parser(CNBlogsParser)
+    http.get.side_effect = [
+        body_response(
+            '<h1 id="cb_post_title_url">Article</h1><div id="cnblogs_post_body">'
+            r'<p>Before <span class="math inline">\(z_i\)</span> after.</p>'
+            '<div class="math display">'
+            r"\[L = -\sum_{i=1}^{K} y_i \log \hat{y}_i"
+            "\n" + r"\]" + "</div>"
+            '<pre><code class="language-python">if a &lt; b:<br>    print(a)\n</code></pre>'
+            "</div>"
+        )
+    ]
+    url = CASES["cnblogs"]["formula"].url
+    result = await parser.parse(*parser.search_url(url))
+
+    sentence, formula, code = result.contents
+    assert isinstance(sentence, TextContent)
+    assert sentence.inline_parts == ("Before ", MathContent("z_i"), " after.")
+    assert formula == MathContent(r"L = -\sum_{i=1}^{K} y_i \log \hat{y}_i", True)
+    assert code == CodeBlockContent("if a < b:\n    print(a)\n", "python")
+    assert result.text == f"{sentence.text}\n{formula.plain_text}\n{code.text}"
+
+
+@pytest.mark.asyncio
+async def test_cnblogs_keeps_direct_videos_in_article_order(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(CNBlogsParser)
+    webm_url = "https://gitee.com/ada/book/raw/master/assets/demo.webm"
+    mp4_url = "https://www.cnblogs.com/assets/demo.mp4"
+    http.get.side_effect = [
+        body_response(
+            '<h1 id="cb_post_title_url">Article</h1><div id="cnblogs_post_body">'
+            "<p>Before</p><video>"
+            '<source src="https://gitee.com.example.invalid/other.webm">'
+            f'<source src="{webm_url}" type="video/webm">'
+            '</video><p>Between</p><video src="/assets/demo.mp4"></video>'
+            "<p>After</p></div>"
+        )
+    ]
+    url = CASES["cnblogs"]["video"].url
+    result = await parser.parse(*parser.search_url(url))
+
+    before, webm, between, mp4, after = result.contents
+    assert [before.text, between.text, after.text] == ["Before", "Between", "After"]
+    assert [video.format for video in result.video_contents] == ["webm", "mp4"]
+    assert result.send_groups[0].contents[1:] == [before, webm, between, mp4, after]
+    assert downloader.download.call_args_list == [
+        call(webm_url, default_suffix=".webm", headers={"Referer": result.url}),
+        call(mp4_url, default_suffix=".mp4", headers={"Referer": result.url}),
     ]
 
 

@@ -29,11 +29,13 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
     Author,
+    CodeBlockContent,
     Comment,
     ImageContent,
     LivePhotoContent,
     LoginEvent,
     LoginStatus,
+    MathContent,
     MediaSource,
     ParseResult,
     Platform,
@@ -261,6 +263,47 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
         denied_download = await controller.download()
     assert denied_result.status_code == denied_download.status_code == 404
     assert json.loads(bytes(denied_download.body))["message"] == "expiredResult"
+
+
+@pytest.mark.asyncio
+async def test_parse_serializes_article_math_and_code(
+    controller: WebController, monkeypatch: pytest.MonkeyPatch
+):
+    platform = Platform("cnblogs", "CNBlogs")
+    formula = MathContent(r"\sum_{i=1}^K x_i", display=True)
+    code = CodeBlockContent("if a < b:\n    print(a)\n", "python")
+    sentence = TextContent(
+        r"Before \(z_i\) after.",
+        inline_parts=("Before ", MathContent("z_i"), " after."),
+    )
+    parsed = ParseResult(platform, contents=[sentence, formula, code])
+    monkeypatch.setattr(controller.service, "parse_url", AsyncMock(return_value=parsed))
+    monkeypatch.setattr(controller.service, "enabled_platforms", lambda: [platform])
+
+    with bind_request({"text": "article URL", "platform": "cnblogs"}):
+        response = await controller.parse()
+    job_id = json.loads(bytes(response.body))["id"]
+    task = controller.jobs[job_id].task
+    assert task is not None
+    await task
+    with bind_request(query=f"id={job_id}"):
+        response = await controller.result()
+
+    payload = json.loads(bytes(response.body))
+    assert payload["result"]["items"] == [0, 1, 2]
+    inline, display, block = payload["media"]
+    assert inline["kind"] == "text"
+    assert inline["inline_parts"] == ["Before ", {"latex": "z_i"}, " after."]
+    assert (display["kind"], display["latex"], display["display"]) == (
+        "math",
+        formula.latex,
+        True,
+    )
+    assert (block["kind"], block["text"], block["language"]) == (
+        "code",
+        code.text,
+        "python",
+    )
 
 
 @pytest.mark.asyncio

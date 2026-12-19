@@ -40,7 +40,9 @@ class ParserPlugin(Star):
         super().__init__(context)
         self.cfg = PluginConfig(config, context=context)
         self.service = ParserService(self.cfg)
-        self.sender = MessageSender(self.cfg, self.service)
+        self.sender = MessageSender(
+            self.cfg, self.service, render_html=self.html_render
+        )
         self.search_renderer = SearchCandidateRenderer(self.cfg)
         self.arbiter = EmojiLikeArbiter()
         self.web_controller = WebController(context, self.cfg, self.service)

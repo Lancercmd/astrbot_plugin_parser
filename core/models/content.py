@@ -12,6 +12,21 @@ class Content:
     __slots__ = ()
 
 
+@dataclass(frozen=True, slots=True)
+class MathContent(Content):
+    """A LaTeX expression with its presentation mode."""
+
+    latex: str
+    display: bool = False
+
+    @property
+    def plain_text(self) -> str:
+        """Return LaTeX with delimiters for plain-text clients."""
+        if self.display:
+            return rf"\[{self.latex}\]"
+        return rf"\({self.latex}\)"
+
+
 @dataclass(repr=False, slots=True, eq=False)
 class TextContent(Content):
     """文本内容"""
@@ -20,9 +35,19 @@ class TextContent(Content):
     """正文"""
     export_filename: str | None = field(default=None, kw_only=True)
     """Optional filename for a UTF-8 text export."""
+    inline_parts: tuple[str | MathContent, ...] = field(default=(), kw_only=True)
+    """Ordered text and formulas when the text contains inline math."""
 
     def __repr__(self) -> str:
         return f"TextContent(text={self.text})"
+
+
+@dataclass(frozen=True, slots=True)
+class CodeBlockContent(Content):
+    """Preformatted code with an optional language identifier."""
+
+    text: str
+    language: str = ""
 
 
 @dataclass(frozen=True, slots=True)

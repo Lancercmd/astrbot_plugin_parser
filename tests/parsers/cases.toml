@@ -388,6 +388,16 @@ url = "https://m.hupu.com/bbs-share/639669147.html"
 desc = "博客园 TreeSet 源码分析文章。"
 url = "https://www.cnblogs.com/skywang12345/p/3311268.html"
 
+[cnblogs.formula]
+desc = "博客园公式渲染测试文章。"
+url = "https://www.cnblogs.com/iris-water/p/24006465"
+
+[cnblogs.video]
+desc = "博客园内嵌 WebM 视频测试文章。"
+url = "https://www.cnblogs.com/netcasewqs/p/23930914"
+live = true
+media = "video"
+
 [toutiao.article]
 desc = "今日头条公开文章。"
 url = "https://m.toutiao.com/article/6863086363596554759/"

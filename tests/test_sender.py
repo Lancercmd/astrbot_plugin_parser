@@ -13,9 +13,11 @@ from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from data.plugins.astrbot_plugin_parser.core import sender as sender_module
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
+    CodeBlockContent,
     Comment,
     ImageContent,
     LivePhotoContent,
+    MathContent,
     MediaSource,
     ParseResult,
     Platform,
@@ -53,6 +55,55 @@ async def test_send_exports_text_as_utf8_with_the_requested_filename(
     path = Path(await attachment.get_file())
     assert path.read_bytes() == chapter.text.encode("utf-8")
     event.track_temporary_local_file.assert_called_once_with(str(path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("render_outcome", ["image", "error", "invalid"])
+async def test_article_math_chat_delivery_and_fallback(
+    make_parser_config, plugin_dir, tmp_path, render_outcome
+):
+    config = make_parser_config("cnblogs")
+    config.resource_dir = plugin_dir / "resources"
+    screenshot = tmp_path / "article.png"
+    if render_outcome == "invalid":
+        screenshot.write_text("Upstream render error", encoding="utf-8")
+    else:
+        PILImage.new("RGB", (16, 16), "white").save(screenshot)
+    render = AsyncMock(
+        return_value=str(screenshot),
+        side_effect=RuntimeError("Render unavailable")
+        if render_outcome == "error"
+        else None,
+    )
+    sender = sender_module.MessageSender(
+        config, ParserService(config), render_html=render
+    )
+    event = Mock(send=AsyncMock(), chain_result=lambda segments: segments)
+    formula = MathContent(r"\sum_i y_i", display=True)
+    inline = TextContent(
+        r"Before \(z_i\).", inline_parts=("Before ", MathContent("z_i"), ".")
+    )
+    code = CodeBlockContent("if a < b:\n    print(a)", "python")
+    result = ParseResult(
+        Platform("cnblogs", "CNBlogs"),
+        contents=[inline, formula, code],
+        send_groups=[SendGroup(contents=[inline, formula, code], render_card=False)],
+    )
+
+    assert await sender.send_parse_result(event, result)
+
+    render.assert_awaited_once()
+    [chain] = [call.args[0] for call in event.send.await_args_list]
+    if render_outcome != "image":
+        assert [item.text for item in chain] == [
+            inline.text,
+            f"\n{formula.plain_text}\n",
+            f"\n{code.text}\n",
+        ]
+    else:
+        assert isinstance(chain[0], Image)
+        assert chain[1].text == f"\n{code.text}\n"
+        event.track_temporary_local_file.assert_called_once_with(str(screenshot))
 
 
 @pytest.mark.asyncio

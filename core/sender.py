@@ -1,14 +1,17 @@
 """Deliver parsed results to chat."""
 
 import base64
-from asyncio import to_thread
+from asyncio import timeout, to_thread
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
 from uuid import uuid4
 
 import botpy.message
 from botpy.http import Route
+from PIL import Image as PILImage
 
 from astrbot.api import logger
 from astrbot.core.message.components import (
@@ -38,11 +41,14 @@ from .exception import (
 )
 from .models import (
     AudioContent,
+    CodeBlockContent,
+    Content,
     FileContent,
     GraphicsContent,
     ImageContent,
     LinkContent,
     LivePhotoContent,
+    MathContent,
     MediaSource,
     ParseResult,
     PollContent,
@@ -66,10 +72,17 @@ class MessageSender:
     Parsing and content selection are handled by the parser service.
     """
 
-    def __init__(self, config: PluginConfig, service: ParserService):
+    def __init__(
+        self,
+        config: PluginConfig,
+        service: ParserService,
+        *,
+        render_html: Callable[..., Awaitable[str]] | None = None,
+    ):
         self.cfg = config
         self.service = service
         self.renderer = service.renderer
+        self.render_html = render_html
         self.search_selections = SearchSelectionManager(self.recall_search_candidates)
 
     async def send_search_candidates(
@@ -183,10 +196,77 @@ class MessageSender:
         if result.repost and not result.send_groups:
             yield from MessageSender._iter_contents(result.repost)
 
+    async def _render_math_sections(
+        self, contents: Sequence[Content], event: AstrMessageEvent
+    ) -> AsyncIterator[Content | Image]:
+        def is_article_text(content: Content) -> bool:
+            return isinstance(content, MathContent) or (
+                isinstance(content, TextContent) and not content.export_filename
+            )
+
+        render_html = self.render_html
+        template: str | None = None
+        for is_text, items in groupby(contents, key=is_article_text):
+            section = list(items)
+            has_math = is_text and any(
+                isinstance(item, MathContent)
+                or (isinstance(item, TextContent) and item.inline_parts)
+                for item in section
+            )
+            if render_html is not None and has_math:
+                blocks = []
+                for item in section:
+                    if isinstance(item, MathContent):
+                        parts = (item,)
+                        display = item.display
+                    elif isinstance(item, TextContent):
+                        parts = item.inline_parts or (item.text,)
+                        display = False
+                    else:
+                        continue
+                    blocks.append(
+                        {
+                            "display": display,
+                            "parts": [
+                                part
+                                if isinstance(part, str)
+                                else {"latex": part.latex, "text": part.plain_text}
+                                for part in parts
+                            ],
+                        }
+                    )
+                try:
+                    if template is None:
+                        template = await to_thread(
+                            (self.cfg.resource_dir / "article_math.html").read_text,
+                            encoding="utf-8",
+                        )
+                    async with timeout(15):
+                        path = Path(
+                            await render_html(
+                                template,
+                                {"blocks": blocks},
+                                return_url=False,
+                                options={"quality": 85},
+                                umo=event.unified_msg_origin,
+                            )
+                        )
+                    event.track_temporary_local_file(str(path))
+                    with await to_thread(PILImage.open, path) as image:
+                        await to_thread(image.verify)
+                except Exception:
+                    logger.exception("Failed to render article math")
+                    render_html = None
+                else:
+                    yield self._image_from_path(path)
+                    continue
+            for item in section:
+                yield item
+
     async def _build_segments(
         self,
         result: ParseResult,
-        contents,
+        contents: Sequence[Content],
         *,
         event: AstrMessageEvent,
     ) -> list[BaseMessageComponent]:
@@ -209,7 +289,16 @@ class MessageSender:
             loaded = {update.source: update async for update in updates}
 
         sent_images: set[MediaSource] = set()
-        for cont in contents:
+        async for cont in self._render_math_sections(contents, event):
+            if isinstance(cont, Image):
+                segs.append(cont)
+                continue
+            if isinstance(cont, MathContent):
+                segs.append(Plain(f"\n{cont.plain_text}\n"))
+                continue
+            if isinstance(cont, CodeBlockContent):
+                segs.append(Plain(f"\n{cont.text}\n"))
+                continue
             if isinstance(cont, TextContent):
                 if cont.export_filename:
                     path = self.cfg.temp_dir / f"parser_text_{uuid4().hex}.txt"

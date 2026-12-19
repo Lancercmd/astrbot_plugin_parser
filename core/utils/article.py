@@ -1,13 +1,14 @@
-"""Convert public article HTML to ordered text and images."""
+"""Convert public article HTML to ordered content."""
 
 import re
+from collections.abc import Callable
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 from bs4.element import Comment, NavigableString, Tag
 
 from ..downloaders import AiohttpDownloader
-from ..models import Content, ImageContent, TextContent
+from ..models import Content, ImageContent, MathContent, TextContent
 from .url import is_trusted_https_url
 
 _BLOCK_TAGS = {
@@ -33,17 +34,20 @@ def article_contents(
     url: str,
     image_domains: tuple[str, ...],
     downloader: AiohttpDownloader,
+    *,
+    parse_special: Callable[[Tag], Content | None] | None = None,
 ) -> list[Content]:
-    """Extract visible text and trusted images in reading order.
+    """Extract visible article content in reading order.
 
     Args:
         body: The article body or an HTML fragment.
         url: Canonical article URL for relative images and the Referer.
         image_domains: Allowed image hosts and their subdomains.
         downloader: Downloader that owns the deferred media requests.
+        parse_special: Optional reader for platform-specific article elements.
 
     Returns:
-        Text and image components in their original order.
+        The article components in their original order.
     """
     if isinstance(body, str):
         body = BeautifulSoup(body, "html.parser")
@@ -53,14 +57,45 @@ def article_contents(
         node.decompose()
     contents: list[Content] = []
     parts: list[str] = []
+    inline_parts: list[str | MathContent] = []
     images: set[str] = set()
-    for node in body.descendants:
+
+    def flush_text() -> None:
+        text = "".join(parts)
+        if inline_parts:
+            inline_parts.append(text.rstrip("\n\r"))
+            text = "".join(
+                part if isinstance(part, str) else part.plain_text
+                for part in inline_parts
+            )
+        else:
+            text = text.strip("\n\r")
+        if text.strip():
+            contents.append(TextContent(text, inline_parts=tuple(inline_parts)))
+        parts.clear()
+        inline_parts.clear()
+
+    nodes = iter(body.descendants)
+    for node in nodes:
         if isinstance(node, NavigableString) and not isinstance(node, Comment):
             value = str(node)
             parts.append(
                 value if node.find_parent("pre") else re.sub(r"\s+", " ", value)
             )
         elif isinstance(node, Tag):
+            if parse_special and (special := parse_special(node)) is not None:
+                for _ in node.descendants:
+                    next(nodes)
+                if isinstance(special, MathContent) and not special.display:
+                    text = "".join(parts)
+                    inline_parts.extend(
+                        (text if inline_parts else text.lstrip("\n\r"), special)
+                    )
+                    parts.clear()
+                else:
+                    flush_text()
+                    contents.append(special)
+                continue
             if node.name in _BLOCK_TAGS:
                 parts.append("\n")
             elif node.name == "img":
@@ -79,10 +114,7 @@ def article_contents(
                     image_url, image_domains
                 ):
                     continue
-                value = "".join(parts).strip("\n\r")
-                if value.strip():
-                    contents.append(TextContent(value))
-                parts.clear()
+                flush_text()
                 images.add(image_url)
                 contents.append(
                     ImageContent(
@@ -91,7 +123,5 @@ def article_contents(
                         )
                     )
                 )
-    value = "".join(parts).strip("\n\r")
-    if value.strip():
-        contents.append(TextContent(value))
+    flush_text()
     return contents

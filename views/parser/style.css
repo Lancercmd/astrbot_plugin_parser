@@ -292,6 +292,17 @@ button:disabled { opacity: .55; cursor: default; }
 .share-feedback:empty { opacity: 0; }
 .avatar { width: 25px; height: 25px; object-fit: cover; border-radius: 50%; }
 .copy { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; margin: 12px 0; }
+.article-math, .article-code { overflow-x: auto; margin: 0; }
+.article-math { padding: 2px 0; }
+.article-math .katex-display { margin: 8px 0; }
+.article-code {
+  padding: 12px 14px;
+  background: var(--hover-tint);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  line-height: 1.55;
+  tab-size: 4;
+}
 .items { display: grid; gap: 14px; margin: 14px 0; }
 .item { min-width: 0; }
 .item:empty { display: none; }

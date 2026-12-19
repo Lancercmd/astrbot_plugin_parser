@@ -2,12 +2,14 @@
 
 from .content import (
     AudioContent,
+    CodeBlockContent,
     Content,
     FileContent,
     GraphicsContent,
     ImageContent,
     LinkContent,
     LivePhotoContent,
+    MathContent,
     PollContent,
     PollOption,
     QuoteContent,
@@ -30,6 +32,7 @@ from .search import SearchBatch, SearchResult
 __all__ = [
     "AudioContent",
     "Author",
+    "CodeBlockContent",
     "Comment",
     "Content",
     "FileContent",
@@ -39,6 +42,7 @@ __all__ = [
     "LivePhotoContent",
     "LoginEvent",
     "LoginStatus",
+    "MathContent",
     "MediaSource",
     "MediaUpdate",
     "ParseResult",

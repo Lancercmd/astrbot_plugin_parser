@@ -37,6 +37,7 @@ from .exception import (
 )
 from .models import (
     AudioContent,
+    CodeBlockContent,
     Comment,
     FileContent,
     GraphicsContent,
@@ -44,6 +45,7 @@ from .models import (
     LinkContent,
     LivePhotoContent,
     LoginStatus,
+    MathContent,
     MediaSource,
     ParseResult,
     Platform,
@@ -78,7 +80,7 @@ class WebMedia:
     """Track the publication state of a content item in the plugin view."""
 
     kind: str
-    content: TextContent | MediaSource
+    content: TextContent | MathContent | CodeBlockContent | MediaSource
     status: str = "pending"
     preview_url: str | None = None
     path: Path | None = None
@@ -113,11 +115,15 @@ class WebMedia:
             content if isinstance(content, (AudioContent, VideoContent)) else None
         )
         duration = playback.duration if playback is not None else 0
-        return {
+        payload = {
             "kind": self.kind,
-            "text": content.text
-            if isinstance(content, (TextContent, GraphicsContent))
-            else None,
+            "text": (
+                content.plain_text
+                if isinstance(content, MathContent)
+                else content.text
+                if isinstance(content, (TextContent, CodeBlockContent, GraphicsContent))
+                else None
+            ),
             "alt": content.alt
             if isinstance(content, (ImageContent, GraphicsContent))
             else None,
@@ -135,6 +141,16 @@ class WebMedia:
             "album": content.album if isinstance(content, AudioContent) else None,
             "size_bytes": self.size_bytes,
         }
+        if isinstance(content, MathContent):
+            payload.update(latex=content.latex, display=content.display)
+        elif isinstance(content, CodeBlockContent):
+            payload["language"] = content.language
+        elif isinstance(content, TextContent) and content.inline_parts:
+            payload["inline_parts"] = [
+                part if isinstance(part, str) else {"latex": part.latex}
+                for part in content.inline_parts
+            ]
+        return payload
 
 
 @dataclass(slots=True)
@@ -584,6 +600,10 @@ class WebController:
                     continue
                 if isinstance(content, TextContent):
                     indexes.append(add_media(WebMedia("text", content, status="ready")))
+                    continue
+                if isinstance(content, (MathContent, CodeBlockContent)):
+                    kind = "math" if isinstance(content, MathContent) else "code"
+                    indexes.append(add_media(WebMedia(kind, content, status="ready")))
                     continue
                 if isinstance(
                     content, (LinkContent, PollContent, QuoteContent, StickerContent)
