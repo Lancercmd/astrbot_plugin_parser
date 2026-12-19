@@ -289,6 +289,90 @@ async def test_taptap_comment_emoji_preserves_text_order_and_actual_pictures(
 
 
 @pytest.mark.asyncio
+async def test_taptap_resolves_plain_comment_emoji_and_preserves_unknown_tokens(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(TapTapParser)
+    parser.cfg.rules.max_comments = 1
+    url = CASES["taptap"]["moment"].url
+    post_id = url.rsplit("/", 1)[-1]
+    token = "[表情_斜眼笑]"
+    unknown = "[表情_未知]"
+    image_url = (
+        "https://img.tapimg.com/market/images/d1b1dcc88719f6c9a639728cde152c4b.png"
+    )
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
+        url, AsyncMock()
+    )
+    http.get.side_effect = [
+        body_response(
+            json.dumps(
+                {"data": {"moment": {"id_str": post_id, "topic": {"title": "Post"}}}}
+            )
+        ),
+        body_response(
+            json.dumps(
+                {
+                    "data": {
+                        "list": [
+                            {
+                                "contents": {
+                                    "json": [
+                                        {
+                                            "type": "paragraph",
+                                            "children": [
+                                                {
+                                                    "text": f"Before {token} after {unknown}"
+                                                }
+                                            ],
+                                        }
+                                    ]
+                                },
+                                "child_posts": [
+                                    {"contents": {"json": [{"text": token}]}},
+                                    {
+                                        "contents": {
+                                            "json": [
+                                                {
+                                                    "type": "tap_emoji",
+                                                    "text": "",
+                                                    "children": [{"text": token}],
+                                                    "info": {
+                                                        "img": {
+                                                            "original_url": image_url
+                                                        }
+                                                    },
+                                                }
+                                            ]
+                                        }
+                                    },
+                                ],
+                            }
+                        ]
+                    }
+                }
+            )
+        ),
+    ]
+
+    result = await parser.parse(*parser.search_url(url))
+
+    (comment,) = result.comments
+    before, sticker, after = comment.body
+    assert isinstance(before, TextContent) and before.text == "Before "
+    assert isinstance(sticker, StickerContent) and sticker.layout == "inline"
+    assert sticker.fallback_text == token and sticker.source.url == image_url
+    assert isinstance(after, TextContent) and after.text == f" after {unknown}"
+    assert comment.text == f"Before {token} after {unknown}"
+    assert not comment.pictures
+    for reply in comment.replies:
+        (reply_sticker,) = reply.body
+        assert isinstance(reply_sticker, StickerContent)
+        assert reply.text == token and reply_sticker.source is sticker.source
+    downloader.download.assert_called_once_with(image_url, default_suffix=".png")
+
+
+@pytest.mark.asyncio
 async def test_taptap_resolves_pinned_video_as_hls(
     make_parser, http, body_response, ytdlp_downloader
 ):

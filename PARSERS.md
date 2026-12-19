@@ -100,6 +100,8 @@ Discourse 主题首帖和随主题返回的跟帖。部分内容会报告登录�
 
 支持免登录搜索社区动态和视频帖。搜索候选沿用 TapTap 返回的顺序，选中后预览动态正文、媒体和评论。封面按需加载。
 
+评论和回复中以普通文字返回的 `[表情_…]` 标记使用 TapTap 网页端内置表情映射，未知标记保留原文。
+
 实现见 [taptap.py](core/parsers/taptap.py)。测试见 [社区帖子测试](tests/parsers/test_community_posts.py)。
 
 ## 虎扑

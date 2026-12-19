@@ -3,7 +3,7 @@
 import json
 from collections.abc import Iterator
 from itertools import groupby
-from re import Match, fullmatch, search
+from re import Match, findall, fullmatch, search
 from typing import Any, ClassVar
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -28,7 +28,7 @@ from ..models import (
     TextContent,
     VideoContent,
 )
-from ..utils.comments import parse_comment_count
+from ..utils.comments import catalog_comment_body, parse_comment_count
 from ..utils.media_files import generate_file_name
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import fetch_public_page
@@ -48,6 +48,75 @@ _WEB_HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 _MEDIA_DOMAINS = ("taptap.cn", "taptap.com", "tapimg.com")
+_TAPTAP_EMOJI_TOKEN = r"\[表情_[^\[\]\r\n]+\]"
+# Built-in inline emoji from the TapTap web client.
+# https://assets.tapimg.com/apps/web-app-next/_nuxt/app-shared.3R7gpB7W.js
+_TAPTAP_EMOJI_URLS = {
+    token: f"https://img.tapimg.com/market/images/{filename}"
+    for token, filename in {
+        "[表情_微笑]": "0f170d4b1ecf80c267e5a44b5992a199.png",
+        "[表情_开心]": "48516f625646b5ea2c66f0cab3c9c52a.png",
+        "[表情_酷]": "edd50e702f508971043f5619f686740e.png",
+        "[表情_斜眼笑]": "d1b1dcc88719f6c9a639728cde152c4b.png",
+        "[表情_大笑]": "926e61cb56225243b1486de286dec918.png",
+        "[表情_吃瓜]": "d07b262774c8a022a7dddbc39683da6b.png",
+        "[表情_吐舌头]": "945b09ff7a33dc3966007a3e87896ebf.png",
+        "[表情_期待]": "d26b9c5d2d83fec7f865b827ab8bf3ac.png",
+        "[表情_流口水]": "f0320a0494447e27b7123a94b6cbcecf.png",
+        "[表情_尬笑]": "ec76b6afa6044c52412cb02b77ec74e0.png",
+        "[表情_泪目]": "210616a5579a37160baaf2d9d0028664.png",
+        "[表情_震惊]": "acb03070b88f226e32b8dcfac901617c.png",
+        "[表情_豹哭]": "7a440cbe4c6a7f5ef638d4cd933e4c15.png",
+        "[表情_惊恐]": "48b4972c071bcb2f7aa4090588ef01a8.png",
+        "[表情_石化]": "d02944d26ae82731651316676ca6dd45.png",
+        "[表情_生气]": "24f2b24c5043d63f5f2db8bd62b8e3de.png",
+        "[表情_晕了]": "f3025b3b558aff43829d17bca18b7efe.png",
+        "[表情_困]": "9f56132dbf2b6b78dab54d00ab2157ba.png",
+        "[表情_看我的]": "68859b6a042187b719b1fed6a9c32f9a.png",
+        "[表情_吐]": "59151d597c6f97e7d1d9813bdf8f635b.png",
+        "[表情_汗]": "83aae3b303b53f2e05194d4ffd873132.png",
+        "[表情_暗中观察]": "b344897f6039512f2a9dcdc052cf35e8.png",
+        "[表情_坏笑]": "c0a1dad46508c96c7e68d437a6bbce01.png",
+        "[表情_翻白眼]": "14f5ceac32aed4a0123b4c8dd0daecf1.png",
+        "[表情_捂脸哭]": "83aa452eea88b5c64df710bca367b7e9.png",
+        "[表情_叹气]": "9598a6cd4e4eba8470eb1520ed6a885d.png",
+        "[表情_疑惑]": "aa4357ae1c8077400ac415cfee3810d9.png",
+        "[表情_歪嘴笑]": "d3bbb5202770ca4a6e8c4d2f1df241fa.png",
+        "[表情_致敬]": "fc1787cfdb43044c70533912ec2b76be.png",
+        "[表情_举手]": "f5a3260d8fbce51f2b52df672cd9be03.png",
+        "[表情_狗头]": "a5aee440f53d1d44bf40658f0983769e.png",
+        "[表情_喷]": "fbe70c84077cafe9147ef69c75ef0a66.png",
+        "[表情_送花]": "68b3dc8473df915ad2b85da5efef4f56.png",
+        "[表情_嫌弃]": "3b98294830b76e0c70e2ce54eda41ab0.png",
+        "[表情_思考]": "b619f76842238d6eb4d2f51733ac8ad3.png",
+        "[表情_丑竟己]": "c5a8216903140825d6cff93e037f52e0.png",
+        "[表情_柠檬]": "bb1b72ae61b5fbf866bce986461de327.png",
+        "[表情_菜]": "38c9248c34f7b24ecb762e3f631653ca.png",
+        "[表情_+1]": "7cbfde4f152f94a4b8e3d70bb80683e4.png",
+        "[表情_猫咪举手]": "a3c0b426c5410082eae426404982cc0e.png",
+        "[表情_草]": "653008b158e0c4264fa9c8bf79169d07.png",
+        "[表情_ohh]": "7534bbf0cedbd72eca103f9156a84899.png",
+        "[表情_星星眼]": "49174c5480690cc48faea772549a81e0.png",
+        "[表情_可爱]": "86e3f28f5dddd78c532e8c470622c845.png",
+        "[表情_羞涩]": "352e2ecd3ca5920bc6b3b85d039155ac.png",
+        "[表情_冷漠]": "e1e1b4338e93daed92ef8caccc555f42.png",
+        "[表情_委屈]": "ebc997fe92ead058d5539173915fa9b8.png",
+        "[表情_怒]": "81120b7c79fab8f9b5b5784fa1fbfcec.png",
+        "[表情_死机]": "ffe3a048ef7da7deefaa56b91a1be2a8.png",
+        "[表情_佛了]": "94d512d1473ccfa646b123476fc2edd1.png",
+        "[表情_wink]": "8aefd1b208b5e20fd64983ac7f9b8e77.png",
+        "[表情_裂开]": "164f9c5ffd8d861aa20ba60bbdb4147f.png",
+        "[表情_灵光一闪]": "0c2bf265bcd77cea910d717f09afd983.png",
+        "[表情_比心]": "a272560c8c816575cd8af72d0df6bbf1.png",
+        "[表情_点赞]": "ad046261c0249e70312f834776938fe0.png",
+        "[表情_祈祷]": "464a42984b0c1f0825ba7e3d46fd755f.png",
+        "[表情_加油]": "9de3085956af9905c5c28be43051a286.png",
+        "[表情_惊吓]": "ce990d064d21daa469b3ad9cd9965699.png",
+        "[表情_笑哭了]": "fe6f919040230da917dbf963c1cb67d4.png",
+        "[表情_恶魔]": "b9d9b9f3548f95a2f42f535664c77b0c.png",
+        "[表情_不好意思]": "88e686862ac96847012247fe1b5236f6.png",
+    }.items()
+}
 
 
 class TapTapParser(BaseParser):
@@ -321,10 +390,16 @@ class TapTapParser(BaseParser):
             key=lambda part: isinstance(part, str),
         ):
             if is_text:
-                body.append(
-                    TextContent(
-                        "".join(part for part in items if isinstance(part, str))
+                text = "".join(part for part in items if isinstance(part, str))
+                body.extend(
+                    catalog_comment_body(
+                        text,
+                        findall(_TAPTAP_EMOJI_TOKEN, text),
+                        _TAPTAP_EMOJI_URLS,
+                        self.downloader,
+                        sticker_sources,
                     )
+                    or (TextContent(text),)
                 )
             else:
                 body.extend(part for part in items if isinstance(part, StickerContent))
@@ -422,7 +497,14 @@ class TapTapParser(BaseParser):
                     image = url
             if sticker_sources is not None and part.get("type") == "tap_emoji":
                 label = part.get("text")
-                fallback = (label.strip() if isinstance(label, str) else "") or "[表情]"
+                fallback = label.strip() if isinstance(label, str) else ""
+                if not fallback:
+                    match part:
+                        case {"children": [{"text": str(label)}]}:
+                            fallback = label.strip()
+                        case {"info": {"identifier": str(label)}}:
+                            fallback = label.strip()
+                fallback = fallback or "[表情]"
                 source = None
                 if image:
                     source = sticker_sources.get(image)
