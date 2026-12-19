@@ -360,13 +360,9 @@ url = "https://store.steampowered.com/app/2358720/"
 desc = "V2EX 公开主题。"
 url = "https://www.v2ex.com/t/1246997"
 
-[hupu.thread]
-desc = "虎扑 LPL 公开赛后主帖。"
-url = "https://bbs.hupu.com/644506852.html"
-
 [taptap.moment]
-desc = "TapTap 动态链接，包含正文、视频和评论。"
-url = "https://www.taptap.cn/moment/882334670438535143"
+desc = "TapTap 动态图文帖"
+url = "https://www.taptap.cn/moment/882580330047866667"
 
 [taptap.explore]
 desc = "TapTap 探索区视频帖。"
@@ -375,6 +371,10 @@ url = "https://www.taptap.cn/explore/314449397112898515"
 [linuxdo.topic]
 desc = "Linux DO 主题链接。"
 url = "https://linux.do/t/topic/3281768"
+
+[hupu.thread]
+desc = "虎扑公开主帖"
+url = "https://bbs.hupu.com/643943485.html"
 
 [hupu.mobile]
 desc = "虎扑 NBA 公开主帖的移动端链接。"
@@ -464,7 +464,7 @@ url = "https://gitlab.com/gitlab-org/gitlab/-/work_items/1"
 
 [miyoushe.image_post]
 desc = "米游社公开图文帖"
-url = "https://www.miyoushe.com/ys/article/80158562"
+url = "https://www.miyoushe.com/ys/article/58855369"
 live = true
 media = "img"
 
