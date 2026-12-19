@@ -53,6 +53,7 @@ from .models import (
     QuoteContent,
     SearchResult,
     StickerContent,
+    TableContent,
     TextContent,
     VideoContent,
 )
@@ -80,7 +81,7 @@ class WebMedia:
     """Track the publication state of a content item in the plugin view."""
 
     kind: str
-    content: TextContent | MathContent | CodeBlockContent | MediaSource
+    content: TextContent | MathContent | CodeBlockContent | TableContent | MediaSource
     status: str = "pending"
     preview_url: str | None = None
     path: Path | None = None
@@ -119,7 +120,7 @@ class WebMedia:
             "kind": self.kind,
             "text": (
                 content.plain_text
-                if isinstance(content, MathContent)
+                if isinstance(content, (MathContent, TableContent))
                 else content.text
                 if isinstance(content, (TextContent, CodeBlockContent, GraphicsContent))
                 else None
@@ -145,6 +146,8 @@ class WebMedia:
             payload.update(latex=content.latex, display=content.display)
         elif isinstance(content, CodeBlockContent):
             payload["language"] = content.language
+        elif isinstance(content, TableContent):
+            payload.update(headers=content.headers, rows=content.rows)
         elif isinstance(content, TextContent) and content.inline_parts:
             payload["inline_parts"] = [
                 part if isinstance(part, str) else {"latex": part.latex}
@@ -604,6 +607,11 @@ class WebController:
                 if isinstance(content, (MathContent, CodeBlockContent)):
                     kind = "math" if isinstance(content, MathContent) else "code"
                     indexes.append(add_media(WebMedia(kind, content, status="ready")))
+                    continue
+                if isinstance(content, TableContent):
+                    indexes.append(
+                        add_media(WebMedia("table", content, status="ready"))
+                    )
                     continue
                 if isinstance(
                     content, (LinkContent, PollContent, QuoteContent, StickerContent)

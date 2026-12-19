@@ -16,6 +16,8 @@ class Case:
     expected_part: int | None = None
     live: bool = False
     media: str | None = None
+    code_language: str | None = None
+    table_shapes: list[list[int]] | None = None
 
 
 with Path(__file__).with_suffix(".toml").open("rb") as file:

@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 from bs4.element import Comment, NavigableString, Tag
 
 from ..downloaders import AiohttpDownloader
-from ..models import Content, ImageContent, MathContent, TextContent
+from ..models import Content, ImageContent, MathContent, TableContent, TextContent
 from .url import is_trusted_https_url
 
 _BLOCK_TAGS = {
@@ -125,3 +125,44 @@ def article_contents(
                 )
     flush_text()
     return contents
+
+
+def parse_article_table(table: Tag) -> TableContent | None:
+    """Extract an article table with a single header row.
+
+    Args:
+        table: The table element from the article body.
+
+    Returns:
+        The table component, or None for unsupported structures.
+    """
+    if table.select_one("table, [colspan], [rowspan]") is not None:
+        return None
+    rows = table.select(":scope > tr, :scope > :is(thead, tbody, tfoot) > tr")
+    if not rows:
+        return None
+    headers = rows[0].find_all(("th", "td"), recursive=False)
+    if not headers or any(cell.name != "th" for cell in headers):
+        return None
+    values = []
+    for row in rows:
+        cells = row.find_all(("th", "td"), recursive=False)
+        if len(cells) != len(headers):
+            return None
+        row_values = []
+        for cell in cells:
+            chunks = (
+                str(part).replace("\n", " ")
+                if isinstance(part, NavigableString)
+                else "\n"
+                for part in cell.descendants
+                if (isinstance(part, NavigableString) and not isinstance(part, Comment))
+                or (isinstance(part, Tag) and part.name == "br")
+            )
+            row_values.append(
+                "\n".join(
+                    " ".join(line.split()) for line in "".join(chunks).split("\n")
+                )
+            )
+        values.append(tuple(row_values))
+    return TableContent(values[0], tuple(values[1:]))

@@ -295,14 +295,36 @@ button:disabled { opacity: .55; cursor: default; }
 .article-math, .article-code { overflow-x: auto; margin: 0; }
 .article-math { padding: 2px 0; }
 .article-math .katex-display { margin: 8px 0; }
-.article-code {
-  padding: 12px 14px;
+.article-code-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
   background: var(--hover-tint);
   border: 1px solid var(--border);
   border-radius: 8px;
+}
+.article-code {
+  padding: 12px 14px;
   line-height: 1.55;
   tab-size: 4;
 }
+.article-code-copy {
+  width: 32px;
+  min-height: 32px;
+  margin: 5px 5px 0 0;
+}
+.article-table-scroll { overflow-x: auto; }
+.article-table { width: 100%; border-collapse: collapse; }
+.article-table :is(th, td) {
+  min-width: 6rem;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  text-align: start;
+  vertical-align: top;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.article-table th { background: var(--hover-tint); }
 .items { display: grid; gap: 14px; margin: 14px 0; }
 .item { min-width: 0; }
 .item:empty { display: none; }

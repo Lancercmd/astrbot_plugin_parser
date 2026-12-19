@@ -641,6 +641,12 @@
                         "description": "使用代理",
                         "type": "bool",
                         "default": false
+                    },
+                    "cookies": {
+                        "description": "Cookies",
+                        "hint": "可选，手填番茄小说网页版 Cookie。",
+                        "type": "text",
+                        "default": ""
                     }
                 }
             },
@@ -1243,7 +1249,8 @@
             {
                 "__template_key": "fanqie",
                 "enable": false,
-                "use_proxy": false
+                "use_proxy": false,
+                "cookies": ""
             },
             {
                 "__template_key": "toutiao",

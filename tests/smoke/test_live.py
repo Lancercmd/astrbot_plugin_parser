@@ -10,7 +10,11 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.config import PluginConfig
-from data.plugins.astrbot_plugin_parser.core.models import MediaSource
+from data.plugins.astrbot_plugin_parser.core.models import (
+    CodeBlockContent,
+    MediaSource,
+    TableContent,
+)
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, PARSERS, Case
 
 
@@ -72,6 +76,19 @@ async def test_live_parser(
             assert getattr(result, f"{case.media}_contents", ()), (
                 f"Missing {case.media} content"
             )
+        if case.code_language is not None:
+            assert any(
+                isinstance(item, CodeBlockContent)
+                and item.language == case.code_language
+                and item.text.strip()
+                for item in result.contents
+            ), f"Missing {case.code_language} code block"
+        if case.table_shapes is not None:
+            assert [
+                [1 + len(item.rows), len(item.headers)]
+                for item in result.contents
+                if isinstance(item, TableContent)
+            ] == case.table_shapes
         if case.expected_part is not None:
             assert result.url
             page_num = parse_qs(urlsplit(result.url).query).get("p", ["1"])[0]

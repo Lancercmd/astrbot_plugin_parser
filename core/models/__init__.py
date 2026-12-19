@@ -14,6 +14,7 @@ from .content import (
     PollOption,
     QuoteContent,
     StickerContent,
+    TableContent,
     TextContent,
     VideoContent,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "SearchBatch",
     "TextContent",
     "StickerContent",
+    "TableContent",
     "VideoContent",
     "SearchResult",
 ]

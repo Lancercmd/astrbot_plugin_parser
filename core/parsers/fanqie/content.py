@@ -3,11 +3,14 @@
 import json
 import re
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 from .models import NovelMetadata
+
+NOVEL_ID = r"[0-9]{1,32}"
 
 
 class SharePageParser(HTMLParser):
@@ -55,7 +58,14 @@ def extract_metadata(
     parser = SharePageParser()
     parser.feed(html_text)
     metadata = NovelMetadata()
+    page: Mapping[str, object] = {}
     for payload in iter_payloads(html_text, parser.json_scripts):
+        if (
+            isinstance(payload, Mapping)
+            and isinstance(state := payload.get("page"), Mapping)
+            and mapping_matches_book(state, expected_book_id)
+        ):
+            page = state
         for mapping in iter_mappings(payload):
             if expected_book_id and not mapping_matches_book(mapping, expected_book_id):
                 continue
@@ -71,7 +81,92 @@ def extract_metadata(
                     )
                 ):
                     break
-    return metadata.with_fallback(metadata_from_meta(parser.meta, base_url))
+    metadata = metadata.with_fallback(metadata_from_meta(parser.meta, base_url))
+    if not page:
+        return metadata
+
+    categories = page.get("categoryV2")
+    if isinstance(categories, str):
+        try:
+            categories = json.loads(categories)
+        except (ValueError, RecursionError):
+            categories = None
+    tags = (
+        tuple(
+            dict.fromkeys(
+                name
+                for category in categories
+                if isinstance(category, Mapping)
+                and (name := first_text(category, ("Name",)))
+            )
+        )
+        if isinstance(categories, list)
+        else ()
+    )
+    volumes = page.get("chapterListWithVolume")
+    chapters = (
+        chapter
+        for volume in (volumes if isinstance(volumes, list) else ())
+        if isinstance(volume, list)
+        for chapter in volume
+        if isinstance(chapter, Mapping)
+    )
+    return replace(
+        metadata_from_mapping(page, base_url).with_fallback(metadata),
+        avatar_url=absolute_url(first_text(page, ("avatarUri",)), base_url),
+        status={"0": "已完结", "1": "连载中"}.get(
+            first_text(page, ("creationStatus",)), ""
+        ),
+        categories=tags,
+        word_count=positive_integer(page.get("wordNumber")),
+        chapter_count=positive_integer(page.get("chapterTotal")),
+        updated_at=positive_integer(page.get("lastPublishTime")),
+        first_chapter_id=next(
+            (
+                item_id
+                for chapter in chapters
+                if (item_id := chapter_id(chapter.get("itemId")))
+            ),
+            "",
+        ),
+        latest_chapter_id=chapter_id(page.get("lastChapterItemId")),
+        latest_chapter_title=first_text(page, ("lastChapterTitle",)),
+    )
+
+
+def extract_chapter(html_text: str, expected_item_id: str) -> Mapping[str, object]:
+    """Read the matching public reader-page entry.
+
+    Args:
+        html_text: HTML returned by the reader page.
+        expected_item_id: Chapter ID in the requested URL.
+
+    Returns:
+        Reader metadata for the requested chapter, or an empty mapping.
+    """
+    for payload in iter_payloads(html_text, ()):
+        if (
+            isinstance(payload, Mapping)
+            and isinstance(reader := payload.get("reader"), Mapping)
+            and isinstance(chapter := reader.get("chapterData"), Mapping)
+            and chapter_id(chapter.get("itemId")) == expected_item_id
+        ):
+            return chapter
+    return {}
+
+
+def chapter_id(value: object) -> str:
+    """Return a decimal Fanqie ID suitable for use in a URL path."""
+    if isinstance(value, (int, str)) and re.fullmatch(NOVEL_ID, str(value)):
+        return str(value)
+    return ""
+
+
+def positive_integer(value: object) -> int | None:
+    """Return a positive platform count or Unix timestamp in seconds."""
+    if isinstance(value, (int, str)) and re.fullmatch(r"[0-9]{1,10}", str(value)):
+        return int(value) or None
+    return None
 
 
 def iter_payloads(html_text: str, json_scripts: Iterable[str]) -> Iterable[object]:

@@ -42,6 +42,7 @@ from data.plugins.astrbot_plugin_parser.core.models import (
     SearchResult,
     SendGroup,
     StickerContent,
+    TableContent,
     TextContent,
     VideoContent,
 )
@@ -266,17 +267,18 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
 
 
 @pytest.mark.asyncio
-async def test_parse_serializes_article_math_and_code(
+async def test_parse_serializes_article_math_code_and_table(
     controller: WebController, monkeypatch: pytest.MonkeyPatch
 ):
     platform = Platform("cnblogs", "CNBlogs")
     formula = MathContent(r"\sum_{i=1}^K x_i", display=True)
     code = CodeBlockContent("if a < b:\n    print(a)\n", "python")
+    table = TableContent(("Option", "Notes"), (("A | B", "x<y\nNext"),))
     sentence = TextContent(
         r"Before \(z_i\) after.",
         inline_parts=("Before ", MathContent("z_i"), " after."),
     )
-    parsed = ParseResult(platform, contents=[sentence, formula, code])
+    parsed = ParseResult(platform, contents=[sentence, formula, code, table])
     monkeypatch.setattr(controller.service, "parse_url", AsyncMock(return_value=parsed))
     monkeypatch.setattr(controller.service, "enabled_platforms", lambda: [platform])
 
@@ -290,8 +292,8 @@ async def test_parse_serializes_article_math_and_code(
         response = await controller.result()
 
     payload = json.loads(bytes(response.body))
-    assert payload["result"]["items"] == [0, 1, 2]
-    inline, display, block = payload["media"]
+    assert payload["result"]["items"] == [0, 1, 2, 3]
+    inline, display, block, grid = payload["media"]
     assert inline["kind"] == "text"
     assert inline["inline_parts"] == ["Before ", {"latex": "z_i"}, " after."]
     assert (display["kind"], display["latex"], display["display"]) == (
@@ -304,6 +306,13 @@ async def test_parse_serializes_article_math_and_code(
         code.text,
         "python",
     )
+    assert (grid["kind"], grid["status"], grid["text"]) == (
+        "table",
+        "ready",
+        "Option │ Notes\nA | B │ x<y Next",
+    )
+    assert grid["headers"] == ["Option", "Notes"]
+    assert grid["rows"] == [["A | B", "x<y\nNext"]]
 
 
 @pytest.mark.asyncio

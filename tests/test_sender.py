@@ -22,6 +22,7 @@ from data.plugins.astrbot_plugin_parser.core.models import (
     ParseResult,
     Platform,
     SendGroup,
+    TableContent,
     TextContent,
     VideoContent,
 )
@@ -84,16 +85,20 @@ async def test_article_math_chat_delivery_and_fallback(
         r"Before \(z_i\).", inline_parts=("Before ", MathContent("z_i"), ".")
     )
     code = CodeBlockContent("if a < b:\n    print(a)", "python")
+    table = TableContent(("Option", "Notes"), (("A | B", "x<y\nNext"),))
     result = ParseResult(
         Platform("cnblogs", "CNBlogs"),
-        contents=[inline, formula, code],
-        send_groups=[SendGroup(contents=[inline, formula, code], render_card=False)],
+        contents=[inline, formula, code, table],
+        send_groups=[
+            SendGroup(contents=[inline, formula, code, table], render_card=False)
+        ],
     )
 
     assert await sender.send_parse_result(event, result)
 
     render.assert_awaited_once()
     [chain] = [call.args[0] for call in event.send.await_args_list]
+    assert chain.pop().text == "\nOption │ Notes\nA | B │ x<y Next\n"
     if render_outcome != "image":
         assert [item.text for item in chain] == [
             inline.text,

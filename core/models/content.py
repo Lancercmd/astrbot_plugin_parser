@@ -51,6 +51,22 @@ class CodeBlockContent(Content):
 
 
 @dataclass(frozen=True, slots=True)
+class TableContent(Content):
+    """An article table with one header row and columns in source order."""
+
+    headers: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...] = ()
+
+    @property
+    def plain_text(self) -> str:
+        """Return a delimited text preview for chat clients."""
+        return "\n".join(
+            " │ ".join(" ".join(cell.split()) for cell in row)
+            for row in (self.headers, *self.rows)
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StickerContent(Content):
     """A sticker displayed inline or on its own line."""
 

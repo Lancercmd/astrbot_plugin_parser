@@ -34,6 +34,7 @@ from .models import (
     SearchBatch,
     SearchResult,
     StickerContent,
+    TableContent,
     TextContent,
     VideoContent,
 )
@@ -317,6 +318,9 @@ class ParserService:
                     content, (LinkContent, MathContent, PollContent, QuoteContent)
                 ):
                     add(content.plain_text)
+                elif isinstance(content, TableContent):
+                    add(content.headers)
+                    add(content.rows)
                 elif isinstance(content, StickerContent):
                     add(content.fallback_text)
 

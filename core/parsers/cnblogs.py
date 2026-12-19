@@ -22,10 +22,11 @@ from ..models import (
     ParseResult,
     Platform,
     SendGroup,
+    TableContent,
     TextContent,
     VideoContent,
 )
-from ..utils.article import article_contents
+from ..utils.article import article_contents, parse_article_table
 from ..utils.comments import comment_media_url
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import fetch_public_page
@@ -55,7 +56,9 @@ class CNBlogsParser(BaseParser):
 
     def _article_component(
         self, node: Tag, *, article_url: str
-    ) -> MathContent | CodeBlockContent | VideoContent | None:
+    ) -> MathContent | CodeBlockContent | TableContent | VideoContent | None:
+        if node.name == "table":
+            return parse_article_table(node)
         if node.name == "video":
             for candidate in (node, *node.find_all("source", recursive=False)):
                 src = candidate.get("src")
@@ -202,9 +205,13 @@ class CNBlogsParser(BaseParser):
             author=Author(author, avatar=avatar),
             timestamp=timestamp,
             text="\n".join(
-                item.plain_text if isinstance(item, MathContent) else item.text
+                item.plain_text
+                if isinstance(item, (MathContent, TableContent))
+                else item.text
                 for item in contents
-                if isinstance(item, (TextContent, MathContent, CodeBlockContent))
+                if isinstance(
+                    item, (TextContent, MathContent, CodeBlockContent, TableContent)
+                )
             ),
             contents=contents,
             send_groups=[

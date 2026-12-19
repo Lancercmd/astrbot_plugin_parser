@@ -1,4 +1,4 @@
-"""Preview public novel share links."""
+"""Preview public Fanqie novels and chapters."""
 
 import re
 from typing import ClassVar
@@ -8,18 +8,28 @@ from ...config import PluginConfig
 from ...constants import COMMON_HEADER
 from ...downloaders import AiohttpDownloader
 from ...exception import ContentUnavailableError, ParseException
-from ...models import Author, ImageContent, ParseResult, Platform
+from ...models import Author, ImageContent, LinkContent, ParseResult, Platform
+from ...utils.time import format_friendly_time
 from ...utils.url import is_trusted_https_url
 from ...utils.webpage import fetch_public_page
 from ..base import BaseParser, handle
-from .content import extract_metadata
+from .content import (
+    NOVEL_ID,
+    chapter_id,
+    extract_chapter,
+    extract_metadata,
+    first_text,
+    positive_integer,
+)
 
 
 class FanqieParser(BaseParser):
-    """Resolve a public Fanqie share and extract its book metadata."""
+    """Resolve Fanqie share links and preview public book and chapter metadata."""
 
     platform: ClassVar[Platform] = Platform("fanqie", "番茄小说")
+    ORIGIN = "https://fanqienovel.com"
     PAGE_DOMAINS = ("changdunovel.com", "fanqienovel.com")
+    IMAGE_DOMAINS = (*PAGE_DOMAINS, "byteimg.com", "fqnovelpic.com")
 
     def __init__(self, config: PluginConfig):
         super().__init__(config)
@@ -32,7 +42,7 @@ class FanqieParser(BaseParser):
     )
     @handle(
         "fanqienovel.com/page/",
-        r"(?<![\w.@/-])https://(?:[\w-]+\.)?fanqienovel\.com/page/\d{1,32}/?(?![\w])",
+        rf"(?<![\w.@/-])https://(?:[\w-]+\.)?fanqienovel\.com/page/{NOVEL_ID}/?(?![\w])",
     )
     async def _parse_book(self, searched: re.Match[str]) -> ParseResult:
         current = searched.group(0)
@@ -42,11 +52,11 @@ class FanqieParser(BaseParser):
                 raise ContentUnavailableError("番茄小说分享链接跳转到不支持的地址")
             parsed = urlsplit(current)
             if parsed.hostname and parsed.hostname.endswith("fanqienovel.com"):
-                if detail := re.fullmatch(r"/page/(\d{1,32})/?", parsed.path):
+                if detail := re.fullmatch(rf"/page/({NOVEL_ID})/?", parsed.path):
                     book_id = detail[1]
                     break
             elif ids := parse_qs(parsed.query).get("book_id"):
-                if len(ids) == 1 and re.fullmatch(r"\d{1,32}", ids[0]):
+                if len(ids) == 1 and re.fullmatch(NOVEL_ID, ids[0]):
                     book_id = ids[0]
                     break
             async with self.session.get(
@@ -58,7 +68,7 @@ class FanqieParser(BaseParser):
                 current = urljoin(current, location)
         if not book_id:
             raise ParseException("番茄小说分享链接跳转次数过多")
-        url = f"https://fanqienovel.com/page/{book_id}"
+        url = f"{self.ORIGIN}/page/{book_id}"
         html, final_url = await fetch_public_page(
             self.session, url, ("fanqienovel.com",), headers=COMMON_HEADER
         )
@@ -67,16 +77,110 @@ class FanqieParser(BaseParser):
         book = extract_metadata(html, final_url, expected_book_id=book_id)
         if not book.title:
             raise ContentUnavailableError("番茄小说未返回作品信息")
-        return self.result(
+
+        details = " · ".join(
+            part
+            for part in (
+                book.status,
+                " / ".join(book.categories),
+                f"{book.word_count:,} 字" if book.word_count else "",
+                f"{book.chapter_count:,} 章" if book.chapter_count else "",
+            )
+            if part
+        )
+        updated = format_friendly_time(book.updated_at, self.cfg.timezone)
+        text = "\n".join(
+            part
+            for part in (
+                details,
+                f"最近更新：{updated}" if updated else "",
+                book.description,
+            )
+            if part
+        )
+        result = self.result(
             url=final_url,
             title=book.title,
-            author=Author(book.author) if book.author else None,
-            text=book.description,
-            contents=[
+            author=(
+                Author(
+                    book.author,
+                    avatar=(
+                        self.downloader.download(book.avatar_url, default_suffix=".jpg")
+                        if is_trusted_https_url(book.avatar_url, self.IMAGE_DOMAINS)
+                        else None
+                    ),
+                )
+                if book.author
+                else None
+            ),
+            text=text,
+        )
+        if is_trusted_https_url(book.cover_url, self.IMAGE_DOMAINS):
+            result.contents.append(
                 ImageContent(
                     self.downloader.download(book.cover_url, default_suffix=".jpg")
                 )
-            ]
-            if is_trusted_https_url(book.cover_url, (*self.PAGE_DOMAINS, "byteimg.com"))
-            else [],
+            )
+        if book.first_chapter_id and book.first_chapter_id != book.latest_chapter_id:
+            result.contents.append(
+                LinkContent(
+                    url=f"{self.ORIGIN}/reader/{book.first_chapter_id}",
+                    title="开始阅读",
+                )
+            )
+        if book.latest_chapter_id:
+            title = (
+                f"最新章节：{book.latest_chapter_title}"
+                if book.latest_chapter_title
+                else "最新章节"
+            )
+            result.contents.append(
+                LinkContent(
+                    url=f"{self.ORIGIN}/reader/{book.latest_chapter_id}", title=title
+                )
+            )
+        return self._with_chat_text(result)
+
+    @handle(
+        "fanqienovel.com/reader/",
+        rf"(?<![\w.@/-])https://(?:[\w-]+\.)?fanqienovel\.com/reader/({NOVEL_ID})/?"
+        r"(?=$|[\s?#<>\"'\])，。！？）】])",
+    )
+    async def _parse_chapter(self, searched: re.Match[str]) -> ParseResult:
+        item_id = searched[1]
+        path = f"/reader/{item_id}"
+        html, final_url = await fetch_public_page(
+            self.session,
+            f"{self.ORIGIN}{path}",
+            ("fanqienovel.com",),
+            headers=COMMON_HEADER,
         )
+        if urlsplit(final_url).path.rstrip("/") != path:
+            raise ContentUnavailableError("番茄小说链接未指向原章节")
+        chapter = extract_chapter(html, item_id)
+        title = first_text(chapter, ("title",))
+        if not title:
+            raise ContentUnavailableError("番茄小说未返回章节信息")
+
+        author = first_text(chapter, ("author",))
+        book_name = first_text(chapter, ("bookName",))
+        words = positive_integer(chapter.get("chapterWordNumber"))
+        result = self.result(
+            url=final_url,
+            title=title,
+            author=Author(author) if author else None,
+            text=" · ".join(
+                part
+                for part in (
+                    f"《{book_name}》" if book_name else "",
+                    f"{words:,} 字" if words else "",
+                )
+                if part
+            ),
+            timestamp=positive_integer(chapter.get("firstPassTime")),
+        )
+        if book_id := chapter_id(chapter.get("bookId")):
+            result.contents.append(
+                LinkContent(url=f"{self.ORIGIN}/page/{book_id}", title="作品主页")
+            )
+        return self._with_chat_text(result)

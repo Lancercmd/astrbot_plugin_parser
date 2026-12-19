@@ -1,6 +1,6 @@
 # Raw parser inputs and optional expected outcomes.
 # Set live = true on a public URL to include it in opt-in smoke tests.
-
+# Keep platform groups in the same order as the support matrix in README.md.
 
 [bilibili.regular_video]
 desc = "普通视频"
@@ -281,7 +281,11 @@ url = "https://tieba.baidu.com/p/5288403187"
 
 [fanqie.book]
 desc = "番茄小说公开作品详情。"
-url = "https://fanqienovel.com/page/7638459797838236696"
+url = "https://fanqienovel.com/page/7593728930708737086"
+
+[fanqie.chapter]
+desc = "番茄小说公开章节详情。"
+url = "https://fanqienovel.com/reader/7593728952833688126"
 
 [toutiao.article]
 desc = "今日头条公开文章。"
@@ -327,6 +331,10 @@ url = "https://www.acfun.cn/v/ac49074211"
 desc = "社区动态正文和图片解析，重复图片只保留一张。"
 url = "https://m.acfun.cn/communityCircle/moment/5149844"
 
+[allcpp.work]
+desc = "CPP 后花园公开图文。"
+url = "https://www.allcpp.cn/w/6030824.do"
+
 [allcpp.exhibit]
 desc = "试阅接口拒绝访问时仍能解析展品封面。"
 url = "https://www.allcpp.cn/d/1749197.do"
@@ -353,7 +361,7 @@ url = "https://ngabbs.com/read.php?tid=45263995"
 
 [nga.bbs_domain]
 desc = "识别 bbs.nga.cn 主题链接。"
-url = "https://bbs.nga.cn/read.php?tid=45263995"
+url = "https://bbs.nga.cn/read.php?tid=48135570"
 
 [taptap.moment]
 desc = "TapTap 动态图文帖"
@@ -398,9 +406,16 @@ desc = "从移动端分享页解析虎扑主帖。"
 url = "https://m.hupu.com/bbs-share/639669147.html"
 
 [csdn.article]
-desc = "CSDN 账号管理规范公开博客文章。"
-url = "https://blog.csdn.net/blogdevteam/article/details/126135357"
+desc = "CSDN 博客文章测试帖"
+url = "https://blog.csdn.net/coderroad/article/details/149424765"
 live = true
+
+[csdn.code]
+desc = "CSDN Prism Python 代码块和表格测试文章。"
+url = "https://blog.csdn.net/qq_34121513/article/details/166950628"
+live = true
+code_language = "python"
+table_shapes = [[8, 3], [5, 5], [5, 3]]
 
 [cnblogs.article]
 desc = "博客园 TreeSet 源码分析文章。"
@@ -411,10 +426,11 @@ desc = "博客园公式渲染测试文章。"
 url = "https://www.cnblogs.com/iris-water/p/24006465"
 
 [cnblogs.video]
-desc = "博客园内嵌 WebM 视频测试文章。"
+desc = "博客园内嵌 WebM 视频和表格测试文章。"
 url = "https://www.cnblogs.com/netcasewqs/p/23930914"
 live = true
 media = "video"
+table_shapes = [[10, 4]]
 
 [linuxdo.topic]
 desc = "Linux DO 主题链接。"

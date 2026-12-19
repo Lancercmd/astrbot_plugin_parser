@@ -55,6 +55,7 @@ from .models import (
     QuoteContent,
     SendGroup,
     StickerContent,
+    TableContent,
     TextContent,
     VideoContent,
 )
@@ -298,6 +299,9 @@ class MessageSender:
                 continue
             if isinstance(cont, CodeBlockContent):
                 segs.append(Plain(f"\n{cont.text}\n"))
+                continue
+            if isinstance(cont, TableContent):
+                segs.append(Plain(f"\n{cont.plain_text}\n"))
                 continue
             if isinstance(cont, TextContent):
                 if cont.export_filename:

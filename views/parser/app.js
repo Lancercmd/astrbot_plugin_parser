@@ -129,11 +129,42 @@ function renderMedia(index, parent, stickerText = null) {
     return;
   }
   if (item.kind === "code") {
+    container.classList.add("article-code-block");
     const pre = makeElement("pre", "article-code");
     const code = makeElement("code", "", item.text);
     if (item.language) code.dataset.language = item.language;
     pre.append(code);
-    container.append(pre);
+    let resetIcon;
+    const button = action("copyCode", "copy", async () => {
+      if (!await copy(item.text)) {
+        notify("copyFailed");
+        return;
+      }
+      setIcon(button, "check");
+      clearTimeout(resetIcon);
+      resetIcon = setTimeout(() => setIcon(button, "copy"), 1500);
+    });
+    button.classList.add("article-code-copy");
+    container.append(pre, button);
+    return;
+  }
+  if (item.kind === "table") {
+    const scroll = makeElement("div", "article-table-scroll");
+    scroll.tabIndex = 0;
+    const table = makeElement("table", "article-table");
+    const heading = table.createTHead().insertRow();
+    for (const text of item.headers) {
+      const cell = makeElement("th", "", text);
+      cell.scope = "col";
+      heading.append(cell);
+    }
+    const body = table.createTBody();
+    for (const cells of item.rows) {
+      const row = body.insertRow();
+      for (const text of cells) row.append(makeElement("td", "", text));
+    }
+    scroll.append(table);
+    container.append(scroll);
     return;
   }
   if (item.inline_parts?.length) {

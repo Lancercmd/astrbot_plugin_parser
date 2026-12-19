@@ -261,7 +261,6 @@ class PluginConfig(ConfigNode):
         self.logo_dir = self.plugin_dir / "views" / "parser" / "logos"
         self.video_button_path = self.resource_dir / "media_button.png"
         self.font_path = self.resource_dir / "HYSongYunLangHeiW-1.ttf"
-
         self.parser = ParserConfig(self.parsers_template)
 
     def get_cookies(self, platform: str) -> str:

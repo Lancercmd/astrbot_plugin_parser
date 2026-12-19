@@ -25,6 +25,7 @@ from .models import (
     PollContent,
     QuoteContent,
     StickerContent,
+    TableContent,
     TextContent,
     VideoContent,
 )
@@ -154,7 +155,8 @@ class MediaParserImpl(MediaParser):
                 contents.append({"kind": "text", "text": content.text})
                 continue
             if isinstance(
-                content, (LinkContent, PollContent, QuoteContent, StickerContent)
+                content,
+                (LinkContent, PollContent, QuoteContent, StickerContent, TableContent),
             ):
                 text = (
                     content.fallback_text
