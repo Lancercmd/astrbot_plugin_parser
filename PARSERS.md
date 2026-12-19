@@ -76,6 +76,14 @@
 
 实现见 [qqchannel/](core/parsers/qqchannel/)。测试见 [腾讯频道测试](tests/parsers/test_qqchannel.py) 和 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
 
+## 微视
+
+微视分享短链和分享页中的视频。
+
+通过分享页的评论接口免登录读取首批一级评论、评论总数和评论者头像。展示数量沿用「评论展示数量」设置，接口不可用时仍可解析视频。
+
+实现见 [weishi.py](core/parsers/weishi.py)。测试见 [解析](tests/parsers/test_weishi.py)。
+
 ## 贴吧
 
 主题首帖、图片和视频，登录相关逻辑独立放在 `login.py`。
@@ -88,24 +96,6 @@
 
 实现见 [fanqie/](core/parsers/fanqie/)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
 
-## TapTap
-
-动态图文、评论和探索区视频。内嵌图片按正文顺序保留，附件补入正文中未出现的图片。接口单独提供的置顶视频可解析为 HLS。评论和回复中的站内表情随文字行内显示，图片不可用时显示表情文字，正文和附件重复返回的评论配图只展示一次。
-
-支持免登录搜索社区动态和视频帖。搜索候选沿用 TapTap 返回的顺序，选中后预览动态正文、媒体和评论。封面按需加载。
-
-评论和回复中以普通文字返回的 `[表情_…]` 标记使用 TapTap 网页端内置表情映射，未知标记保留原文。
-
-实现见 [taptap.py](core/parsers/taptap.py)。测试见 [社区帖子测试](tests/parsers/test_community_posts.py)。
-
-## 虎扑
-
-支持桌面、移动端和分享链接，从页面数据读取主帖和发帖作者头像。聊天发送遵循插件的「渲染信息卡」设置，头像不可用时卡片显示占位图。启用评论预览后，通过移动端接口补取首批回帖，并按评论数量配置截取。
-
-通过移动网页的 `/api/v2/search2` 接口免登录搜索公开帖子。使用 `虎扑找片 <关键词>` 或在插件 WebUI 选择虎扑，选中候选后可预览主帖。
-
-实现见 [hupu.py](core/parsers/hupu.py)。测试见 [主帖解析](tests/parsers/test_migrated_platforms.py)和[搜索](tests/parsers/test_hupu_search.py)。
-
 ## 今日头条
 
 公开文章、分享短链和视频。视频解析从页面数据中读取播放地址。
@@ -115,22 +105,6 @@
 WebUI 通过头条移动网页的公开表情目录将 `[捂脸]` 等评论标记还原为行内图片。未识别或加载失败时显示原标记。
 
 实现见 [toutiao.py](core/parsers/toutiao.py)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
-
-## 米游社
-
-公开图文帖、视频帖、移动分享页及原神千星奇域关卡。图文帖按原文顺序展示文字和图片，省略图片遮罩上的“超链图片”提示。评论和楼中楼的文字表情通过米游社公开表情目录还原为行内图片，识别或加载失败时显示原文。
-
-通过网页 `/post/wapi/searchPosts` 接口免登录搜索各分区的公开帖子，按平台顺序展示结果。使用 `米游社找片 <关键词>` 或在插件 WebUI 选择米游社，选中候选后即可预览帖子。
-
-实现见 [miyoushe.py](core/parsers/miyoushe.py)。测试见 [解析与搜索](tests/parsers/test_miyoushe.py)。
-
-## 微视
-
-微视分享短链和分享页中的视频。
-
-通过分享页的评论接口免登录读取首批一级评论、评论总数和评论者头像。展示数量沿用「评论展示数量」设置，接口不可用时仍可解析视频。
-
-实现见 [weishi.py](core/parsers/weishi.py)。测试见 [解析](tests/parsers/test_weishi.py)。
 
 ## 豆瓣
 
@@ -167,6 +141,32 @@ WebUI 通过头条移动网页的公开表情目录将 `[捂脸]` 等评论标�
 使用 `NGA找片 魔兽` 或在 WebUI 选择 NGA 搜索。默认检查艾泽拉斯议事厅（`fid=7`）前 3 页的帖子标题。用 `NGA找片 fid:<版块ID> <关键词>` 切换版块，WebUI 的搜索框也支持 `fid:<版块ID> <关键词>`。
 
 实现见 [nga.py](core/parsers/nga.py)。测试见 [解析](tests/parsers/test_nga.py)。
+
+## TapTap
+
+动态图文、评论和探索区视频。内嵌图片按正文顺序保留，附件补入正文中未出现的图片。接口单独提供的置顶视频可解析为 HLS。评论和回复中的站内表情随文字行内显示，图片不可用时显示表情文字，正文和附件重复返回的评论配图只展示一次。
+
+支持免登录搜索社区动态和视频帖。搜索候选沿用 TapTap 返回的顺序，选中后预览动态正文、媒体和评论。封面按需加载。
+
+评论和回复中以普通文字返回的 `[表情_…]` 标记使用 TapTap 网页端内置表情映射，未知标记保留原文。
+
+实现见 [taptap.py](core/parsers/taptap.py)。测试见 [社区帖子测试](tests/parsers/test_community_posts.py)。
+
+## 米游社
+
+公开图文帖、视频帖、移动分享页及原神千星奇域关卡。图文帖按原文顺序展示文字和图片，省略图片遮罩上的“超链图片”提示。评论和楼中楼的文字表情通过米游社公开表情目录还原为行内图片，识别或加载失败时显示原文。
+
+通过网页 `/post/wapi/searchPosts` 接口免登录搜索各分区的公开帖子，按平台顺序展示结果。使用 `米游社找片 <关键词>` 或在插件 WebUI 选择米游社，选中候选后即可预览帖子。
+
+实现见 [miyoushe.py](core/parsers/miyoushe.py)。测试见 [解析与搜索](tests/parsers/test_miyoushe.py)。
+
+## 虎扑
+
+支持桌面、移动端和分享链接，从页面数据读取主帖和发帖作者头像。聊天发送遵循插件的「渲染信息卡」设置，头像不可用时卡片显示占位图。启用评论预览后，通过移动端接口补取首批回帖，并按评论数量配置截取。
+
+通过移动网页的 `/api/v2/search2` 接口免登录搜索公开帖子。使用 `虎扑找片 <关键词>` 或在插件 WebUI 选择虎扑，选中候选后可预览主帖。
+
+实现见 [hupu.py](core/parsers/hupu.py)。测试见 [主帖解析](tests/parsers/test_migrated_platforms.py)和[搜索](tests/parsers/test_hupu_search.py)。
 
 ## CSDN
 

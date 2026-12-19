@@ -593,6 +593,21 @@
                     }
                 }
             },
+            "weishi": {
+                "name": "微视",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
             "tieba": {
                 "name": "贴吧",
                 "items": {
@@ -629,68 +644,8 @@
                     }
                 }
             },
-            "taptap": {
-                "name": "TapTap",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
-            "hupu": {
-                "name": "虎扑",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
             "toutiao": {
                 "name": "今日头条",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
-            "miyoushe": {
-                "name": "米游社",
-                "items": {
-                    "enable": {
-                        "description": "启用",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "use_proxy": {
-                        "description": "使用代理",
-                        "type": "bool",
-                        "default": false
-                    }
-                }
-            },
-            "weishi": {
-                "name": "微视",
                 "items": {
                     "enable": {
                         "description": "启用",
@@ -818,6 +773,51 @@
                         "hint": "选填",
                         "type": "text",
                         "default": ""
+                    }
+                }
+            },
+            "taptap": {
+                "name": "TapTap",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "miyoushe": {
+                "name": "米游社",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
+            "hupu": {
+                "name": "虎扑",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": true
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
                     }
                 }
             },
@@ -1230,6 +1230,11 @@
                 "use_proxy": false
             },
             {
+                "__template_key": "weishi",
+                "enable": false,
+                "use_proxy": false
+            },
+            {
                 "__template_key": "tieba",
                 "enable": false,
                 "use_proxy": false,
@@ -1241,27 +1246,7 @@
                 "use_proxy": false
             },
             {
-                "__template_key": "taptap",
-                "enable": false,
-                "use_proxy": false
-            },
-            {
-                "__template_key": "hupu",
-                "enable": false,
-                "use_proxy": false
-            },
-            {
                 "__template_key": "toutiao",
-                "enable": false,
-                "use_proxy": false
-            },
-            {
-                "__template_key": "miyoushe",
-                "enable": false,
-                "use_proxy": false
-            },
-            {
-                "__template_key": "weishi",
                 "enable": false,
                 "use_proxy": false
             },
@@ -1296,6 +1281,21 @@
                 "enable": false,
                 "use_proxy": false,
                 "cookies": ""
+            },
+            {
+                "__template_key": "taptap",
+                "enable": false,
+                "use_proxy": false
+            },
+            {
+                "__template_key": "miyoushe",
+                "enable": false,
+                "use_proxy": false
+            },
+            {
+                "__template_key": "hupu",
+                "enable": false,
+                "use_proxy": false
             },
             {
                 "__template_key": "csdn",

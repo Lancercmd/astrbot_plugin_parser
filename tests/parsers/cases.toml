@@ -265,6 +265,16 @@ url = "https://pd.qq.com/g/r48eajexth/post/B_0498d869e7f90d001441152208621974300
 live = true
 media = "video"
 
+[weishi.short_link]
+desc = "微视视频分享短链"
+url = "https://video.weishi.qq.com/5D41bben"
+live = true
+media = "video"
+
+[weishi.share_page]
+desc = "微视视频分享页"
+url = "https://isee.weishi.qq.com/ws/app-pages/share/index.html?wxplay=1&id=7BHJE5R6Z1VZLexao"
+
 [tieba.thread]
 desc = "植物大战僵尸吧公开帖子《轨道读本提要 V3.0》。"
 url = "https://tieba.baidu.com/p/5288403187"
@@ -272,26 +282,6 @@ url = "https://tieba.baidu.com/p/5288403187"
 [fanqie.book]
 desc = "番茄小说公开作品详情。"
 url = "https://fanqienovel.com/page/7638459797838236696"
-
-[taptap.moment]
-desc = "TapTap 动态图文帖"
-url = "https://www.taptap.cn/moment/882580330047866667"
-
-[taptap.explore]
-desc = "TapTap 探索区视频帖。"
-url = "https://www.taptap.cn/explore/314449397112898515"
-
-[hupu.thread]
-desc = "虎扑公开主帖"
-url = "https://bbs.hupu.com/643943485.html"
-
-[hupu.mobile]
-desc = "虎扑 NBA 公开主帖的移动端链接。"
-url = "https://m.hupu.com/bbs/37927471.html"
-
-[hupu.share]
-desc = "从移动端分享页解析虎扑主帖。"
-url = "https://m.hupu.com/bbs-share/639669147.html"
 
 [toutiao.article]
 desc = "今日头条公开文章。"
@@ -306,38 +296,6 @@ desc = "今日头条公开游戏视频。"
 url = "https://m.toutiao.com/video/7711527149354385955/"
 live = true
 media = "video"
-
-[miyoushe.image_post]
-desc = "米游社公开图文帖"
-url = "https://www.miyoushe.com/ys/article/58855369"
-live = true
-media = "img"
-
-[miyoushe.video_post]
-desc = "米游社公开视频帖"
-url = "https://www.miyoushe.com/ys/article/79766380"
-live = true
-media = "video"
-
-[miyoushe.mobile_post]
-desc = "解析链接片段中包含帖子编号的米游社移动分享页。"
-url = "https://m.miyoushe.com/ys?channel=beta/#/article/80158562"
-
-[miyoushe.ugc_level]
-desc = "预览原神千星奇域关卡的简介、作者和配图。"
-url = "https://act.miyoushe.com/ys/ugc_community/mx/#/pages/level-detail/index?id=28498621183&region=cn_gf01"
-live = true
-media = "img"
-
-[weishi.short_link]
-desc = "微视视频分享短链"
-url = "https://video.weishi.qq.com/5D41bben"
-live = true
-media = "video"
-
-[weishi.share_page]
-desc = "微视视频分享页"
-url = "https://isee.weishi.qq.com/ws/app-pages/share/index.html?wxplay=1&id=7BHJE5R6Z1VZLexao"
 
 [douban.movie]
 desc = "《肖申克的救赎》豆瓣电影条目。"
@@ -396,6 +354,48 @@ url = "https://ngabbs.com/read.php?tid=45263995"
 [nga.bbs_domain]
 desc = "识别 bbs.nga.cn 主题链接。"
 url = "https://bbs.nga.cn/read.php?tid=45263995"
+
+[taptap.moment]
+desc = "TapTap 动态图文帖"
+url = "https://www.taptap.cn/moment/882580330047866667"
+
+[taptap.explore]
+desc = "TapTap 探索区视频帖。"
+url = "https://www.taptap.cn/explore/314449397112898515"
+
+[miyoushe.image_post]
+desc = "米游社公开图文帖"
+url = "https://www.miyoushe.com/ys/article/58855369"
+live = true
+media = "img"
+
+[miyoushe.video_post]
+desc = "米游社公开视频帖"
+url = "https://www.miyoushe.com/ys/article/79766380"
+live = true
+media = "video"
+
+[miyoushe.mobile_post]
+desc = "解析链接片段中包含帖子编号的米游社移动分享页。"
+url = "https://m.miyoushe.com/ys?channel=beta/#/article/80158562"
+
+[miyoushe.ugc_level]
+desc = "预览原神千星奇域关卡的简介、作者和配图。"
+url = "https://act.miyoushe.com/ys/ugc_community/mx/#/pages/level-detail/index?id=28498621183&region=cn_gf01"
+live = true
+media = "img"
+
+[hupu.thread]
+desc = "虎扑公开主帖"
+url = "https://bbs.hupu.com/643943485.html"
+
+[hupu.mobile]
+desc = "虎扑 NBA 公开主帖的移动端链接。"
+url = "https://m.hupu.com/bbs/37927471.html"
+
+[hupu.share]
+desc = "从移动端分享页解析虎扑主帖。"
+url = "https://m.hupu.com/bbs-share/639669147.html"
 
 [csdn.article]
 desc = "CSDN 账号管理规范公开博客文章。"
