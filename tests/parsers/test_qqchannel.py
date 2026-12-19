@@ -1,0 +1,248 @@
+"""Cover QQ Channel's public comment and search responses."""
+
+import json
+from base64 import b64encode
+
+import pytest
+
+from data.plugins.astrbot_plugin_parser.core.exception import ParseException
+from data.plugins.astrbot_plugin_parser.core.models import StickerContent, TextContent
+from data.plugins.astrbot_plugin_parser.core.parsers import QQChannelParser
+from data.plugins.astrbot_plugin_parser.core.service import ParserService
+
+POST_URL = "https://pd.qq.com/g/channel123/post/B_post1"
+DETAIL = {
+    "feed": {
+        "title": {"contents": [{"text_content": {"text": "Post title"}}]},
+        "contents": {"contents": [{"text_content": {"text": "Post body"}}]},
+    }
+}
+
+
+def _post_card(feed_id, channel="channel123"):
+    card = {
+        "title": {"text": f"Title {feed_id}"},
+        "text": {
+            "text": "Post excerpt",
+            "jump_link": {
+                "jump_link": "mqqguild://guild/openfeeddetail"
+                f"?guild_number={channel}&feed_id={feed_id}"
+            },
+        },
+        "describe": {"sub_title": {"text": "Post author"}},
+        "content": [
+            {"picture": {"large": {"pic_link": "https://channel.qpic.cn/cover"}}}
+        ],
+    }
+    encoded_card = b64encode(json.dumps(card).encode()).decode()
+    layout = {"template_id": 5, "data": encoded_card}
+    return {
+        "biz_id": 21,
+        "layout_content": b64encode(json.dumps(layout).encode()).decode(),
+    }
+
+
+def _comment(author, text, **fields):
+    return {
+        "postUser": {"nick": author},
+        "richContents": {"contents": [{"text_content": {"text": text}}]},
+        **fields,
+    }
+
+
+@pytest.mark.asyncio
+async def test_qqchannel_comments_keep_first_page_metadata(
+    make_parser, http, body_response
+):
+    parser = make_parser(QQChannelParser)
+    parser.cfg.rules.max_comments = 1
+    first = _comment(
+        "Commenter",
+        "First comment",
+        createTime="1775804424",
+        likeInfo={"count": 2},
+        replyCount=4,
+        vecReply=[_comment("Reply author", "One preview reply")],
+    )
+    first["postUser"]["icon"] = {"iconUrl": "https://thirdqq.qlogo.cn/g"}
+    http.post.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": DETAIL})),
+        body_response(
+            json.dumps(
+                {
+                    "retcode": 0,
+                    "data": {
+                        "totalNum": "7",
+                        "vecComment": [first, _comment("Second", "Other comment")],
+                    },
+                }
+            )
+        ),
+    ]
+
+    result = await parser.parse(*parser.search_url(POST_URL))
+
+    assert result.text == "Post body"
+    assert result.comment_count == 7
+    (comment,) = result.comments
+    assert (comment.author, comment.text) == ("Commenter", "First comment")
+    assert (comment.timestamp, comment.like_count, comment.reply_count) == (
+        1775804424,
+        2,
+        4,
+    )
+    assert comment.avatar is not None
+    assert [reply.text for reply in comment.replies] == ["One preview reply"]
+    assert "Commenter" in result.comments_text
+
+
+@pytest.mark.asyncio
+async def test_qqchannel_failed_comments_leave_post_available(
+    make_parser, http, body_response
+):
+    parser = make_parser(QQChannelParser)
+    parser.cfg.rules.max_comments = 3
+    http.post.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": DETAIL})),
+        body_response(json.dumps({"retcode": 320, "data": {}})),
+    ]
+
+    result = await parser.parse(*parser.search_url(POST_URL))
+
+    assert result.text == "Post body"
+    assert result.comments == []
+    assert result.comment_count is None
+
+
+@pytest.mark.asyncio
+async def test_qqchannel_restores_inline_system_emoji_and_post_author_avatar(
+    make_parser, http, body_response, downloader
+):
+    parser = make_parser(QQChannelParser)
+    parser.cfg.rules.max_comments = 1
+    avatar_url = "https://thirdqq.qlogo.cn/g?b=oidb&s=140"
+    detail = {
+        "feed": {
+            **DETAIL["feed"],
+            "poster": {
+                "nick": "Post author",
+                "icon": {
+                    "iconUrl640": "https://untrusted.invalid/avatar.jpg",
+                    "iconUrl140": avatar_url,
+                    "iconUrl": "https://thirdqq.qlogo.cn/g?b=oidb&s=100",
+                },
+            },
+        }
+    }
+    known = {"emoji_content": {"type": "1", "id": "277", "url": None}}
+    unknown = {"emoji_content": {"type": "unknown", "id": "277", "url": None}}
+    comment = {
+        "richContents": {
+            "contents": [
+                {"text_content": {"text": "Before "}},
+                known,
+                {"text_content": {"text": " after "}},
+                unknown,
+            ]
+        },
+        "vecReply": [{"richContents": {"contents": [known]}}],
+    }
+    http.post.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": detail})),
+        body_response(json.dumps({"retcode": 0, "data": {"vecComment": [comment]}})),
+    ]
+
+    result = await parser.parse(*parser.search_url(POST_URL))
+
+    assert result.author and result.author.name == "Post author"
+    assert result.author.avatar is not None
+    (parsed,) = result.comments
+    assert parsed.text == "Before [表情] after [表情]"
+    before, sticker, after, fallback = parsed.body
+    assert isinstance(before, TextContent) and before.text == "Before "
+    assert isinstance(sticker, StickerContent) and sticker.layout == "inline"
+    assert isinstance(after, TextContent) and after.text == " after "
+    assert isinstance(fallback, TextContent) and fallback.text == "[表情]"
+    assert isinstance(parsed.replies[0].body[0], StickerContent)
+    emoji_url = (
+        "https://framework.cdn-go.cn/qqmoji/latest/sysface/gif/s277.gif?max_age=2592000"
+    )
+    assert {call.args[0] for call in downloader.download.call_args_list} == {
+        avatar_url,
+        emoji_url,
+    }
+
+
+@pytest.mark.asyncio
+async def test_qqchannel_search_paginates_unique_posts_and_routes_result(
+    make_parser, http, body_response
+):
+    parser = make_parser(QQChannelParser)
+    service = ParserService(parser.cfg)
+    service._parsers[parser.platform.name] = parser
+    http.post.side_effect = [
+        body_response(
+            json.dumps(
+                {
+                    "retcode": 0,
+                    "data": {
+                        "result_code": 0,
+                        "is_end": 0,
+                        "session_info": "next",
+                        "tab_content_result": {
+                            "result_items": [
+                                {"biz_id": 20, "name": "A channel"},
+                                {"biz_id": 21, "layout_content": "malformed"},
+                                _post_card("B_unsafe", channel="bad%2Fpath"),
+                                _post_card("B_first"),
+                            ]
+                        },
+                    },
+                }
+            )
+        ),
+        body_response(
+            json.dumps(
+                {
+                    "retcode": 0,
+                    "data": {
+                        "result_code": 0,
+                        "is_end": 1,
+                        "tab_content_result": {
+                            "result_items": [
+                                _post_card("B_first"),
+                                _post_card("B_post1"),
+                            ]
+                        },
+                    },
+                }
+            )
+        ),
+        body_response(json.dumps({"retcode": 0, "data": DETAIL})),
+    ]
+
+    assert service.searchable_platforms() == [parser.platform]
+    (candidate,) = await service.search("qqchannel", " topic ", page=2, count=1)
+
+    assert http.post.call_args_list[0].kwargs["json"]["key_word"] == "topic"
+    assert http.post.call_args_list[1].kwargs["json"]["session_info"] == "next"
+    assert candidate.url == POST_URL
+    assert (candidate.title, candidate.subtitle, candidate.author) == (
+        "Title B_post1",
+        "Post excerpt",
+        "Post author",
+    )
+    assert candidate.thumbnail_via_server
+    assert service.search_thumbnail(candidate) is not None
+    assert (await parser.parse(*parser.search_url(candidate.url))).text == "Post body"
+
+
+@pytest.mark.asyncio
+async def test_qqchannel_search_reports_api_failure(make_parser, http, body_response):
+    parser = make_parser(QQChannelParser)
+    http.post.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": {"result_code": 2}})),
+    ]
+
+    with pytest.raises(ParseException):
+        await parser.search("topic")

@@ -4,6 +4,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from ...downloaders import AiohttpDownloader
+from ...models import Comment, StickerContent, TextContent
+from ...utils.comments import comment_media_url, parse_comment_count
 from ...utils.url import is_trusted_https_url
 
 IMAGE_HOST_SUFFIXES = (
@@ -15,6 +18,10 @@ IMAGE_HOST_SUFFIXES = (
 )
 VIDEO_HOST_SUFFIXES = ("qq.com", "gtimg.cn", "myqcloud.com", "qcloud.com")
 AUDIO_HOST_SUFFIXES = VIDEO_HOST_SUFFIXES
+AVATAR_HOST_SUFFIXES = (*IMAGE_HOST_SUFFIXES, "qlogo.cn")
+SYSTEM_EMOJI_CDN = "https://framework.cdn-go.cn/qqmoji/latest/sysface/gif"
+EMOJI_HOST_SUFFIXES = (*IMAGE_HOST_SUFFIXES, "framework.cdn-go.cn")
+EMOJI_FALLBACK = "[表情]"
 
 RICH_TEXT = 1
 RICH_IMAGE = 2
@@ -37,17 +44,20 @@ class OrderedContent:
     value: str
 
 
-def parse_feed(feed: Mapping[str, object]) -> tuple[str, str, list[OrderedContent]]:
-    """Extract a feed's title, author, and ordered contents.
+def parse_feed(
+    feed: Mapping[str, object],
+) -> tuple[str, str, str, list[OrderedContent]]:
+    """Extract a feed's title, author, avatar URL, and ordered contents.
 
     Args:
         feed: Public feed detail from the QQ Channel API.
 
     Returns:
-        The title, author and ordered content blocks.
+        The title, author name, avatar URL, and ordered content blocks.
     """
     title = _clean_inline_text(_contents_text(feed.get("title")))
-    author = _clean_inline_text(_mapping(feed.get("poster")).get("nick"))
+    poster = _mapping(feed.get("poster"))
+    author = _clean_inline_text(poster.get("nick"))
     contents, video_urls = _rich_contents(feed)
 
     if not contents:
@@ -84,7 +94,105 @@ def parse_feed(feed: Mapping[str, object]) -> tuple[str, str, list[OrderedConten
 
     if audio_url:
         contents.append(OrderedContent(kind="audio", value=audio_url))
-    return title, author, contents
+    return title, author, _avatar_url(poster), contents
+
+
+def parse_comment(
+    row: Mapping[str, object],
+    downloader: AiohttpDownloader,
+    headers: dict[str, str],
+    *,
+    include_replies: bool = True,
+) -> Comment | None:
+    """Parse public comment text, media, and the replies included by the API.
+
+    Args:
+        row: A comment or reply from the public feed.
+        downloader: The parser's downloader for attached images.
+        headers: The post's media request headers.
+        include_replies: Whether to include the first layer of replies.
+
+    Returns:
+        A displayable comment or reply, when one is available.
+    """
+    rich = _mapping(row.get("richContents"))
+    body: list[TextContent | StickerContent] = []
+    has_sticker = False
+    for item in _mapping_list(rich.get("contents")):
+        emoji = _mapping(item.get("emoji_content"))
+        emoji_url = comment_media_url(emoji.get("url"), EMOJI_HOST_SUFFIXES)
+        if not emoji_url and emoji.get("type") in (1, "1"):
+            emoji_id = parse_comment_count(emoji.get("id"))
+            if emoji_id is not None and emoji_id <= 9999:
+                emoji_url = f"{SYSTEM_EMOJI_CDN}/s{emoji_id}.gif?max_age=2592000"
+        if emoji_url:
+            body.append(
+                StickerContent(
+                    downloader.download(
+                        emoji_url, default_suffix=".gif", headers=headers
+                    ),
+                    EMOJI_FALLBACK,
+                )
+            )
+            has_sticker = True
+        elif text_part := _content_text(item):
+            body.append(TextContent(text_part))
+
+    text = ""
+    if not has_sticker:
+        text = _clean_block_text(
+            "".join(part.text for part in body if isinstance(part, TextContent))
+        )
+    image_urls = dict.fromkeys(
+        url
+        for field in (rich.get("images"), row.get("images"))
+        for image in _mapping_list(field)
+        if (url := _image_url(image))
+    )
+    if not (text or has_sticker or image_urls):
+        return None
+
+    poster = _mapping(row.get("postUser"))
+    avatar_url = _avatar_url(poster)
+    replies = ()
+    if include_replies:
+        replies = tuple(
+            reply
+            for item in _mapping_list(row.get("vecReply"))
+            if (
+                reply := parse_comment(item, downloader, headers, include_replies=False)
+            )
+            is not None
+        )
+    return Comment(
+        author=_clean_inline_text(poster.get("nick")) or "用户",
+        text=text,
+        body=tuple(body) if has_sticker else (),
+        timestamp=parse_comment_count(row.get("createTime")),
+        like_count=parse_comment_count(_mapping(row.get("likeInfo")).get("count")),
+        avatar=(
+            downloader.download(avatar_url, default_suffix=".jpg", headers=headers)
+            if avatar_url
+            else None
+        ),
+        pictures=tuple(
+            downloader.download(url, default_suffix=".jpg", headers=headers)
+            for url in image_urls
+        ),
+        replies=replies,
+        reply_count=parse_comment_count(row.get("replyCount")),
+        location=_clean_inline_text(rich.get("ip_location_province")),
+        reply_to=_clean_inline_text(_mapping(row.get("targetUser")).get("nick")),
+        pinned=row.get("is_top") is True,
+    )
+
+
+def _avatar_url(poster: Mapping[str, object]) -> str:
+    icon = _mapping(poster.get("icon"))
+    for key in ("iconUrl640", "iconUrl140", "iconUrl", "iconUrl100", "iconUrl40"):
+        if url := comment_media_url(icon.get(key), AVATAR_HOST_SUFFIXES):
+            return url
+    return ""
 
 
 def _rich_contents(
@@ -169,7 +277,7 @@ def _rich_text(element: Mapping[str, object], element_type: int) -> str:
             return f"{label} ({url})"
         return label or url
     if element_type == RICH_EMOJI:
-        return "[表情]"
+        return EMOJI_FALLBACK
     if element_type == RICH_AT:
         value = _mapping(_mapping(element.get("at")).get("at_content"))
         user = _mapping(value.get("user"))
@@ -192,24 +300,22 @@ def _rich_text(element: Mapping[str, object], element_type: int) -> str:
 
 
 def _contents_text(value: object) -> str:
-    parts: list[str] = []
-    for item in _mapping_list(_mapping(value).get("contents")):
-        if text := _mapping(item.get("text_content")).get("text"):
-            parts.append(str(text))
-            continue
-        if item.get("emoji_content"):
-            parts.append("[表情]")
-            continue
-        if topic := _mapping(item.get("topic_content")).get("topic_name"):
-            parts.append(f"#{topic}")
-            continue
-        if url_content := _mapping(item.get("url_content")):
-            url = _safe_display_url(url_content.get("url"))
-            label = str(
-                url_content.get("displayText") or url_content.get("display_text") or ""
-            )
-            parts.append(label or url)
-    return "".join(parts)
+    return "".join(
+        _content_text(item) for item in _mapping_list(_mapping(value).get("contents"))
+    )
+
+
+def _content_text(item: Mapping[str, object]) -> str:
+    if text := _mapping(item.get("text_content")).get("text"):
+        return str(text)
+    if item.get("emoji_content"):
+        return EMOJI_FALLBACK
+    if topic := _mapping(item.get("topic_content")).get("topic_name"):
+        return f"#{topic}"
+    if url_content := _mapping(item.get("url_content")):
+        label = url_content.get("displayText") or url_content.get("display_text")
+        return str(label or _safe_display_url(url_content.get("url")))
+    return ""
 
 
 def _image_url(value: Mapping[str, object]) -> str:

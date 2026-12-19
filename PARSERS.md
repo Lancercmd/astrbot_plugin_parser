@@ -66,9 +66,15 @@
 
 ## 腾讯频道
 
-频道公开帖子和分享卡片，帖子内容可包含视频。
+频道公开帖子和分享卡片，帖子内容可包含视频。作者头像随公开帖子详情加载。
 
-实现见 [qqchannel/](core/parsers/qqchannel/)。测试见 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
+使用游客会话读取公开帖的首批一级评论、评论总数和同批返回的楼中楼回复。一级评论展示数量沿用全局「评论展示数量」设置，设为 `0` 时跳过评论请求。评论接口不可用时仍可解析帖子。
+
+评论和回复中的 QQ 系统表情按编号从腾讯 CDN 加载，在 WebUI 中行内显示。图片不可用时显示 `[表情]`。
+
+支持免登录按关键词搜索全站公开帖子。聊天可使用 `腾讯频道找片 <关键词>`，WebUI 可选择腾讯频道搜索。选中候选后通过公开帖子链接解析，封面按需加载。
+
+实现见 [qqchannel/](core/parsers/qqchannel/)。测试见 [腾讯频道测试](tests/parsers/test_qqchannel.py) 和 [迁移平台测试](tests/parsers/test_migrated_platforms.py)。
 
 ## 贴吧
 
