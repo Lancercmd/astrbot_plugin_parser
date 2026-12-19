@@ -34,8 +34,6 @@ def make_parser_config(tmp_path: Path) -> Callable[..., PluginConfig]:
             cookie_dir=tmp_path,
             temp_dir=tmp_path,
             timezone=UTC,
-            emoji_cdn="https://example.invalid/emoji",
-            emoji_style="FACEBOOK",
             max_duration=60,
             max_size=10 * 1024 * 1024,
             result_ttl=900,

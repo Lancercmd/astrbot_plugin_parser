@@ -242,9 +242,6 @@ class PluginConfig(ConfigNode):
         self.context = context
         self.admins_id = self.context.get_config().get("admins_id", [])
 
-        self.emoji_cdn = "https://cdn.jsdelivr.net/npm/emoji-datasource-facebook@14.0.0/img/facebook/64/"
-        self.emoji_style = "FACEBOOK"
-
         self.max_duration = self.rules.source_max_minute * 60
         self.max_size = self.rules.source_max_size * 1024 * 1024
         self.result_ttl = 900

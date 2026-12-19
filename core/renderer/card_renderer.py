@@ -296,11 +296,7 @@ class Renderer:
     ):
         self.cfg = config
         self._load_media = load_media
-        self.EMOJI_SOURCE = EmojiCDNSource(
-            base_url=self.cfg.emoji_cdn,
-            style=self.cfg.emoji_style,
-            cache_dir=self.cfg.temp_dir / self._EMOJIS,
-        )
+        self.EMOJI_SOURCE = EmojiCDNSource(cache_dir=self.cfg.temp_dir / self._EMOJIS)
 
     def load_resources(self) -> None:
         """Load the bundled fonts and images before rendering any cards."""
