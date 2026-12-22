@@ -129,6 +129,14 @@ class WebItem:
             The display item, ready to associate with an asset if needed.
         """
         if isinstance(content, TextContent):
+            if content.markdown:
+                return cls(
+                    "markdown",
+                    {
+                        "text": content.text,
+                        "html": "".join(render_markdown(content.markdown)),
+                    },
+                )
             return cls("text", {"text": content.text})
         if isinstance(content, MarkdownContent):
             return cls(
@@ -178,6 +186,10 @@ class WebItem:
         if isinstance(content, AudioContent) and content.transcript:
             fields["transcript"] = content.transcript
         if isinstance(content, VideoContent):
+            if content.description_markdown:
+                fields["description_html"] = "".join(
+                    render_markdown(content.description_markdown)
+                )
             if content.chapters:
                 fields["chapters"] = [asdict(chapter) for chapter in content.chapters]
             if content.subtitle_tracks:
@@ -303,7 +315,7 @@ class WebController:
                 "/search/thumbnail",
                 self.search_thumbnail,
                 ["GET"],
-                "Load a search thumbnail",
+                "Load a search cover or author avatar",
             ),
             ("/parse", self.parse, ["POST"], "Start link parsing"),
             ("/result", self.result, ["GET"], "Read a parse result"),
@@ -454,12 +466,13 @@ class WebController:
             return error_response("invalidInput", status_code=400)
         if platform not in {item.name for item in self.service.searchable_platforms()}:
             return error_response("unsupported", status_code=400)
+        count = self.config.collection.search_count
         try:
             posts = await self.service.search(
                 platform,
                 keyword.strip(),
                 page=page,
-                count=self.config.collection.search_count,
+                count=count,
             )
         except Exception:
             logger.exception("Parser search failed for %s", platform)
@@ -470,7 +483,7 @@ class WebController:
             candidates.popitem(last=False)
 
         items = []
-        for post in posts:
+        for post in posts[:count]:
             assets = {}
             item = serialize_post(post, assets)
             for asset in assets.values():
@@ -485,20 +498,31 @@ class WebController:
         return json_response(items)
 
     async def search_thumbnail(self):
-        """Publish a preview for a cover from the caller's search results."""
+        """Publish a cover or author avatar from the caller's search results."""
         candidate = self._search_candidates.get(request.query.get("id", ""))
         if (
             candidate is None
             or candidate.owner != request.username
             or candidate.expires <= monotonic()
-            or candidate.post.cover is None
         ):
+            return error_response("expiredResult", status_code=404)
+
+        kind = request.query.get("kind", "cover")
+        if kind == "cover":
+            cover = candidate.post.cover
+            source = cover.source if cover is not None else None
+        elif kind == "avatar":
+            author = candidate.post.author
+            source = author.avatar if author is not None else None
+        else:
+            return error_response("invalidInput", status_code=400)
+        if source is None:
             return error_response("expiredResult", status_code=404)
 
         try:
             async with aclosing(
                 self.service.load_media(
-                    sources=(candidate.post.cover.source,),
+                    sources=(source,),
                     timeout=_SEARCH_THUMBNAIL_TIMEOUT,
                 )
             ) as updates:

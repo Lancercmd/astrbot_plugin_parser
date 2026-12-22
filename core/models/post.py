@@ -122,7 +122,7 @@ class Post:
     view_count: int | None = None
     """平台报告的整帖观看量，可对应浏览、阅读或播放量"""
     comment_count: int | None = None
-    """平台返回的评论总数"""
+    """平台报告的评论总数，缺失时使用已采集的一级评论和回复数量。"""
     like_count: int | None = None
     """平台返回的点赞量"""
     favorite_count: int | None = None

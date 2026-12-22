@@ -30,11 +30,11 @@ const mediaUpdates = [];
 let selectedPlatform;
 let searchKeyword = "";
 let showingSearchCandidates = false;
-const searchCoverObserver = new IntersectionObserver((entries, observer) => {
+const searchImageObserver = new IntersectionObserver((entries, observer) => {
   for (const { isIntersecting, target } of entries) {
     if (!isIntersecting) continue;
     observer.unobserve(target);
-    getSearchThumbnail(target.dataset.candidateId)
+    getSearchThumbnail(target.dataset.candidateId, target.dataset.kind)
       .then((preview) => {
         const url = mediaUrl(preview);
         if (url) target.src = url;
@@ -91,6 +91,19 @@ function localText(key, className) {
   return node;
 }
 
+function renderArticle(html) {
+  const article = makeElement("div", "article-markdown");
+  // The server renders Markdown with raw HTML disabled.
+  article.innerHTML = html;
+  for (const link of article.querySelectorAll("a[href]")) {
+    if (safeUrl(link.getAttribute("href"))) {
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+    }
+  }
+  return article;
+}
+
 function renderMedia(index, parent, stickerText = null) {
   const container = makeElement("div", stickerText === null ? "item" : "item comment-sticker-block");
   parent.append(container);
@@ -139,10 +152,7 @@ function renderMedia(index, parent, stickerText = null) {
     return;
   }
   if (item.kind === "markdown") {
-    const article = makeElement("div", "article-markdown");
-    // The server renders Markdown with raw HTML disabled.
-    article.innerHTML = item.html;
-    container.append(article);
+    container.append(renderArticle(item.html));
     return;
   }
   if (item.text) container.append(makeElement("p", "copy", item.text));
@@ -155,7 +165,9 @@ function renderMedia(index, parent, stickerText = null) {
     container.append(fallback);
   }
   container.append(body);
-  if (item.description) {
+  if (item.description_html) {
+    container.append(renderArticle(item.description_html));
+  } else if (item.description) {
     container.append(makeElement(
       "p", item.kind === "image" ? "copy image-description" : "copy", item.description
     ));
@@ -437,13 +449,14 @@ function renderResult(data, fallbackUrl = "") {
     ["favorite_count", "postFavorites", "star"],
     ["share_count", "postShares", "share-2"],
   ]) {
+    const count = data[field];
     const value = data.approximate_counts?.[field]
-      ?? (Number.isInteger(data[field]) ? data[field].toLocaleString(locale) : null);
+      ?? (Number.isInteger(count) ? count.toLocaleString(locale) : null);
     hasCount ||= value !== null;
     const isView = field === "view_count";
     const metric = makeElement("span", isView ? "post-interaction post-views" : "post-interaction");
     setIcon(metric, icon);
-    metric.append(value ?? "-");
+    if (value !== null && count !== 0) metric.append(value);
     metric.dataset.label = key;
     metric.setAttribute("role", "group");
     (isView ? stats : interactions).append(metric);
@@ -561,7 +574,8 @@ async function searchInput() {
   updateInputActions();
   searchKeyword = "";
   showingSearchCandidates = true;
-  searchCoverObserver.disconnect();
+  searchImageObserver.disconnect();
+  platformSearchResults.classList.remove("text-results");
   platformSearchResults.hidden = false;
   resultContent.replaceChildren();
   platformSearchResults.replaceChildren(makeElement("p", "status", t("searching")));
@@ -575,23 +589,22 @@ async function searchInput() {
       platformSearchResults.append(makeElement("p", "status", t("noSearchResults")));
       return;
     }
-    for (const item of items) {
+    const textOnly = !items.some((item) => item.cover);
+    const compactCount = new Intl.NumberFormat(locale, {
+      notation: "compact",
+      maximumFractionDigits: 1,
+    });
+    platformSearchResults.classList.toggle("text-results", textOnly);
+    for (const [index, item] of items.entries()) {
       const button = makeElement("button", "search-result");
       button.type = "button";
-      if (item.cover) {
-        const image = makeElement("img", "search-thumbnail");
-        image.alt = "";
-        image.loading = "lazy";
-        button.append(image);
-        image.dataset.candidateId = item.candidate_id;
-        image.addEventListener("error", () => image.remove(), { once: true });
-        searchCoverObserver.observe(image);
+      if (textOnly) {
+        button.append(makeElement("span", "search-result-number", String(index + 1)));
       }
-      const details = makeElement("span", "search-result-details");
-      details.append(makeElement("span", "search-result-title", item.title));
-      const plays = item.view_count > 0
-        ? `${item.view_count.toLocaleString(locale)} ${t("searchPlays")}`
-        : "";
+      const counts = [
+        [item.view_count, "searchPlays", "video-play"],
+        [item.like_count, "postLikes", "heart"],
+      ].filter(([value]) => Number.isInteger(value));
       let duration = "";
       if (item.duration > 0) {
         const minutes = Math.floor(item.duration / 60);
@@ -601,9 +614,65 @@ async function searchInput() {
           ? `${hours}:${String(minutes % 60).padStart(2, "0")}:${seconds}`
           : `${minutes}:${seconds}`;
       }
-      const subtitle = [item.author?.name, item.summary, duration, plays]
-        .filter(Boolean).join(" · ");
-      if (subtitle) details.append(makeElement("span", "search-result-subtitle", subtitle));
+      if (!textOnly) {
+        const cover = makeElement("span", "search-result-cover");
+        const placeholder = makeElement("span", "search-cover-placeholder");
+        setIcon(placeholder, "image");
+        cover.append(placeholder);
+        if (item.cover) {
+          const image = makeElement("img", "search-thumbnail");
+          image.alt = "";
+          image.loading = "lazy";
+          image.dataset.candidateId = item.candidate_id;
+          image.addEventListener("load", () => image.classList.add("is-loaded"), { once: true });
+          image.addEventListener("error", () => image.remove(), { once: true });
+          cover.append(image);
+          searchImageObserver.observe(image);
+        }
+        if (counts.length || duration) {
+          const overlay = makeElement("span", "search-cover-stats");
+          if (counts.length) {
+            const metrics = makeElement("span", "search-cover-counts");
+            for (const [value, label, icon] of counts) {
+              const metric = makeElement("span", "search-cover-count");
+              setIcon(metric, icon);
+              metric.append(compactCount.format(value));
+              metric.title = `${value.toLocaleString(locale)} ${t(label)}`;
+              metrics.append(metric);
+            }
+            overlay.append(metrics);
+          }
+          if (duration) overlay.append(makeElement("span", "search-cover-duration", duration));
+          cover.append(overlay);
+        }
+        button.append(cover);
+      }
+      const details = makeElement("span", "search-result-details");
+      details.append(makeElement("span", "search-result-title", item.title));
+      if (textOnly && item.summary) {
+        details.append(makeElement("span", "search-result-summary", item.summary));
+      }
+      const subtitle = [
+        item.author?.name,
+        ...(textOnly
+          ? [duration, ...counts.map(([value, label]) => `${value.toLocaleString(locale)} ${t(label)}`)]
+          : [item.summary]),
+      ].filter(Boolean).join(" · ");
+      if (subtitle) {
+        const byline = makeElement("span", "search-result-byline");
+        if (item.author?.name && item.author.avatar) {
+          const avatar = makeElement("img", "search-result-avatar");
+          avatar.alt = "";
+          avatar.loading = "lazy";
+          avatar.dataset.candidateId = item.candidate_id;
+          avatar.dataset.kind = "avatar";
+          avatar.addEventListener("error", () => avatar.remove(), { once: true });
+          byline.append(avatar);
+          searchImageObserver.observe(avatar);
+        }
+        byline.append(makeElement("span", "search-result-subtitle", subtitle));
+        details.append(byline);
+      }
       button.append(details);
       button.addEventListener("click", () => {
         if (busy) return;
@@ -673,7 +742,7 @@ const samples = setupSamples((text, platform) => {
   selectedPlatform = platform;
   searchKeyword = "";
   showingSearchCandidates = false;
-  searchCoverObserver.disconnect();
+  searchImageObserver.disconnect();
   platformSearchResults.hidden = true;
   updateInputActions();
 });

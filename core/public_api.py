@@ -184,12 +184,17 @@ def serialize_post(
                 text_parts.extend(text)
                 continue
             if isinstance(content, (TextContent, MarkdownContent)):
+                markdown = (
+                    content.text
+                    if isinstance(content, MarkdownContent)
+                    else content.markdown
+                )
                 contents.append(
                     {
                         "kind": "markdown"
-                        if isinstance(content, MarkdownContent)
+                        if markdown or isinstance(content, MarkdownContent)
                         else "text",
-                        "text": content.text,
+                        "text": markdown or content.text,
                     }
                 )
                 text_parts.append(content.text)

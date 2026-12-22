@@ -150,25 +150,34 @@ class ParserPlugin(Star):
         async with self.search_selections.open(event) as selection:
             if selection.replaced:
                 return
+            count = self.cfg.collection.search_count
             results = await self.service.search_with_fallback(
                 search_term,
                 platform_name=platform_name,
-                count=self.cfg.collection.search_count,
+                count=count,
             )
             if selection.replaced:
                 return
+            results = results[:count]
             if not results:
                 yield event.plain_result("搜索失败或没有找到相关内容")
                 return
 
             selection.candidates = dict(enumerate(results, 1))
-            show_platform = not platform_name
             try:
-                sources = [
-                    result.cover.source
-                    for result in results
-                    if result.cover is not None
-                ]
+                sources = list(
+                    dict.fromkeys(
+                        source
+                        for result in results
+                        for source in (
+                            result.cover.source if result.cover else None,
+                            result.author.avatar
+                            if result.author and result.author.name
+                            else None,
+                        )
+                        if source is not None
+                    )
+                )
                 async with aclosing(
                     self.service.load_media(
                         sources=sources, timeout=self.cfg.network.common_timeout
@@ -183,7 +192,6 @@ class ParserPlugin(Star):
                     return
                 image = await self.search_renderer.render(
                     selection.candidates,
-                    show_platform=show_platform,
                     thumbnails=thumbnails,
                 )
                 if selection.replaced:
@@ -196,9 +204,7 @@ class ParserPlugin(Star):
                 if selection.replaced:
                     return
                 yield event.plain_result(
-                    self.search_renderer.render_text(
-                        selection.candidates, show_platform=show_platform
-                    )
+                    self.search_renderer.render_text(selection.candidates)
                 )
             if selection.replaced:
                 # Sending may have returned the ID after a replacement tried to recall it.

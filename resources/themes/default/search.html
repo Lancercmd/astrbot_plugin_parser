@@ -1,22 +1,70 @@
-<div class="grid" id="search-grid">
+<div class="grid{% if text_only %} text-results{% endif %}" id="search-grid">
+    {%- if text_only %}<div class="text-result-list">{% endif %}
     {%- for card in cards %}
+    {%- if text_only %}
+    <article class="text-result">
+        <span class="text-result-number">{{ card.number }}</span>
+        <div class="text-result-details">
+            <div class="title">{{ card.title }}</div>
+            {%- if card.subtitle %}<div class="text-result-summary">{{ card.subtitle }}</div>{% endif %}
+            {%- if card.author or card.duration or card.plays or card.likes %}
+            <div class="text-result-meta">
+                {%- if card.author %}<span>{% if card.avatar %}<img class="search-avatar" src="{{ card.avatar }}" alt="">{% endif %}{{ card.author }}</span>{% endif %}
+                {%- if card.duration %}<span>{{ card.duration }}</span>{% endif %}
+                {%- if card.plays %}<span>{{ card.plays }}次播放</span>{% endif %}
+                {%- if card.likes %}<span>{{ card.likes }}个赞</span>{% endif %}
+            </div>
+            {%- endif %}
+        </div>
+    </article>
+    {%- else %}
     <article class="card">
         <div class="cover{% if not card.cover %} empty{% endif %}">
-            {%- if card.cover %}<img src="{{ card.cover }}">{% endif -%}
-            {%- if card.plays or card.duration %}
+            {%- if card.cover %}
+            <img src="{{ card.cover }}">
+            {%- else %}
+            <svg class="cover-placeholder" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2"/>
+                <circle cx="9" cy="9" r="2"/>
+                <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>
+            </svg>
+            {%- endif %}
+            {%- if card.plays or card.likes or card.duration %}
             <div class="video-meta">
-                {%- if card.plays %}<span>{{ card.plays }}</span>{% endif -%}
-                {%- if card.duration %}<span class="duration">{{ card.duration }}</span>{% endif -%}
+                {%- if card.plays or card.likes %}
+                <div class="video-counts">
+                    {%- if card.plays %}
+                    <span class="video-count" title="播放量">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="2" y="4" width="20" height="16" rx="3"/>
+                            <path d="m10 8 6 4-6 4Z" fill="currentColor" stroke="none"/>
+                        </svg>
+                        <span>{{ card.plays }}</span>
+                    </span>
+                    {%- endif %}
+                    {%- if card.likes %}
+                    <span class="video-count" title="点赞量">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0l-1 1-1-1a5.5 5.5 0 0 0-7.8 7.8l8.8 8.8 8.8-8.8a5.5 5.5 0 0 0 0-7.8Z"/>
+                        </svg>
+                        <span>{{ card.likes }}</span>
+                    </span>
+                    {%- endif %}
+                </div>
+                {%- endif %}
+                {%- if card.duration %}<span class="duration">{{ card.duration }}</span>{% endif %}
             </div>
             {%- endif %}
         </div>
         <div class="copy">
             <div class="title">{{ card.title }}</div>
             <div class="details">
-                <span class="subtitle">{{ card.subtitle or card.author }}</span>
+                <span class="subtitle">{% if card.avatar %}<img class="search-avatar" src="{{ card.avatar }}" alt="">{% endif %}{{ [card.author, card.subtitle] | select | join(" · ") }}</span>
                 <span class="index">{{ card.number }}</span>
             </div>
         </div>
     </article>
+    {%- endif %}
     {%- endfor %}
+    {%- if text_only %}</div>{% endif %}
 </div>

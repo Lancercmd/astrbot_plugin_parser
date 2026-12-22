@@ -140,10 +140,15 @@ def format_post_markdown(post: Post, *, include_media_links: bool = True) -> str
     for item in iter_content_items(iter_chat_contents(post, describe_reference=True)):
         match item:
             case TextContent() | MarkdownContent():
+                text = (
+                    item.markdown
+                    if isinstance(item, TextContent) and item.markdown
+                    else item.text
+                )
                 if isinstance(previous, StickerContent) and not previous.block:
-                    blocks[-1] += item.text
+                    blocks[-1] += text
                 else:
-                    blocks.append(item.text)
+                    blocks.append(text)
             case StickerContent():
                 # An inline sticker belongs to its neighboring text rather than
                 # acquiring its own Markdown paragraph.

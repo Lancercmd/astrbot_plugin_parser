@@ -134,14 +134,12 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
     assert markup.count('<circle cx="12" cy="12" r="3"/>') == 2
     assert markup.count('<span class="post-interaction" title="收藏">') == 2
     assert markup.count('<svg width="22" height="22"') == 8
-    assert markup.count("<span>0</span>") == 2
-    assert markup.count("<span>-</span>") == 1
-    assert markup.count("评论区 0") == 1
+    assert "<span>0</span>" not in markup
+    assert "<span>-</span>" not in markup
+    assert markup.count('class="comment-title"') == 1
     ordered = [
         "Original body",
         "<span>19</span>",
-        "<span>-</span>",
-        "评论区 0",
         "Final paragraph",
         "<span>45,678</span>",
         "<span>1.2万</span>",

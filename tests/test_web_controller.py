@@ -988,12 +988,16 @@ async def test_search_validation_and_serialization(
 
 
 @pytest.mark.asyncio
-async def test_search_cover_loads_on_demand_for_the_search_owner(
+async def test_search_images_load_on_demand_for_the_search_owner(
     controller: WebController, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
+    controller.config.collection.search_count = 3
     cover = tmp_path / "cover.jpg"
     Image.new("RGB", (2, 2)).save(cover)
+    avatar = tmp_path / "avatar.png"
+    Image.new("RGB", (3, 3)).save(avatar)
     load_cover = AsyncMock(return_value=cover)
+    load_avatar = AsyncMock(return_value=avatar)
     load_missing = AsyncMock(side_effect=FileNotFoundError)
     candidate = Post(
         Platform("weibo", "Weibo"),
@@ -1001,6 +1005,7 @@ async def test_search_cover_loads_on_demand_for_the_search_owner(
         source_id="123",
         title="Sample post",
         url="https://m.weibo.cn/detail/123",
+        author=Author("Author", avatar=MediaSource(load_avatar)),
         cover=ImageContent(
             MediaSource.from_url(
                 "https://wx1.sinaimg.cn/thumb150/sample.jpg", load_cover
@@ -1022,22 +1027,33 @@ async def test_search_cover_loads_on_demand_for_the_search_owner(
         title="No cover",
         url="https://m.weibo.cn/detail/789",
     )
+    discarded = Post(
+        candidate.platform,
+        contents=None,
+        source_id="999",
+        title="Outside the display limit",
+        url="https://m.weibo.cn/detail/999",
+    )
+    results = [candidate, unavailable, no_cover, discarded]
     monkeypatch.setattr(
         controller.service, "searchable_platforms", lambda: [Platform("weibo", "微博")]
     )
-    monkeypatch.setattr(
-        controller.service,
-        "search",
-        AsyncMock(return_value=[candidate, unavailable, no_cover]),
-    )
+    search = AsyncMock(return_value=results)
+    monkeypatch.setattr(controller.service, "search", search)
 
     with bind_request({"platform": "weibo", "keyword": "query"}):
         response = await controller.search()
 
     assert response.status_code == 200
     result, missing, plain = json.loads(bytes(response.body))
+    search.assert_awaited_once_with("weibo", "query", page=1, count=3)
+    assert len(results) == 4
+    assert [entry.post for entry in controller._search_candidates.values()] == results[
+        :3
+    ]
     key = result["candidate_id"]
     assert result["cover"]["url"] is None
+    assert result["author"]["avatar"]["url"] is None
     assert missing["url"] == unavailable.url
     assert plain["candidate_id"]
     assert plain["cover"] is None
@@ -1048,7 +1064,10 @@ async def test_search_cover_loads_on_demand_for_the_search_owner(
 
     with bind_request(query=f"id={key}", username="other"):
         assert (await controller.search_thumbnail()).status_code == 404
+    with bind_request(query=f"id={key}&kind=avatar", username="other"):
+        assert (await controller.search_thumbnail()).status_code == 404
     load_cover.assert_not_called()
+    load_avatar.assert_not_called()
 
     with bind_request(query=f"id={key}"):
         response = await controller.search_thumbnail()
@@ -1061,6 +1080,15 @@ async def test_search_cover_loads_on_demand_for_the_search_owner(
     preview = await get_token_file(token, FileService())
     assert Path(preview.path) == cover.resolve()
     assert preview.headers["content-type"] == "image/jpeg"
+    load_avatar.assert_not_called()
+
+    with bind_request(query=f"id={key}&kind=avatar"):
+        response = await controller.search_thumbnail()
+    assert response.status_code == 200
+    load_avatar.assert_awaited_once_with()
+    token = json.loads(bytes(response.body))["url"].rsplit("/", 1)[-1]
+    preview = await get_token_file(token, FileService())
+    assert Path(preview.path) == avatar.resolve()
 
     with bind_request(query=f"id={missing['candidate_id']}"):
         response = await controller.search_thumbnail()

@@ -4,6 +4,7 @@ import json
 from unittest.mock import AsyncMock, Mock, call
 from urllib.parse import parse_qs, urlsplit
 
+import blitz_py
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
@@ -20,10 +21,13 @@ from data.plugins.astrbot_plugin_parser.core.models import (
 from data.plugins.astrbot_plugin_parser.core.parsers.xiaohongshu import (
     XiaohongshuParser,
 )
+from data.plugins.astrbot_plugin_parser.core.public_api import serialize_post
+from data.plugins.astrbot_plugin_parser.core.renderer import PostCardRenderer
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.core.web_controller import (
     ParseJob,
     WebController,
+    WebItem,
 )
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
@@ -36,6 +40,79 @@ from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
 
 EXPLORE = CASES["xiaohongshu"]["explore"]
 DISCOVERY_URL = EXPLORE.url.replace("/explore/", "/discovery/item/")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("video", [False, True], ids=["explore", "discovery-video"])
+async def test_note_topics_keep_inline_links_and_plain_fallback(
+    video, make_parser, http, response, monkeypatch, plugin_dir
+):
+    parser = make_parser(XiaohongshuParser)
+    parser.cfg.font_path = plugin_dir / "resources" / "HYSongYunLangHeiW-1.ttf"
+    parser.cfg.logo_dir = plugin_dir / "views" / "parser" / "logos"
+    topic_id = "6a1234567890abcdef123456"
+    note = {
+        "type": "video" if video else "normal",
+        "title": "Example note",
+        "desc": "正文 *原样* <例>\n#好物分享[话题]##睡眠[话题]# #未知[话题]# #护肤[话题]#",
+        "time": 0,
+        "user": {"nickName" if video else "nickname": "Alice", "avatar": ""},
+        "tagList": [
+            {"name": "好物分享", "id": topic_id, "type": "topic"},
+            {"name": "睡眠"},
+            {"name": "护肤", "url": "https://example.invalid/topic"},
+        ],
+    }
+    if video:
+        note["video"] = {
+            "media": {
+                "stream": {"h264": [{"masterUrl": "https://cdn.example/video.mp4"}]}
+            }
+        }
+        state = {"noteData": {"data": {"noteData": note}}}
+    else:
+        note_id = urlsplit(EXPLORE.url).path.rsplit("/", 1)[-1]
+        state = {"note": {"noteDetailMap": {note_id: {"note": note}}}}
+    http.get.side_effect = [
+        response(html=f"<script>window.__INITIAL_STATE__={json.dumps(state)}</script>")
+    ]
+
+    if video:
+        result = await parser.parse_discovery(DISCOVERY_URL)
+    else:
+        result = await parser.parse_explore(EXPLORE.url, note_id)
+
+    (body,) = result.contents
+    view = WebItem.from_content(body)
+    expected_plain = "正文 *原样* <例>\n#好物分享#睡眠 #未知[话题]# #护肤"
+    if video:
+        assert isinstance(body, VideoContent) and body.description == expected_plain
+        html = view.fields["description_html"]
+    else:
+        assert isinstance(body, TextContent) and body.text == expected_plain
+        assert view.kind == "markdown" and view.fields["text"] == expected_plain
+        assert serialize_post(result, {})["text"] == expected_plain
+        html = view.fields["html"]
+    assert result.tags == ("好物分享", "睡眠", "护肤")
+    link = f'<a href="https://www.xiaohongshu.com/page/topics/{topic_id}">#好物分享</a>'
+    assert link in html
+    assert html.count("<a ") == 1
+    assert "<br" in html and "*原样* &lt;例&gt;" in html
+    assert "#睡眠 #未知[话题]# #护肤" in html
+
+    documents = []
+    render_png = blitz_py.render_png
+
+    def capture(document, **options):
+        documents.append(document)
+        return render_png(document, **options)
+
+    monkeypatch.setattr(blitz_py, "render_png", capture)
+    renderer = PostCardRenderer(parser.cfg, ParserService(parser.cfg))
+    assert await renderer.render_card(result)
+    (document,) = documents
+    assert document.count(link) == 1
+    assert document.count("#好物分享") == 1
 
 
 @pytest.mark.asyncio

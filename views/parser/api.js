@@ -15,8 +15,10 @@ export function searchMedia(platform, keyword) {
   return bridge.apiPost("search", { platform, keyword });
 }
 
-export function getSearchThumbnail(candidateId) {
-  return bridge.apiGet("search/thumbnail", { id: candidateId });
+export function getSearchThumbnail(candidateId, kind) {
+  const query = { id: candidateId };
+  if (kind) query.kind = kind;
+  return bridge.apiGet("search/thumbnail", query);
 }
 
 export function downloadMedia(id, item, filename) {

@@ -672,7 +672,6 @@ class PixivParser(BaseParser):
         title = body.get("title") or ""
         text = PixivHelper.build_text(body)
         summary: list[Content] = [TextContent(text)] if text else []
-        page_count = int(body.get("pageCount", 1))
         illust_type = int(body.get("illustType", 0))
         cover_url = body.get("urls", {}).get("regular", "")
         create_date = body.get("createDate", "")
@@ -713,18 +712,10 @@ class PixivParser(BaseParser):
             if not images:
                 raise ParseException("未找到作品原图")
         extra: dict[str, Any] = {}
-        if page_count > 1:
-            unit = "页" if illust_type == 1 else "张"
-            extra["info"] = f"共 {page_count} {unit}"
         if illust_type == 1 and (series := await self._get_series_info(body, user_id)):
-            extra["info"] = "\n".join(filter(None, (extra.get("info"), series)))
-        if ugoira_meta is None and illust_type == 2:
-            fallback_msg = "动图元数据获取失败，已回退为静态图片"
-            extra["info"] = (
-                f"{extra['info']}\n{fallback_msg}"
-                if extra.get("info")
-                else fallback_msg
-            )
+            extra["info"] = series
+        elif illust_type == 2 and ugoira_meta is None:
+            extra["info"] = "动图元数据获取失败，已回退为静态图片"
 
         comments, comment_count = await self._fetch_comments(pid, body)
         return Post(
@@ -736,10 +727,7 @@ class PixivParser(BaseParser):
                 entry["tag"] for entry in PixivHelper.tag_entries(body.get("tags"))
             ),
             view_count=parse_count(body.get("viewCount")),
-            contents=[
-                *summary,
-                *([GalleryContent(tuple(images))] if len(images) > 1 else images),
-            ],
+            contents=[*summary, GalleryContent(tuple(images))],
             cover=cover_contents[0] if cover_contents else None,
             timestamp=PixivHelper.parse_timestamp(create_date),
             extra=extra,

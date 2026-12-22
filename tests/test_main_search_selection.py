@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -125,6 +125,42 @@ async def test_numbered_selection_claims_before_stopping_waiter(chat_search, sen
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_sent", [True, False])
+async def test_multi_selection_sends_distinct_choices_in_reply_order(
+    chat_search, first_sent
+):
+    plugin, first, recall = chat_search
+    second = Post(first.platform, url="https://example.invalid/video/2")
+    third = Post(first.platform, url="https://example.invalid/video/3")
+    plugin.service.search_with_fallback.return_value = [first, second, third]
+    plugin.service.parse_search_result.side_effect = [third, first, second]
+    plugin.sender.send_post.side_effect = [first_sent, True, True]
+    event = make_event("找片 example")
+    reply = make_event("3  1 03 2")
+
+    async with asyncio.TaskGroup() as tasks:
+        command = tasks.create_task(search(plugin, event, "example"))
+        session_id = await wait_for_registration(reply)
+        await SessionWaiter.trigger(session_id, reply)
+        assert await command == []
+
+    assert plugin.service.parse_search_result.await_args_list == [
+        call(third),
+        call(first),
+        call(second),
+    ]
+    assert plugin.sender.send_post.await_args_list == [
+        call(reply, third),
+        call(reply, first),
+        call(reply, second),
+    ]
+    if first_sent:
+        recall.assert_awaited_once_with(event, "menu")
+    else:
+        recall.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_numbered_selection_expires_without_recalling_menu(chat_search):
     plugin, _, recall = chat_search
     reply = make_event("1")
@@ -204,7 +240,8 @@ async def test_replacement_recalls_a_menu_sent_after_the_new_search(chat_search)
 @pytest.mark.asyncio
 async def test_replacement_discards_detail_that_is_still_parsing(chat_search):
     plugin, candidate, recall = chat_search
-    plugin.service.search_with_fallback.side_effect = [[candidate], []]
+    second = Post(candidate.platform, url="https://example.invalid/video/2")
+    plugin.service.search_with_fallback.side_effect = [[candidate, second], []]
     parsing = asyncio.Event()
     finish_parsing = asyncio.Event()
 
@@ -215,7 +252,7 @@ async def test_replacement_discards_detail_that_is_still_parsing(chat_search):
 
     plugin.service.parse_search_result.side_effect = parse
     original = make_event("找片 original")
-    reply = make_event("1")
+    reply = make_event("1 2")
     async with asyncio.TaskGroup() as tasks:
         first = tasks.create_task(search(plugin, original, "original"))
         session_id = await wait_for_registration(reply)
@@ -226,31 +263,35 @@ async def test_replacement_discards_detail_that_is_still_parsing(chat_search):
             await search(plugin, make_event("找片 replacement"), "replacement")
         finish_parsing.set()
 
+    plugin.service.parse_search_result.assert_awaited_once_with(candidate)
     plugin.sender.send_post.assert_not_awaited()
     recall.assert_awaited_once_with(original, "menu")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("render_fails", [False, True], ids=["image", "text-fallback"])
-async def test_chat_search_passes_search_fields_and_local_covers(
+async def test_chat_search_limits_display_selection_and_cover_loading(
     tmp_path, render_fails
 ):
     plugin = parser_main.ParserPlugin.__new__(parser_main.ParserPlugin)
     plugin.cfg = SimpleNamespace(
-        collection=SimpleNamespace(search_count=2),
+        collection=SimpleNamespace(search_count=3),
         network=SimpleNamespace(common_timeout=5),
     )
     video_cover = tmp_path / "video.png"
     video_source = MediaSource.from_path(video_cover)
+    author_avatar = tmp_path / "avatar.png"
+    avatar_source = MediaSource.from_path(author_avatar)
     video = Post(
         Platform("bilibili", "Bilibili"),
         contents=None,
         source_id="1",
         title="Video",
         url="https://example.invalid/1",
-        author=Author("Author"),
+        author=Author("Author", avatar=avatar_source),
         duration=201,
         view_count=1200,
+        like_count=34,
         cover=ImageContent(video_source),
     )
     article_cover = tmp_path / "article.png"
@@ -275,20 +316,19 @@ async def test_chat_search_passes_search_fields_and_local_covers(
             title="Missing cover",
             cover=ImageContent(missing_source),
         ),
+        article,
         Post(
             Platform("bilibili", "Bilibili"),
             contents=None,
             source_id="4",
-            title="No cover",
-            duration=0,
-            view_count=0,
-            url="",
+            title="Outside the display limit",
+            cover=ImageContent(MediaSource.from_path(tmp_path / "unused.png")),
         ),
-        article,
     ]
 
     async def load_covers():
         yield MediaUpdate(article_source, path=article_cover)
+        yield MediaUpdate(avatar_source, path=author_avatar)
         yield MediaUpdate(missing_source, error=FileNotFoundError())
         yield MediaUpdate(video_source, path=video_cover)
 
@@ -312,37 +352,51 @@ async def test_chat_search_passes_search_fields_and_local_covers(
     event = Mock(
         unified_msg_origin="session",
         get_sender_id=Mock(return_value="sender"),
-        get_message_str=Mock(return_value="B站搜索 example"),
+        get_message_str=Mock(return_value="找片 example"),
         plain_result=Mock(side_effect=lambda text: text),
     )
 
     messages = [message async for message in plugin.search_items(event, "example")]
 
     plugin.service.search_with_fallback.assert_awaited_once_with(
-        "example", platform_name="bilibili", count=2
+        "example", platform_name="", count=3
     )
     load_media.assert_called_once()
     assert load_media.call_args.kwargs["timeout"] == 5
     assert list(load_media.call_args.kwargs["sources"]) == [
         video_source,
+        avatar_source,
         missing_source,
         article_source,
     ]
+    displayed = dict(enumerate(candidates[:3], 1))
+    assert len(candidates) == 4
     render.assert_awaited_once_with(
-        dict(enumerate(candidates, 1)),
-        thumbnails={video_source: video_cover, article_source: article_cover},
-        show_platform=False,
+        displayed,
+        thumbnails={
+            video_source: video_cover,
+            article_source: article_cover,
+            avatar_source: author_avatar,
+        },
     )
     if render_fails:
         assert messages == [
             "搜索结果\n"
-            "1. Video\n   Author · 3:21 · 1,200 次播放\n"
+            "1. Video\n   Author · 3:21 · 1,200 次播放 · 34 个赞\n"
             "2. Missing cover\n"
-            "3. No cover\n"
-            "4. Map<T>\n   Actual summary · 1:00"
+            "3. Map<T>\n   Actual summary · 1:00"
         ]
         plugin.sender.send_search_candidates.assert_not_awaited()
     else:
         assert messages == []
         plugin.sender.send_search_candidates.assert_awaited_once_with(event, b"preview")
     plugin.search_selections.wait.assert_awaited_once()
+    selection = plugin.search_selections.wait.await_args.args[0]
+    assert selection.candidates == displayed
+    assert not selection.candidates_for(
+        Mock(
+            unified_msg_origin="session",
+            get_sender_id=event.get_sender_id,
+            message_str="4",
+        )
+    )

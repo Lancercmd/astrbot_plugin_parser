@@ -34,28 +34,29 @@ class SearchSelection(SessionFilter):
         self._session_id = f"parser-search:{uuid4().hex}"
         self._recall = recall
 
-    def candidate_for(self, event: AstrMessageEvent) -> Post | None:
-        """Return the candidate selected by an eligible reply.
+    def candidates_for(self, event: AstrMessageEvent) -> tuple[Post, ...]:
+        """Return the distinct candidates selected by an eligible reply.
 
         Args:
             event: The incoming chat message.
 
         Returns:
-            The numbered candidate, or None for an unrelated message.
+            The candidates in reply order, or an empty tuple for an invalid reply.
         """
         if (
             self.replaced
             or self.selected
             or self.key != (event.unified_msg_origin, event.get_sender_id())
         ):
-            return None
-        value = event.message_str.strip()
-        if not value.isdecimal():
-            return None
+            return ()
+        values = event.message_str.split()
+        if any(not value.isdecimal() for value in values):
+            return ()
         try:
-            return self.candidates.get(int(value))
-        except ValueError:
-            return None
+            numbers = dict.fromkeys(int(value) for value in values)
+            return tuple(self.candidates[number] for number in numbers)
+        except (KeyError, ValueError):
+            return ()
 
     def filter(self, event: AstrMessageEvent) -> str:
         """Match the registration event and eligible numbered replies.
@@ -66,7 +67,7 @@ class SearchSelection(SessionFilter):
         Returns:
             The waiter key for a matching event.
         """
-        if event is self.event or self.candidate_for(event) is not None:
+        if event is self.event or self.candidates_for(event):
             return self._session_id
         return f"{self._session_id}:unmatched"
 
@@ -116,7 +117,7 @@ class SearchSelectionManager:
         selection: SearchSelection,
         deliver: Callable[[AstrMessageEvent, Post], Awaitable[bool]],
     ) -> None:
-        """Accept one valid reply and hand cleanup to its delivery callback.
+        """Accept one valid reply and deliver its choices in order.
 
         Args:
             selection: The search that displayed the candidates.
@@ -127,13 +128,23 @@ class SearchSelectionManager:
 
         @session_waiter(timeout=120)
         async def select(controller: SessionController, event: AstrMessageEvent):
-            candidate = selection.candidate_for(event)
-            if candidate is None:
+            candidates = selection.candidates_for(event)
+            if not candidates:
                 return
             selection.selected = True
             controller.stop()
             try:
-                if await deliver(event, candidate):
+                all_delivered = True
+                for candidate in candidates:
+                    if selection.replaced:
+                        return
+                    try:
+                        if not await deliver(event, candidate):
+                            all_delivered = False
+                    except Exception:
+                        logger.exception("Failed to deliver a selected search result")
+                        all_delivered = False
+                if all_delivered:
                     await selection.recall()
             finally:
                 self._discard(selection)

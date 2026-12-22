@@ -8,6 +8,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import groupby, islice
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -393,8 +394,18 @@ class PostCardRenderer:
         if not body and post.cover and (asset := assets.get(post.cover.source)):
             images.add(post.cover.source)
             yield markup.photo(asset.fit((self.DEFAULT_CARD_WIDTH - 50, 750)), True)
-        if duration := format_duration(post.duration):
-            yield markup.metadata(f"时长 {duration}")
+        post_duration = format_duration(post.duration)
+        videos = [
+            item
+            for item in body
+            if isinstance(item, VideoContent) and not item.animated
+        ]
+        duration_video = videos[0] if len(videos) == 1 else None
+        duration_cover = self._preview_source(duration_video)
+        if standalone_video and duration_cover not in assets and post.cover:
+            duration_cover = post.cover.source
+        if post_duration and duration_cover not in assets:
+            yield markup.metadata(f"时长 {post_duration}")
         inline_end = 0
         for index, item in enumerate(contents):
             if index < inline_end:
@@ -438,14 +449,16 @@ class PostCardRenderer:
                         markup,
                         include_reference=include_reference and item.is_embedded,
                     )
+                case (
+                    MarkdownContent(text=markdown) | TextContent(markdown=markdown)
+                ) if markdown:
+                    content_ids.add(id(item))
+                    for html in render_markdown(markdown):
+                        yield markup.markdown(Markup(html))
                 case TextContent(text=text) if text.strip():
                     content_ids.add(id(item))
                     if len(contents) > 1 or text.strip() != post.title.strip():
                         yield item
-                case MarkdownContent():
-                    content_ids.add(id(item))
-                    for html in render_markdown(item.text):
-                        yield markup.markdown(Markup(html))
                 case AudioContent() | FileContent():
                     if isinstance(item, AudioContent):
                         if asset := assets.get(item.cover):
@@ -516,7 +529,13 @@ class PostCardRenderer:
                             upscale=standalone_video,
                         )
                         if video:
-                            yield markup.video(photo)
+                            duration = ""
+                            if isinstance(item, VideoContent) and not item.animated:
+                                if isfinite(item.duration):
+                                    duration = format_duration(int(item.duration))
+                                if item is duration_video and not duration:
+                                    duration = post_duration
+                            yield markup.video(photo, duration=duration)
                             if (
                                 isinstance(item, VideoContent)
                                 and item.title
@@ -530,7 +549,11 @@ class PostCardRenderer:
                         label = item.title if isinstance(item, VideoContent) else ""
                         yield markup.video(None, label)
                     if isinstance(item, VideoContent):
-                        if item.description:
+                        if item.description_markdown:
+                            content_ids.add(id(item))
+                            for html in render_markdown(item.description_markdown):
+                                yield markup.markdown(Markup(html))
+                        elif item.description:
                             content_ids.add(id(item))
                             yield _VideoSummary(item.description)
                         if item.ai_summary:
@@ -549,16 +572,21 @@ class PostCardRenderer:
         if info := post.extra.get("info"):
             yield markup.metadata(info)
         labels = interaction_count_labels(post.extra.get("approximate_counts"))
-        interactions = [
-            (field, labels.get(field, count))
-            for field, count in (
-                ("like_count", post.like_count),
-                ("favorite_count", post.favorite_count),
-                ("share_count", post.share_count),
-            )
-        ]
-        views = f"{post.view_count:,}" if post.view_count is not None else None
-        if views is not None or any(count is not None for _, count in interactions):
+        counts = (
+            ("like_count", post.like_count),
+            ("favorite_count", post.favorite_count),
+            ("share_count", post.share_count),
+        )
+        if (
+            post.view_count is not None
+            or labels
+            or any(count is not None for _, count in counts)
+        ):
+            views = f"{post.view_count:,}" if post.view_count else None
+            interactions = [
+                (field, None if count == 0 else labels.get(field, count))
+                for field, count in counts
+            ]
             view_label = "播放量" if standalone_video else "浏览量"
             yield markup.post_stats(views, interactions, view_label)
         yield from self._comment_blocks(post, assets, markup)
@@ -566,13 +594,16 @@ class PostCardRenderer:
     def _comment_blocks(
         self, post: Post, assets: dict[MediaSource, _Asset], markup: Any
     ) -> Iterator[Markup]:
-        if post.comments or post.comment_count is not None:
-            total = str(post.comment_count) if post.comment_count is not None else ""
-            yield markup.comment_heading(total)
-            for index, comment in enumerate(post.comments):
-                yield self._comment(comment, assets, markup, separated=index > 0)
-                for reply in comment.replies:
-                    yield self._comment(reply, assets, markup, parent=comment)
+        if not post.comments and (
+            post.comment_count is None or post.comment_count <= 0
+        ):
+            return
+        total = str(post.comment_count) if post.comment_count is not None else ""
+        yield markup.comment_heading(total)
+        for index, comment in enumerate(post.comments):
+            yield self._comment(comment, assets, markup, separated=index > 0)
+            for reply in comment.replies:
+                yield self._comment(reply, assets, markup, parent=comment)
 
     def _comment(
         self,

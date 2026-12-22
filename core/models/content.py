@@ -30,6 +30,8 @@ class TextContent(Content):
 
     text: str = field(kw_only=False)
     """正文"""
+    markdown: str = ""
+    """Optional Markdown rendition of the same text."""
 
     def __repr__(self) -> str:
         return f"TextContent(text={self.text})"
@@ -163,6 +165,8 @@ class VideoContent(MediaContent):
     """平台报告的该视频的观看量"""
     chapters: tuple[VideoChapter, ...] = ()
     subtitle_tracks: tuple[SubtitleTrack, ...] = ()
+    description_markdown: str = ""
+    """Optional Markdown rendition of the video description."""
 
 
 @dataclass(slots=True, kw_only=True)
@@ -237,7 +241,7 @@ class PollContent(Content):
         """按展示顺序排列的选项和投票结果"""
         lines = ["投票已结束" if self.closed else "投票"]
         lines.extend(
-            f"{option.text}  {option.votes:,}票"
+            f"{option.text} {option.votes:,}票"
             if option.votes is not None
             else option.text
             for option in self.options

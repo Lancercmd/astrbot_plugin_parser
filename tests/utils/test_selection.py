@@ -23,17 +23,24 @@ def make_event(value, *, chat="session", sender="sender"):
 def test_search_selection_filter_only_matches_valid_replies_from_requester():
     request = make_event("找片 demo")
     selection = SearchSelection(request, AsyncMock())
-    selection.candidates = {1: Post(Platform("bilibili", "Bilibili"))}
+    platform = Platform("bilibili", "Bilibili")
+    first = Post(platform, title="First")
+    second = Post(platform, title="Second")
+    selection.candidates = {1: first, 2: second}
     session_id = selection.filter(request)
 
-    for value in ("1", " 01 ", "１"):
+    for value in ("1", " 01 ", "１", "２   01  2"):
         assert selection.filter(make_event(value)) == session_id
+    assert selection.candidates_for(make_event("２   01  2")) == (second, first)
     for event in (
-        make_event("1", sender="other"),
-        make_event("1", chat="other"),
+        make_event("2 1", sender="other"),
+        make_event("2 1", chat="other"),
         make_event("找片 other"),
-        make_event("2"),
+        make_event("2 3"),
+        make_event("1 2 x"),
+        make_event("1,2"),
         make_event("²"),
+        make_event("   "),
     ):
         assert selection.filter(event) != session_id
 

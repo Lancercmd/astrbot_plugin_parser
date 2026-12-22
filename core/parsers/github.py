@@ -9,8 +9,7 @@ from bs4 import BeautifulSoup
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
 from ..exception import ContentUnavailableError, ParseException
-from ..models import Author, ImageContent, Platform, Post
-from ..utils.counts import parse_count
+from ..models import ImageContent, Platform, Post
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import fetch_public_page
 from .base import BaseParser, handle
@@ -85,7 +84,6 @@ class GitHubParser(BaseParser):
                 continue
             if (repo_match := fullmatch(self.REPOSITORY_PATTERN, url)) is None:
                 continue
-            description = row.get("description")
             results.append(
                 Post(
                     platform=self.platform,
@@ -93,9 +91,6 @@ class GitHubParser(BaseParser):
                     source_id=str(repo_id),
                     title=f"{repo_match['owner']}/{repo_match['repo']}",
                     url=url,
-                    summary=description if isinstance(description, str) else "",
-                    favorite_count=parse_count(row.get("stargazers_count")),
-                    author=Author(author) if (author := repo_match["owner"]) else None,
                 )
             )
         return results

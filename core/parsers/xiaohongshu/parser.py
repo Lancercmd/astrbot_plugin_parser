@@ -38,6 +38,7 @@ from ..base import BaseParser, ParseException, Platform, handle
 from .login import XiaohongshuLoginProvider
 
 _STICKER_PATTERN = re.compile(r"\[(\w{1,24}R)\]")
+_TOPIC_MARKER = re.compile(r"#([^#\r\n]+?)\[话题\](?:#(?![^#\r\n]+\[话题\]))?")
 _GROUPED_COUNT = re.compile(r"[0-9]{1,3}(?:,[0-9]{3})+")
 _ABBREVIATED_COUNT = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([KkMmBb万亿])")
 _COUNT_MULTIPLIERS = {
@@ -102,15 +103,63 @@ def _post_interactions(interactions: dict[str, Any]) -> _PostInteractions:
     }
 
 
-def _note_tags(note: dict[str, Any]) -> tuple[str, ...]:
+def _note_topics(note: dict[str, Any]) -> dict[str, str]:
     tags = note.get("tagList")
     if not isinstance(tags, list):
-        return ()
-    return tuple(
-        name
-        for tag in tags
-        if isinstance(tag, dict) and isinstance(name := tag.get("name"), str) and name
-    )
+        return {}
+    topics = {}
+    for tag in tags:
+        if (
+            not isinstance(tag, dict)
+            or not isinstance(name := tag.get("name"), str)
+            or not name
+        ):
+            continue
+        url = tag.get("url")
+        topic_id = tag.get("id")
+        if isinstance(url, str) and is_trusted_https_url(url, ("xiaohongshu.com",)):
+            target = url
+        elif (
+            tag.get("type") in (None, "topic")
+            and isinstance(topic_id, str)
+            and re.fullmatch(r"[0-9a-fA-F]{24}", topic_id)
+        ):
+            target = f"https://www.xiaohongshu.com/page/topics/{topic_id}"
+        else:
+            target = ""
+        topics[name] = target if topics.get(name, target) == target else ""
+    return topics
+
+
+def _note_body(description: str, topics: dict[str, str]) -> TextContent:
+    parts: list[tuple[str, str]] = []
+    start = 0
+    for match in _TOPIC_MARKER.finditer(description):
+        name = match[1]
+        if name not in topics:
+            continue
+        parts.append((description[start : match.start()], ""))
+        parts.append((f"#{name}", topics[name]))
+        start = match.end()
+    if not start:
+        return TextContent(description)
+
+    parts.append((description[start:], ""))
+    text = "".join(part for part, _ in parts)
+    if not any(url for _, url in parts):
+        return TextContent(text)
+
+    fragments = []
+    for part, url in parts:
+        # The source description is literal text. Only matched topics add links.
+        escaped = re.sub(r"([!-/:-@\[-`{-~])", r"\\\1", part)
+        if url:
+            href = quote(url, safe=":/?#[]@!$&'()*+,;=%")
+            escaped = f"[{escaped}](<{href}>)"
+        fragments.append(escaped)
+    markdown = "".join(fragments).replace("\r\n", "\n").replace("\r", "\n")
+    markdown = re.sub(r"(?<=\S)[ \t]*\n(?=[^\n])", "  \n", markdown)
+    return TextContent(text, markdown=markdown)
 
 
 class XiaohongshuParser(BaseParser):
@@ -246,6 +295,8 @@ class XiaohongshuParser(BaseParser):
                 return self.user.avatar
 
         note_detail = convert(note_data, type=NoteDetail)
+        topics = _note_topics(note_data)
+        body = _note_body(note_detail.desc, topics)
 
         contents = []
         # 添加视频内容
@@ -269,7 +320,8 @@ class XiaohongshuParser(BaseParser):
                     cover=self.downloader.download(cover_url, default_suffix=".jpg")
                     if cover_url
                     else None,
-                    description=note_detail.desc,
+                    description=body.text,
+                    description_markdown=body.markdown,
                     title=note_detail.title,
                     dimensions=video_format.dimensions,
                 )
@@ -290,10 +342,8 @@ class XiaohongshuParser(BaseParser):
         comments, comment_count = self._read_comments(
             note_entry.get("comments"), "list", interactions
         )
-        if note_detail.desc and not any(
-            isinstance(item, VideoContent) for item in contents
-        ):
-            contents.insert(0, TextContent(note_detail.desc))
+        if body.text and not any(isinstance(item, VideoContent) for item in contents):
+            contents.insert(0, body)
         return Post(
             platform=self.platform,
             title=note_detail.title,
@@ -307,7 +357,7 @@ class XiaohongshuParser(BaseParser):
             updated_at=updated_at // 1000
             if (updated_at := parse_count(note_data.get("lastUpdateTime")))
             else None,
-            tags=_note_tags(note_data),
+            tags=tuple(topics),
             url=url,
             **_post_interactions(interactions),
         )
@@ -374,6 +424,8 @@ class XiaohongshuParser(BaseParser):
                 ]
 
         note_data = convert(raw_note, type=NoteData)
+        topics = _note_topics(raw_note)
+        body = _note_body(note_data.desc, topics)
 
         contents = []
         if (
@@ -398,7 +450,8 @@ class XiaohongshuParser(BaseParser):
                     cover=self.downloader.download(cover_url, default_suffix=".jpg")
                     if cover_url
                     else None,
-                    description=note_data.desc,
+                    description=body.text,
+                    description_markdown=body.markdown,
                     title=note_data.title,
                     dimensions=video_format.dimensions,
                 )
@@ -412,10 +465,8 @@ class XiaohongshuParser(BaseParser):
         comments, comment_count = self._read_comments(
             data.get("commentData"), "comments", interactions
         )
-        if note_data.desc and not any(
-            isinstance(item, VideoContent) for item in contents
-        ):
-            contents.insert(0, TextContent(note_data.desc))
+        if body.text and not any(isinstance(item, VideoContent) for item in contents):
+            contents.insert(0, body)
         return Post(
             platform=self.platform,
             title=note_data.title,
@@ -429,7 +480,7 @@ class XiaohongshuParser(BaseParser):
             updated_at=note_data.lastUpdateTime // 1000
             if note_data.lastUpdateTime and note_data.lastUpdateTime > 0
             else None,
-            tags=_note_tags(raw_note),
+            tags=tuple(topics),
             url=url,
             **_post_interactions(interactions),
         )

@@ -1,12 +1,14 @@
 """Test Pixiv artwork search, work parsing, and comments."""
 
 from datetime import datetime
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call
 from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 import pytest
+from PIL import Image as PILImage
 
+from astrbot.core.message.components import Image
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
     GalleryContent,
@@ -17,6 +19,9 @@ from data.plugins.astrbot_plugin_parser.core.models import (
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import PixivParser
 from data.plugins.astrbot_plugin_parser.core.public_api import serialize_post
+from data.plugins.astrbot_plugin_parser.core.renderer import PostCardRenderer
+from data.plugins.astrbot_plugin_parser.core.sender import MessageSender
+from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
     download_calls,
@@ -157,14 +162,24 @@ async def test_novel_retains_original_text_in_post_and_public_api(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("page_count", [1, 2])
-async def test_illustration_returns_original_image(
-    make_parser, monkeypatch, downloader, page_count
+async def test_illustration_sends_original_images_after_card(
+    make_parser, monkeypatch, downloader, plugin_dir, tmp_path, page_count
 ):
     parser = make_parser(PixivParser)
+    parser.cfg.font_path = plugin_dir / "resources" / "HYSongYunLangHeiW-1.ttf"
+    parser.cfg.logo_dir = plugin_dir / "views" / "parser" / "logos"
     cover = "https://i.pximg.net/cover.jpg"
     originals = [
         f"https://i.pximg.net/original-{page}.jpg" for page in range(page_count)
     ]
+    image_paths = {
+        url: tmp_path / url.rsplit("/", 1)[-1] for url in (cover, *originals)
+    }
+    for path in image_paths.values():
+        PILImage.new("RGB", (32, 24), "green").save(path)
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_path(
+        image_paths[url]
+    )
     monkeypatch.setattr(
         parser.api,
         "get_illust_detail",
@@ -174,6 +189,7 @@ async def test_illustration_returns_original_image(
                 "commentCount": 0,
                 "pageCount": page_count,
                 "title": "Sample illustration",
+                "description": "Some scenery",
                 "likeCount": 0,
                 "bookmarkCount": 112,
                 "viewCount": 504,
@@ -206,22 +222,28 @@ async def test_illustration_returns_original_image(
     assert result.author.profile_url == "https://www.pixiv.net/users/7"
     assert result.tags == ("風景",)
     assert isinstance(result.cover, ImageContent)
-    tag_text, *media = result.contents
-    assert isinstance(tag_text, TextContent) and "landscape" in tag_text.text
-    if page_count == 1:
-        (image,) = media
-        assert isinstance(image, ImageContent)
-        assert image.dimensions == (640, 480)
-    else:
-        (gallery,) = media
-        assert isinstance(gallery, GalleryContent)
-        assert gallery.items and [item.dimensions for item in gallery.items] == [
-            (640, 480),
-            (640, 480),
-        ]
+    text, gallery = result.contents
+    assert isinstance(text, TextContent)
+    assert "Some scenery\n" in text.text and "landscape" in text.text
+    assert isinstance(gallery, GalleryContent)
+    assert [item.dimensions for item in gallery.items] == [(640, 480)] * page_count
     assert [request.args[0] for request in download_calls(downloader, ".jpg")] == [
         cover,
         *originals,
+    ]
+
+    service = ParserService(parser.cfg)
+    sender = MessageSender(parser.cfg, service, PostCardRenderer(parser.cfg, service))
+    event = Mock(send=AsyncMock(), chain_result=lambda segments: segments)
+
+    assert await sender.send_post(event, result)
+
+    (card,), *attachments = [call.args[0] for call in event.send.await_args_list]
+    assert isinstance(card, Image)
+    assert card.file not in {path.as_uri() for path in image_paths.values()}
+    assert all(isinstance(attachment, Image) for (attachment,) in attachments)
+    assert [attachment.file for (attachment,) in attachments] == [
+        image_paths[url].as_uri() for url in originals
     ]
 
 

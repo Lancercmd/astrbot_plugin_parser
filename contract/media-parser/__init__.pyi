@@ -148,6 +148,7 @@ class PostResponse(TypedDict):
     approximate_counts: NotRequired[dict[str, str]]
     comments: NotRequired[list[CommentResponse]]
     comment_count: NotRequired[int | None]
+    """Platform total when available, otherwise the number of collected comments and replies."""
     galleries: NotRequired[list[GalleryInfo]]
 
 class MediaParser(Protocol):

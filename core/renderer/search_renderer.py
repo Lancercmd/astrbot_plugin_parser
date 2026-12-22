@@ -30,17 +30,15 @@ class SearchCandidateRenderer:
         candidates: Mapping[int, Post],
         *,
         thumbnails: Mapping[MediaSource, Path],
-        show_platform: bool = False,
     ) -> bytes:
-        """Render a numbered grid from display fields and local thumbnails.
+        """Render numbered candidates from display fields and local thumbnails.
 
         Args:
             candidates: Candidate posts keyed by their displayed number.
-            thumbnails: Local files by cover source.
-            show_platform: Include the source platform in the card label.
+            thumbnails: Local files by cover or author avatar source.
 
         Returns:
-            A JPEG containing the numbered thumbnail cards.
+            A JPEG containing the numbered candidates.
 
         Raises:
             ValueError: There are no candidates to render.
@@ -48,34 +46,32 @@ class SearchCandidateRenderer:
         if not candidates:
             raise ValueError("Search results are empty")
 
-        return await asyncio.to_thread(
-            self._render_grid, candidates, thumbnails, show_platform
-        )
+        return await asyncio.to_thread(self._render_image, candidates, thumbnails)
 
     @staticmethod
-    def render_text(
-        candidates: Mapping[int, Post], *, show_platform: bool = False
-    ) -> str:
+    def render_text(candidates: Mapping[int, Post]) -> str:
         """Format a numbered list when the candidate image cannot be sent.
 
         Args:
             candidates: Candidate posts keyed by their displayed number.
-            show_platform: Include the source platform in the candidate details.
 
         Returns:
             The numbered list as plain text.
         """
         lines = ["搜索结果"]
         for number, candidate in candidates.items():
-            count = candidate.view_count or 0
             details = " · ".join(
                 part
                 for part in (
-                    candidate.platform.display_name if show_platform else "",
                     candidate.author.name if candidate.author else "",
                     candidate.summary,
                     format_duration(candidate.duration),
-                    f"{count:,} 次播放" if count > 0 else "",
+                    f"{candidate.view_count:,} 次播放"
+                    if candidate.view_count is not None
+                    else "",
+                    f"{candidate.like_count:,} 个赞"
+                    if candidate.like_count is not None
+                    else "",
                 )
                 if part
             )
@@ -83,11 +79,10 @@ class SearchCandidateRenderer:
             lines.append(f"{line}\n   {details}" if details else line)
         return "\n".join(lines)
 
-    def _render_grid(
+    def _render_image(
         self,
         candidates: Mapping[int, Post],
         thumbnails: Mapping[MediaSource, Path],
-        show_platform: bool,
     ) -> bytes:
         template, css = load_theme(self.cfg.resource_dir, "search")
         if self._font is None:
@@ -95,51 +90,62 @@ class SearchCandidateRenderer:
         resources: dict[str, bytes] = {}
         cards = []
         for number, candidate in candidates.items():
-            key = ""
-            if (
-                candidate.cover
-                and (path := thumbnails.get(candidate.cover.source)) is not None
+            author = candidate.author
+            images = {}
+            for kind, source, size in (
+                (
+                    "cover",
+                    candidate.cover.source if candidate.cover else None,
+                    self.MAX_THUMBNAIL_DIMENSION,
+                ),
+                ("avatar", author.avatar if author and author.name else None, 64),
             ):
+                if source is None or (path := thumbnails.get(source)) is None:
+                    continue
                 try:
-                    size = self.MAX_THUMBNAIL_DIMENSION
                     image = read_image(path, (size, size))
-                    key = f"cover-{number}.png"
+                    key = f"{kind}-{number}.png"
                     resources[key] = image.data
+                    images[kind] = key
                 except (OSError, ValueError) as exc:
-                    logger.debug(f"Failed to decode search thumbnail: {exc}")
-            count = max(0, candidate.view_count or 0)
-            author = " · ".join(
-                part
-                for part in (
-                    candidate.platform.display_name if show_platform else "",
-                    candidate.author.name if candidate.author else "",
-                )
-                if part
-            )
-            plays = (
-                f"{count / 10000:.1f}万"
-                if count >= 10000
-                else (f"{count / 1000:.1f}k" if count >= 1000 else str(count or ""))
-            )
+                    logger.debug(f"Failed to decode search {kind}: {exc}")
+            stats = {}
+            for field, count in (
+                ("plays", candidate.view_count),
+                ("likes", candidate.like_count),
+            ):
+                if count is None:
+                    stats[field] = ""
+                elif count >= 10000:
+                    stats[field] = f"{count / 10000:.1f}万"
+                elif count >= 1000:
+                    stats[field] = f"{count / 1000:.1f}k"
+                else:
+                    stats[field] = str(count)
             cards.append(
                 {
                     "number": number,
                     "title": candidate.title,
                     "subtitle": candidate.summary,
-                    "author": author,
-                    "cover": key,
-                    "plays": plays,
+                    "author": author.name if author else "",
+                    **images,
+                    **stats,
                     "duration": format_duration(candidate.duration),
                 }
             )
-        document = template.render(cards=cards)
+        document = template.render(
+            cards=cards,
+            text_only=not any(
+                candidate.cover is not None for candidate in candidates.values()
+            ),
+        )
         options = {
             "fonts": [self._font],
             "default_font_family": "HYSongYunLangHeiW",
             "resources": resources,
             "css": css,
         }
-        # The grid sizes to its contents, independently of the measuring viewport.
+        # The results size to their contents, independently of the measuring viewport.
         layout = blitz_py.Template(document, width=1, height=1, **options)
         _, _, grid_width, grid_height = layout.get_box("search-grid")
         del layout

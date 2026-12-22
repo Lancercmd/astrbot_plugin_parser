@@ -453,7 +453,12 @@ async def test_single_image_with_title_or_caption_skips_card(
     contents = [ImageContent(MediaSource.from_path(source_path))]
     if case == "caption":
         contents.append(TextContent("A short caption"))
-    post = Post(Platform("github", "GitHub"), title="owner/project", contents=contents)
+    post = Post(
+        Platform("github", "GitHub"),
+        title="owner/project",
+        contents=contents,
+        comment_count=0,
+    )
     event = Mock(send=AsyncMock(), chain_result=lambda segments: segments)
 
     assert await sender.send_post(event, post)

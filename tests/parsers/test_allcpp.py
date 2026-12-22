@@ -206,6 +206,7 @@ async def test_work_reads_public_comments_and_replies(
 
     assert result.title == "Sample work"
     comment, second = result.comments
+    assert result.comment_count == (5 if reply_status == 200 else 4)
     assert second.text == "Beyond the configured limit"
     assert [reply.text for reply in second.replies] == ["Also returned"]
     assert (comment.author, comment.text, comment.reply_count) == (
@@ -275,4 +276,5 @@ async def test_work_survives_disabled_or_unavailable_comments(
     assert isinstance(picture, ImageContent)
     assert isinstance(after, MarkdownContent) and after.text.strip() == "After image."
     assert result.comments == []
+    assert result.comment_count is None
     assert http.get.call_count == (2 if max_comments else 1)

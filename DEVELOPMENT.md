@@ -133,13 +133,13 @@ astrbot_plugin_parser/
 
 在解析器中实现 `async def search(self, keyword, *, page=1, count=10)`，将平台响应转换为 `list[Post]`。页码从 1 开始，`count` 表示请求目标数量。支持页大小的接口将数量约束下推到请求，固定页大小的接口保留整页，游标搜索按实际响应边界分页。解析器和服务层保留所请求批次里的全部有效候选。未加载的正文使用 `contents=None`，时长以秒为单位。封面填入 `Post.cover`，使用解析器下载器构造的 `MediaSource`，沿用平台请求头并按需加载。平台接口示例见 [B 站搜索](core/parsers/bilibili/api.py) 和 [抖音搜索](core/parsers/douyin/search.py)。
 
-聊天命令、分享卡片搜索兜底、LLM 工具和 WebUI 从 `collection.search_count` 读取请求目标。跨插件调用由调用方传入 `limit`。
+聊天命令、分享卡片搜索兜底、LLM 工具和 WebUI 从 `collection.search_count` 读取请求目标。聊天和 WebUI 生成候选卡时只展示来源顺序中的前 `collection.search_count` 条，并只为展示的候选创建可选条目和加载封面。跨插件调用由调用方传入 `limit`。
 
 搜索无需新增平台级全局开关。仅启用并实现搜索接口的平台会被列出；平台专属的 Cookie 或结果数量设置按需放入对应解析器配置。新增搜索逻辑时，在 `tests/parsers/` 添加离线响应归一化、解析器委托和失败响应用例，并更新 README 与变更日志。
 
 给平台添加搜索能力时，在 `main.py` 的 `SEARCH_COMMANDS` 字典中以命令名为键、平台标识为值登记聊天命令。插件自动生成全小写别名。
 
-搜索响应沿用 `Post` 字段名，`platform` 和 `author` 与公开解析响应使用同样的对象结构，`cover` 使用 `MediaAsset`。时长以秒为单位，未知的时长或观看量返回 `null`。WebUI 在带封面的候选进入视口后用 `candidate_id` 请求 `/search/thumbnail`，通过共享媒体队列和文件令牌发布封面预览。
+搜索响应沿用 `Post` 字段名，`platform` 和 `author` 与公开解析响应使用同样的对象结构，`cover` 和 `author.avatar` 使用 `MediaAsset`。时长以秒为单位，未知的时长或观看量返回 `null`。WebUI 在候选进入视口后用 `candidate_id` 请求 `/search/thumbnail`，通过共享媒体队列和文件令牌发布封面预览。请求头像时同时传入 `kind=avatar`。
 
 ## 图集与实况照片
 
@@ -362,7 +362,7 @@ async with self.session.get(url, headers=headers) as response:
 - 正文与媒体按原文顺序存入 Post.contents。视频组件保存简介和平台 AI 总结，直播间组件保存状态、观看人数和预览图。公开服务从有序内容生成 text 字段。 [内容组件](core/models/content.py)
 - 文章段落与图片分别使用 TextContent 和 ImageContent，并按原文顺序排列。图片自带的可见说明存入 ImageContent.description，替代文本存入 alt。公开服务使用 image 项表示图片，带预览图的链接使用 link 项的 preview 字段。 [服务契约](contract/media-parser/__init__.pyi)
 - 媒体组件通过 `source` 引用 `MediaSource`。共享同一个来源的组件复用加载结果和已识别的文件格式。`filename` 用于建议下载文件名，加载后提供成品大小和格式，缓存路径由下载器决定。 [媒体来源](core/models/media.py)
-- 聊天入口处理会话开关和命令交互。发送器根据内容和单媒体发送方式决定是否调用渲染器，再按 aiocqhttp 合并转发阈值组装并发送消息。 [插件入口](main.py) · [发送实现](core/sender.py)
+- 聊天入口处理会话开关和命令交互。发送器读取信息卡开关和 aiocqhttp 合并转发阈值，按需调用渲染器，再通过聊天适配器发送消息。 [插件入口](main.py) · [发送实现](core/sender.py)
 
 - 信息卡和聊天搜索候选使用本地 Blitz HTML 渲染。发送器从完整帖子选择卡片正文、封面和附件，按原有顺序组装聊天消息。纯简短文本直接发送，富文本和元数据用信息卡。视频在卡片中使用封面预览，可播放文件作为附件发送。图集生成最多九格的预览，原图按来源顺序附发。 [发送器](core/sender.py) · [信息卡](core/renderer/card_renderer.py) · [搜索候选](core/renderer/search_renderer.py)
 - 长文达到 `send.markdown_threshold` 时导出 UTF-8 Markdown。导出保留标题、正文、Markdown 结构和媒体在正文中的位置。视频、音频和文件各组成一条独立消息，组装完成后按消息数判断是否转发并分批。含文件的批次收到明确拒绝后按原顺序逐条重发。Markdown 附件单独发送失败时按顺序分段发送正文。
@@ -373,7 +373,7 @@ async with self.session.get(url, headers=headers) as response:
 
 默认主题位于 `resources/themes/default/`。`card.html` 和 `card.css` 控制信息卡，`search.html` 和 `search.css` 控制搜索候选。模板使用 Jinja 的 HTML 自动转义，渲染器按 `send.card_page_height` 测量整卡，优先拆出评论区，再分别按内容块分页。调整信息卡模板时，保留 `page` 宏生成的 `page` 和 `block-N` 元素 ID。编辑后重启 AstrBot 加载模板。 [信息卡模板](resources/themes/default/card.html) · [搜索模板](resources/themes/default/search.html)
 
-候选列数、卡片尺寸、留白、配色和封面裁切方式由 `search.css` 定义，默认主题使用三列。搜索渲染器读取 `search-grid` 元素的实际尺寸决定图片大小。序号选择由 `SearchSelectionManager` 等待 120 秒，超时后结束等待并保留候选消息。 [搜索样式](resources/themes/default/search.css) · [选择管理器](core/utils/selection.py)
+默认主题对含封面的聊天结果使用三列，WebUI 按可用宽度最多展示四列。两端都在封面左下角显示播放量和点赞量，右下角显示时长。整批结果均未提供封面时，聊天和 WebUI 都用单列文字列表，摘要单独显示。聊天搜索渲染器读取 `search-grid` 元素的实际尺寸决定图片大小。序号选择由 `SearchSelectionManager` 等待 120 秒，超时后结束等待并保留候选消息。 [聊天搜索样式](resources/themes/default/search.css) · [WebUI 样式](views/parser/style.css) · [选择管理器](core/utils/selection.py)
 
 ## 可选登录
 
@@ -430,7 +430,7 @@ except ServiceUnavailableError:
 
 公开响应中的 `approximate_counts` 按字段名保留近似计数的原始字符串。投票项使用 `kind="poll"` 返回选项、票数和状态，直播间项使用 `kind="live_room"` 返回状态、观看人数、分区、标签和预览图片。两者都提供 `text` 供纯文本消费端使用。
 
-有图集时，`galleries` 中的 `start_index`（从 0 开始）和 `item_count` 指向 `contents` 中连续的图集条目。`background_audio` 为共享配乐的媒体对象，`background_start` 为配乐的起播秒数。已获取的评论在 `comments` 中，楼中楼通过 `replies` 返回，`comment_count` 保留平台给出的总数。评论的 `source_id` 是自身标识，`reply_id` 是被回复评论的标识，`reply_name` 是该评论作者的显示名。来源未提供的标识为空，可以只返回已知的显示名。
+有图集时，`galleries` 中的 `start_index`（从 0 开始）和 `item_count` 指向 `contents` 中连续的图集条目。`background_audio` 为共享配乐的媒体对象，`background_start` 为配乐的起播秒数。已获取的评论在 `comments` 中，楼中楼通过 `replies` 返回，`comment_count` 优先保留平台给出的总数。平台未提供总数时，使用实际采集的一级评论和楼中楼合计，有效评论和总数都缺失时保留未知。评论的 `source_id` 是自身标识，`reply_id` 是被回复评论的标识，`reply_name` 是该评论作者的显示名。来源未提供的标识为空，可以只返回已知的显示名。
 
 WebUI 详情通过 `cover` 返回帖子封面在媒体列表中的索引。封面与正文共用媒体条目时，页面沿用正文里的位置。
 

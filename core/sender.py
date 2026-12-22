@@ -926,7 +926,7 @@ class MessageSender:
             or post.comments
             or post.summary
             or post.cover
-            or post.comment_count is not None
+            or (post.comment_count is not None and post.comment_count > 0)
             or any(
                 count is not None
                 for count in (
