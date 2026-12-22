@@ -116,7 +116,7 @@ class Module(Struct):
     module_author: Author | None = None
     module_content: Content | None = None
     module_top: Top | None = None
-    # module_stat: OpusStat | None = None
+    module_stat: dict[str, Any] | None = None
 
 
 class Basic(Struct):
@@ -146,17 +146,16 @@ class OpusItem(Struct):
         if not title:
             return None
         try:
-            name, _ = self.name_avatar
+            name = self.author.name
         except StopIteration:
             return title
         return None if title == f"{name}的动态 - 哔哩哔哩" else title
 
     @property
-    def name_avatar(self) -> tuple[str, str]:
-        author_module = next(
+    def author(self) -> Author:
+        return next(
             module.module_author for module in self.item.modules if module.module_author
         )
-        return author_module.name, author_module.face
 
     @property
     def timestamp(self) -> int | None:
@@ -169,7 +168,9 @@ class OpusItem(Struct):
                     return None
         return None
 
-    def gen_text_img(self) -> Generator[TextNode | ImageNode, None, None]:
+    def gen_text_img(
+        self,
+    ) -> Generator[TextNode | ImageNode | tuple[ImageNode, ...], None, None]:
         """生成图文节点（保持顺序）"""
         has_image = False
         for module in self.item.modules:
@@ -205,14 +206,16 @@ class OpusItem(Struct):
                     and module.module_top.display
                     else None
                 )
-                if album:
-                    for pic in album.pics:
-                        yield ImageNode(
+                if album and album.pics:
+                    yield tuple(
+                        ImageNode(
                             url=pic.url,
                             width=pic.width,
                             height=pic.height,
                             live_url=pic.live_url,
                         )
+                        for pic in album.pics
+                    )
 
     def _extract_text_from_nodes(self, nodes: list[dict[str, Any]]) -> str:
         """从节点列表中提取文本内容"""

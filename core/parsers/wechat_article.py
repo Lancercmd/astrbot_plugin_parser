@@ -1,28 +1,35 @@
 """Parse public WeChat Official Account articles and picture posts."""
 
-from datetime import datetime
 from html import unescape
+from math import isfinite
+from pathlib import Path
 from re import Match, fullmatch, search, sub
 from typing import ClassVar
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import json5
 from bs4 import BeautifulSoup
-from bs4.element import Comment, NavigableString, Tag
+from bs4.element import Tag
 
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
-from ..exception import ContentUnavailableError, VerificationRequiredError
+from ..exception import (
+    ContentUnavailableError,
+    DurationLimitException,
+    SizeLimitException,
+    VerificationRequiredError,
+)
 from ..models import (
     Author,
     Content,
     ImageContent,
-    ParseResult,
+    MediaSource,
     Platform,
-    SendGroup,
+    Post,
     TextContent,
     VideoContent,
 )
+from ..utils.article import article_contents
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import read_page_body
 from .base import BaseParser, handle
@@ -100,8 +107,7 @@ class WeChatArticleParser(BaseParser):
             return body.decode(response.charset or "utf-8", errors="replace")
 
     def _video_content(self, variants: list, article_url: str) -> VideoContent | None:
-        best = None
-        best_resolution = (0, 0)
+        candidates: list[tuple[str, int, int, int, float]] = []
         for variant in variants:
             if not isinstance(variant, dict):
                 continue
@@ -123,78 +129,49 @@ class WeChatArticleParser(BaseParser):
                 duration = float(variant["duration"])
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue
-            short_edge = min(width, height)
-            if not (
-                0 < short_edge <= self.video_resolution_limit
-                and 0 < size <= self.cfg.max_size
-                and 0 <= duration <= self.cfg.max_duration
+            if (
+                min(width, height) > 0
+                and size > 0
+                and isfinite(duration)
+                and duration >= 0
             ):
-                continue
-            resolution = (short_edge, width * height)
-            if resolution > best_resolution:
-                best = (video_url, width, height, size, duration)
-                best_resolution = resolution
-        if best is None:
+                candidates.append((video_url, width, height, size, duration))
+        if not candidates:
             return None
-        video_url, width, height, size, duration = best
-        return VideoContent(
-            self.video_downloader.download(
-                video_url,
+        candidates.sort(
+            key=lambda item: (min(item[1], item[2]), item[1] * item[2]), reverse=True
+        )
+        preferred = [
+            item
+            for item in candidates
+            if min(item[1], item[2]) <= self.video_resolution_limit
+        ]
+        video_url, width, height, _, duration = (preferred or candidates)[0]
+
+        async def load_video() -> Path:
+            if not preferred:
+                raise ContentUnavailableError("公众号视频没有符合清晰度设置的版本")
+            within_duration = [
+                item for item in preferred if item[4] <= self.cfg.max_duration
+            ]
+            if not within_duration:
+                raise DurationLimitException
+            urls = [item[0] for item in within_duration if item[3] <= self.cfg.max_size]
+            if not urls:
+                raise SizeLimitException
+            primary, *backups = urls
+            return await self.video_downloader.download(
+                primary,
                 default_suffix=".mp4",
                 headers={"Referer": article_url, "User-Agent": self.USER_AGENT},
-            ),
-            dimensions=(width, height),
-            size=size,
-            duration=duration,
-            format="mp4",
-        )
+                backup_urls=tuple(backups),
+            )
 
-    def _article_contents(
-        self, body: Tag, url: str, videos: dict[str, list]
-    ) -> list[Content]:
-        for node in body.select("script, style, noscript"):
-            node.decompose()
-        contents: list[Content] = []
-        text_parts: list[str] = []
-        for node in body.descendants:
-            if isinstance(node, NavigableString) and not isinstance(node, Comment):
-                text_parts.append(str(node))
-            if not isinstance(node, Tag):
-                continue
-            media: ImageContent | VideoContent | None = None
-            if node.name == "img":
-                source = (
-                    node.get("data-src") or node.get("data-original") or node.get("src")
-                )
-                image_url = urljoin(url, source) if isinstance(source, str) else ""
-                if not is_trusted_https_url(image_url, self.IMAGE_DOMAINS):
-                    continue
-                media = ImageContent(
-                    self.downloader.download(
-                        image_url, default_suffix=".jpg", headers={"Referer": url}
-                    )
-                )
-            elif node.name == "iframe":
-                video_id = node.get("data-mpvid")
-                if isinstance(video_id, str) and video_id in videos:
-                    media = self._video_content(videos[video_id], url)
-            elif node.name in {
-                "p",
-                "div",
-                "section",
-                "li",
-                "br",
-                "blockquote",
-            }:
-                text_parts.append("\n")
-            if media is not None:
-                if text := "".join(text_parts).strip():
-                    contents.append(TextContent(text))
-                text_parts.clear()
-                contents.append(media)
-        if text := "".join(text_parts).strip():
-            contents.append(TextContent(text))
-        return contents
+        return VideoContent(
+            MediaSource.from_url(video_url, load_video),
+            dimensions=(width, height),
+            duration=duration,
+        )
 
     def _article_data(self, page: BeautifulSoup) -> dict[str, object] | None:
         # Quoted strings can contain the same characters as the assignment terminator.
@@ -224,7 +201,7 @@ class WeChatArticleParser(BaseParser):
         r"(?<![\w.@/-])https?://mp\.weixin\.qq\.com/s"
         r"""(?:/[A-Za-z0-9_-]+(?:\?[^\s<>"'，。！？]*)?|\?[^\s<>"'，。！？]+)""",
     )
-    async def _parse_article(self, searched: Match[str]) -> ParseResult:
+    async def _parse_article(self, searched: Match[str]) -> Post:
         url = "https://" + searched.group(0).split("://", 1)[1]
         parsed = urlsplit(url)
         if parsed.path == "/s" and "__biz" not in parse_qs(parsed.query):
@@ -238,6 +215,7 @@ class WeChatArticleParser(BaseParser):
         author = page.select_one("#js_name")
         title_text = title.get_text(strip=True) if title else str(fallback or "")
         author_name = author.get_text(strip=True) if author else None
+        cover = None
         if is_picture_post:
             picture_post = self._article_data(page)
             if picture_post is None:
@@ -299,7 +277,22 @@ class WeChatArticleParser(BaseParser):
                         variants = video.get("mp_video_trans_info")
                         if isinstance(video_id, str) and isinstance(variants, list):
                             videos[video_id] = variants
-            contents = self._article_contents(body, url, videos)
+
+            def parse_video(node: Tag) -> VideoContent | None:
+                if node.name == "iframe":
+                    video_id = node.get("data-mpvid")
+                    if isinstance(video_id, str) and video_id in videos:
+                        return self._video_content(videos[video_id], url)
+                return None
+
+            contents = article_contents(
+                body,
+                url,
+                self.IMAGE_DOMAINS,
+                self.downloader,
+                markdown=True,
+                parse_special=parse_video,
+            )
             if not contents:
                 raise ContentUnavailableError("公众号文章正文为空")
             scripts = "\n".join(
@@ -312,56 +305,46 @@ class WeChatArticleParser(BaseParser):
             )
             timestamp = int(published["seconds"]) if published else 0
 
-            if getattr(self.cfg.parser.wechat_article, "show_cover", None) is not False:
-                meta_cover = page.select_one('meta[property="og:image"]')
-                script_cover = search(
-                    r"""\bvar\s+msg_cdn_url\s*=\s*(["'])(.*?)\1""", scripts
-                )
-                for source in (
-                    meta_cover.get("content") if meta_cover else None,
-                    unescape(script_cover[2]).replace(r"\/", "/")
-                    if script_cover
-                    else None,
-                ):
-                    if not isinstance(source, str):
-                        continue
-                    cover_url = source.strip()
-                    if cover_url.startswith("//"):
-                        cover_url = f"https:{cover_url}"
-                    if not is_trusted_https_url(cover_url, self.IMAGE_DOMAINS):
-                        continue
-                    if not any(
-                        isinstance(item, ImageContent) and item.url == cover_url
+            meta_cover = page.select_one('meta[property="og:image"]')
+            script_cover = search(
+                r"""\bvar\s+msg_cdn_url\s*=\s*(["'])(.*?)\1""", scripts
+            )
+            for source in (
+                meta_cover.get("content") if meta_cover else None,
+                unescape(script_cover[2]).replace(r"\/", "/") if script_cover else None,
+            ):
+                if not isinstance(source, str):
+                    continue
+                cover_url = source.strip()
+                if cover_url.startswith("//"):
+                    cover_url = f"https:{cover_url}"
+                if not is_trusted_https_url(cover_url, self.IMAGE_DOMAINS):
+                    continue
+                cover = next(
+                    (
+                        item
                         for item in contents
-                    ):
-                        contents.insert(
-                            0,
-                            ImageContent(
-                                self.downloader.download(
-                                    cover_url,
-                                    default_suffix=".jpg",
-                                    headers={"Referer": url},
-                                )
-                            ),
+                        if isinstance(item, ImageContent)
+                        and item.source.url == cover_url
+                    ),
+                    None,
+                )
+                if cover is None:
+                    cover = ImageContent(
+                        self.downloader.download(
+                            cover_url, default_suffix=".jpg", headers={"Referer": url}
                         )
-                    break
+                    )
+                    contents.insert(0, cover)
+                break
 
         title_text = title_text or "公众号文章"
-        header = title_text
-        if timestamp:
-            published_at = datetime.fromtimestamp(timestamp, self.cfg.timezone)
-            header += f"\n发布时间：{published_at:%Y-%m-%d %H:%M:%S}"
-
-        return self.result(
+        return Post(
+            platform=self.platform,
             url=url,
             title=title_text,
             author=Author(author_name) if author_name is not None else None,
             timestamp=timestamp or None,
-            text="\n".join(
-                item.text for item in contents if isinstance(item, TextContent)
-            ),
+            cover=cover,
             contents=contents,
-            send_groups=[
-                SendGroup(contents=[TextContent(header), *contents], render_card=False)
-            ],
         )

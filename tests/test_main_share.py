@@ -22,10 +22,12 @@ from astrbot.core.platform.sources.qqofficial_webhook.qo_webhook_event import (
 )
 from data.plugins.astrbot_plugin_parser.core.config import PluginConfig
 from data.plugins.astrbot_plugin_parser.core.models import (
-    ParseResult,
     Platform,
+    Post,
     TextContent,
 )
+from data.plugins.astrbot_plugin_parser.core.parsers import BaseParser, QQChannelParser
+from data.plugins.astrbot_plugin_parser.core.renderer import PostCardRenderer
 from data.plugins.astrbot_plugin_parser.core.sender import MessageSender
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.core.utils.share import QQChannelCard
@@ -48,7 +50,7 @@ def plugin():
         ),
     )
     instance.service = Mock(spec=ParserService, parse_message=AsyncMock())
-    instance.sender = Mock(spec=MessageSender, send_parse_result=AsyncMock())
+    instance.sender = Mock(spec=MessageSender, send_post=AsyncMock())
     return instance
 
 
@@ -142,8 +144,9 @@ async def test_qq_official_share_card(
         expected,
         event.unified_msg_origin,
         before_parse=None,
-        channel_card=None,
-        send_result=ANY,
+        preferred=None,
+        fallback=None,
+        send_post=ANY,
     )
 
 
@@ -164,14 +167,17 @@ async def test_onebot_json_share_card(plugin):
         url,
         "session",
         before_parse=None,
-        channel_card=None,
-        send_result=ANY,
+        preferred=None,
+        fallback=None,
+        send_post=ANY,
     )
 
 
 @pytest.mark.asyncio
 async def test_qqchannel_message_passes_public_card_fields(plugin):
     url = "https://pd.qq.com/qqweb/qunpro/share?contentID=POST123"
+    parser = Mock(spec=QQChannelParser, parse_card=AsyncMock())
+    plugin.service.get_parser.return_value = parser
     card = Json(
         data={
             "meta": {
@@ -197,9 +203,87 @@ async def test_qqchannel_message_passes_public_card_fields(plugin):
         url,
         "session",
         before_parse=None,
-        channel_card=QQChannelCard(url, "B_public123", "Channel post"),
-        send_result=ANY,
+        preferred=(url, ANY),
+        fallback=None,
+        send_post=ANY,
     )
+    plugin.service.get_parser.assert_called_once_with("qqchannel")
+    _, parse = plugin.service.parse_message.await_args.kwargs["preferred"]
+    await parse()
+    parser.parse_card.assert_awaited_once_with(
+        QQChannelCard(url, "B_public123", "Channel post")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_exact_match", [True, False])
+async def test_title_only_share_card_uses_exact_match_and_cools_down(
+    plugin, make_parser_config, has_exact_match
+):
+    config = make_parser_config("bilibili")
+    config.rules.debounce_interval = 60
+    service = ParserService(config)
+    plugin.service = service
+    plugin.cfg.rules.search_card_fallback = True
+    plugin.cfg.collection = config.collection
+    plugin.sender.send_post.return_value = True
+
+    platform = Platform("bilibili", "Bilibili")
+    results = [Post(platform, title="A Video Remix", url=TARGET_URL)]
+    if has_exact_match:
+        results.append(Post(platform, title="A Video", url=TARGET_URL))
+    detail = Post(platform, url=TARGET_URL, contents=[TextContent("Original")])
+    parser = Mock(
+        spec=BaseParser,
+        supports_search=True,
+        search=AsyncMock(return_value=results),
+        search_url=Mock(return_value=("bilibili", re.match(".+", TARGET_URL))),
+        parse=AsyncMock(return_value=detail),
+    )
+    service._parsers[platform.name] = parser
+
+    message = PatchedGroupMessage(
+        None,
+        None,
+        {
+            "id": "msg-1",
+            "content": "",
+            "author": {"member_openid": "member-1"},
+            "group_openid": "group-1",
+            "attachments": [],
+            "ark_data": {
+                "kv": [
+                    {"key": "source", "value": "bilibili"},
+                    {"key": "title", "value": "A Video"},
+                ],
+            },
+        },
+    )
+    parsed = await QQOfficialPlatformAdapter._parse_from_qqofficial(
+        message, MessageType.GROUP_MESSAGE
+    )
+    event = QQOfficialMessageEvent(
+        parsed.message_str,
+        parsed,
+        PlatformMetadata("qq", "QQ Official", "test"),
+        "group-1",
+        Mock(),
+    )
+    await plugin.on_message(event)
+    await plugin.on_message(event)
+
+    parser.search.assert_awaited_once_with(
+        "A Video", count=config.collection.search_count
+    )
+    if has_exact_match:
+        parser.parse.assert_awaited_once()
+        plugin.sender.send_post.assert_awaited_once_with(
+            event,
+            Post(platform, title="A Video", url=TARGET_URL, contents=detail.contents),
+        )
+    else:
+        parser.parse.assert_not_awaited()
+        plugin.sender.send_post.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -208,11 +292,11 @@ async def test_retry_after_failed_automatic_send(plugin, make_parser_config):
     config.rules.debounce_interval = 60
     service = ParserService(config)
     service._key_patterns = [("example", re.compile(r"https://example\.com/\w+"))]
-    result = ParseResult(Platform("example", "Example"), contents=[TextContent("Post")])
+    result = Post(Platform("example", "Example"), contents=[TextContent("Post")])
     parse = AsyncMock(return_value=result)
     service._parser_map["example"] = Mock(parse=parse)
     plugin.service = service
-    plugin.sender = MessageSender(config, service)
+    plugin.sender = MessageSender(config, service, PostCardRenderer(config, service))
 
     link = "https://example.com/post"
     alias = "https://example.com/alias"

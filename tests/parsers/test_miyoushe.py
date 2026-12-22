@@ -7,14 +7,21 @@ import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ContentUnavailableError
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
     ImageContent,
+    MarkdownContent,
     MediaSource,
     StickerContent,
     TextContent,
     VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import MiyousheParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -50,17 +57,15 @@ async def test_guest_search_returns_parseable_posts_from_multiple_games(
     assert [result.url for result in results] == [
         "https://www.miyoushe.com/ys/article/123",
         "https://www.miyoushe.com/sr/article/456",
+        "https://www.miyoushe.com/zzz/article/789",
     ]
     assert [parser.search_url(result.url)[1]["id"] for result in results] == [
-        result.item_id for result in results
+        result.source_id for result in results
     ]
     assert results[0].title == "Genshin guide"
-    assert results[0].author == "Author"
-    assert results[0].thumbnail == image
-    assert results[0].thumbnail_via_server
-    downloader.download.assert_not_called()
-    assert parser.search_thumbnail(results[0]) is not None
-    assert parser.search_thumbnail(results[1]) is None
+    assert results[0].author.name == "Author"
+    assert isinstance(results[0].cover.source, MediaSource)
+    assert results[1].cover is None
     assert download_calls(downloader, ".jpg") == [
         call(image, headers={"Referer": results[0].url}, default_suffix=".jpg")
     ]
@@ -130,16 +135,16 @@ async def test_public_post_preserves_inline_images_and_adds_videos(
     result = await parser.parse(*parser.search_url(url))
 
     assert result.title == "Example"
-    assert result.text == "Before\nAfter"
+    assert body_text(result) == "Before\nAfter"
     assert result.author and result.author.name == "Author"
     assert result.timestamp == 1700000000
     assert list(map(type, result.contents)) == [
-        TextContent,
+        MarkdownContent,
         ImageContent,
-        TextContent,
+        MarkdownContent,
         VideoContent,
     ]
-    assert result.video_contents[0].duration == 10.5
+    assert contents_of_type(result, VideoContent)[0].duration == 10.5
     assert download_calls(downloader, ".jpg") == [
         call(image, headers={"Referer": url}, default_suffix=".jpg")
     ]
@@ -147,6 +152,31 @@ async def test_public_post_preserves_inline_images_and_adds_videos(
     assert download_calls(downloader, ".mp4")[-1].kwargs["backup_urls"] == (mirror,)
     assert http.get.call_args.kwargs["params"] == {"post_id": detail["post"]["post_id"]}
     load_image.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_image_post_preserves_its_gallery(
+    make_parser, http, body_response, downloader
+):
+    url = CASES["miyoushe"]["image_post"].url
+    images = [f"https://upload-bbs.miyoushe.com/{name}.jpg" for name in ("one", "two")]
+    post = {
+        "post_id": url.rsplit("/", 1)[1],
+        "content": json.dumps({"describe": "An album"}),
+        "images": images,
+    }
+    http.get.side_effect = [
+        body_response(json.dumps({"retcode": 0, "data": {"post": {"post": post}}}))
+    ]
+    parser = make_parser(MiyousheParser)
+
+    result = await parser.parse(*parser.search_url(url))
+
+    description, album = result.contents
+    assert isinstance(description, TextContent) and description.text == "An album"
+    assert isinstance(album, GalleryContent)
+    assert [type(item) for item in album.items] == [ImageContent, ImageContent]
+    assert [request.args[0] for request in download_calls(downloader, ".jpg")] == images
 
 
 @pytest.mark.asyncio
@@ -178,13 +208,13 @@ async def test_public_post_omits_linked_image_overlays(
 
     result = await parser.parse(*parser.search_url(url))
 
-    assert result.text == "Before\n超链图片\nAfter"
+    assert body_text(result) == "Before\n超链图片\nAfter"
     assert list(map(type, result.contents)) == [
-        TextContent,
+        MarkdownContent,
         ImageContent,
-        TextContent,
+        MarkdownContent,
         ImageContent,
-        TextContent,
+        MarkdownContent,
     ]
 
 
@@ -196,8 +226,11 @@ async def test_post_preview_survives_optional_comment_request(
     url = CASES["miyoushe"]["image_post"].url
     post_id = url.rsplit("/", 1)[1]
     post = {"post_id": post_id, "subject": "Example", "content": "Main post"}
+    stat = {"like_num": 5, "bookmark_num": 0, "forward_num": 16}
     http.get.side_effect = [
-        body_response(json.dumps({"retcode": 0, "data": {"post": {"post": post}}}))
+        body_response(
+            json.dumps({"retcode": 0, "data": {"post": {"post": post, "stat": stat}}})
+        )
     ]
     reply = {
         "reply": {
@@ -207,21 +240,24 @@ async def test_post_preview_survives_optional_comment_request(
         "user": {"nickname": "Reader"},
         "stat": {"like_num": 2},
     }
+    another = {**reply, "reply": {"struct_content": '[{"insert":"Another reply"}]'}}
     comment_response = body_response(
         json.dumps(
-            {"retcode": 0, "data": {"list": [reply, reply], "total_reply_num": 2}}
+            {"retcode": 0, "data": {"list": [reply, another], "total_reply_num": 2}}
         )
     )
     comment_response.status = status
     http.request.side_effect = [comment_response]
     parser = make_parser(MiyousheParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     result = await parser.parse(*parser.search_url(url))
-    assert result.text == "Main post"
+    assert body_text(result) == "Main post"
+    assert (result.like_count, result.favorite_count, result.share_count) == (5, 0, 16)
     assert [comment.text for comment in result.comments] == (
-        ["Example reply"] if status == 200 else []
+        ["Example reply", "Another reply"] if status == 200 else []
     )
     assert result.comment_count == (2 if status == 200 else None)
+    assert http.request.call_args.kwargs["params"]["size"] == "1"
 
 
 @pytest.mark.asyncio
@@ -274,7 +310,7 @@ async def test_comment_stickers_preserve_order_and_fallback(
         url, AsyncMock()
     )
     parser = make_parser(MiyousheParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
 
     result = await parser.parse(*parser.search_url(url))
 
@@ -283,18 +319,21 @@ async def test_comment_stickers_preserve_order_and_fallback(
     assert comment.text == f"Before{first}{unknown}"
     assert reply.text == f"{second}{first}After"
     if catalog_status != 200:
-        assert not comment.body and not reply.body
+        (comment_text,) = comment.contents
+        (reply_text,) = reply.contents
+        assert (
+            isinstance(comment_text, TextContent) and comment_text.text == comment.text
+        )
+        assert isinstance(reply_text, TextContent) and reply_text.text == reply.text
         downloader.download.assert_not_called()
         return
 
-    before, first_sticker, unknown_text = comment.body
+    before, first_sticker, unknown_text = comment.contents
     assert isinstance(before, TextContent) and before.text == "Before"
-    assert (
-        isinstance(first_sticker, StickerContent) and first_sticker.layout == "inline"
-    )
+    assert isinstance(first_sticker, StickerContent) and first_sticker.block is False
     assert first_sticker.source.url == first_icon
     assert isinstance(unknown_text, TextContent) and unknown_text.text == unknown
-    second_sticker, repeated, after = reply.body
+    second_sticker, repeated, after = reply.contents
     assert (
         isinstance(second_sticker, StickerContent)
         and second_sticker.source.url == second_icon
@@ -371,8 +410,8 @@ async def test_ugc_level_checks_region_and_loads_published_media(
     result = await parser.parse(*parser.search_url(url))
 
     assert result.url == url
-    assert result.title == "Star Realm" and result.text == "About the level"
+    assert result.title == "Star Realm" and body_text(result) == "About the level"
     assert result.author and result.author.name == "Creator"
-    assert list(map(type, result.contents)) == [ImageContent, VideoContent]
+    assert list(map(type, result.contents)) == [TextContent, ImageContent, VideoContent]
     assert download_calls(downloader, ".mp4")[-1].args == (video,)
     assert http.post.call_args.kwargs["json"]["level_id"] == int(level_id)

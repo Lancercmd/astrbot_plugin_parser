@@ -15,11 +15,6 @@ class FavItem(Struct):
         return self.link.replace("bilibili://video/", f"{VIDEO_BASE_URL}/video/av")
 
     @property
-    def desc(self) -> str:
-        """描述"""
-        return f"标题: {self.title}\n简介: {self.intro}\n链接: {self.url}"
-
-    @property
     def avid(self) -> int:
         """avid"""
         return int(self.link.split("/")[-1])

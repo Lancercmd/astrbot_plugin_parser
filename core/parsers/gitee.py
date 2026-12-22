@@ -10,7 +10,14 @@ from typing import ClassVar
 from urllib.parse import urlencode
 
 from ..exception import ContentUnavailableError, ParseException
-from ..models import Author, ParseResult, Platform, SearchResult
+from ..models import (
+    Author,
+    MarkdownContent,
+    Platform,
+    Post,
+    TextContent,
+)
+from ..utils.counts import parse_count
 from ..utils.webpage import fetch_public_page
 from .base import BaseParser, handle
 
@@ -27,13 +34,13 @@ class GiteeParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search public repositories through Gitee's web search.
 
         Args:
             keyword: Repository search terms.
             page: One-based result page.
-            count: Maximum number of results to return, capped at 100.
+            count: Requested page size, capped at 100.
 
         Returns:
             Repository results in the order returned by Gitee.
@@ -112,7 +119,7 @@ class GiteeParser(BaseParser):
                 raise ParseException("Gitee 仓库搜索返回了无效结果")
 
         results = []
-        for row in rows[:count]:
+        for row in rows:
             match row:
                 case {
                     "fields": {
@@ -134,20 +141,28 @@ class GiteeParser(BaseParser):
             match fields.get("description"):
                 case [str(description), *_]:
                     subtitle = description
+            stars = None
+            match fields.get("count.star"):
+                case [value, *_]:
+                    stars = parse_count(value)
             results.append(
-                SearchResult(
-                    platform=self.platform.name,
-                    item_id=str(repo_id),
+                Post(
+                    platform=self.platform,
+                    contents=None,
+                    source_id=str(repo_id),
                     title=path,
                     url=url,
-                    subtitle=subtitle,
-                    author=path.split("/", 1)[0],
+                    summary=subtitle,
+                    favorite_count=stars,
+                    author=Author(author)
+                    if (author := path.split("/", 1)[0])
+                    else None,
                 )
             )
         return results
 
     @handle("gitee.com/", REPOSITORY_PATTERN)
-    async def _parse_link(self, searched: Match[str]) -> ParseResult:
+    async def _parse_link(self, searched: Match[str]) -> Post:
         """Verify repository visibility before previewing a repository or issue.
 
         Args:
@@ -202,23 +217,33 @@ class GiteeParser(BaseParser):
                 raise ContentUnavailableError("Gitee Issue 不存在或无法公开访问")
             user = (issue.get("user") or {}).get("login")
             created = issue.get("created_at")
-            return self.result(
+            return Post(
+                platform=self.platform,
                 url=issue_url,
                 title=f"{name} #{number} · {issue['title']}",
                 author=Author(user) if user else None,
-                text=issue.get("body") or "",
+                contents=[MarkdownContent(issue.get("body") or "")],
                 timestamp=int(datetime.fromisoformat(created).timestamp())
                 if created
                 else None,
                 extra={"info": issue.get("state")},
             )
-        stats = f"收藏 {repo.get('stargazers_count', 0)} · Fork {repo.get('forks_count', 0)}"
+        forks = parse_count(repo.get("forks_count"))
         extra = " · ".join(
-            filter(None, (repo.get("language"), repo.get("license"), stats))
+            filter(
+                None,
+                (
+                    repo.get("language"),
+                    repo.get("license"),
+                    f"Fork {forks}" if forks is not None else None,
+                ),
+            )
         )
-        return self.result(
+        return Post(
+            platform=self.platform,
             url=url,
             title=name,
-            text=repo.get("description") or "",
+            favorite_count=parse_count(repo.get("stargazers_count")),
+            contents=[TextContent(repo.get("description") or "")],
             extra={"info": extra},
         )

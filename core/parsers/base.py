@@ -4,27 +4,18 @@ from abc import ABC
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack
 from re import Match, Pattern, compile
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, Unpack, cast
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast
 
 from aiohttp import ClientSession, ClientTimeout
 
 from ..config import PluginConfig
 from ..exception import ParseException
-from ..models import (
-    ImageContent,
-    LoginEvent,
-    ParseResult,
-    ParseResultKwargs,
-    Platform,
-    SearchResult,
-    SendGroup,
-    TextContent,
-)
+from ..models import LoginEvent, Platform, Post
 from ..models.login import LoginCredential
 from ..utils.redirect import resolve_redirect
 
 T = TypeVar("T", bound="BaseParser")
-HandlerFunc = Callable[[T, Match[str]], Coroutine[Any, Any, ParseResult]]
+HandlerFunc = Callable[[T, Match[str]], Coroutine[Any, Any, Post]]
 KeyPatterns = list[tuple[str, Pattern[str]]]
 LoginFlow = Callable[[], AsyncGenerator[LoginEvent | LoginCredential, None]]
 
@@ -122,7 +113,7 @@ class BaseParser:
             self._session = None
             await self._resources.aclose()
 
-    async def parse(self, keyword: str, searched: Match[str]) -> ParseResult:
+    async def parse(self, keyword: str, searched: Match[str]) -> Post:
         """解析 URL 提取信息
 
         Args:
@@ -130,22 +121,31 @@ class BaseParser:
             searched: 正则表达式匹配对象，由平台对应的模式匹配得到
 
         Returns:
-            ParseResult: 解析结果
+            Post: 解析结果
 
         Raises:
             ParseException: 解析失败时抛出
         """
-        return await self._handlers[keyword](self, searched)
+        post = await self._handlers[keyword](self, searched)
+        for related in (post, *post.iter_referenced_posts()):
+            if related.comment_count is None and related.comments:
+                related.comment_count = sum(
+                    1 + len(comment.replies) for comment in related.comments
+                )
+        return post
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search platform items when the parser implements search support.
 
         Args:
             keyword: Text to search for.
             page: One-based result page.
-            count: Maximum number of results to return.
+            count: Requested batch size if supported by the platform.
+
+        Returns:
+            Posts in search order with their available metadata.
 
         Raises:
             NotImplementedError: The parser does not support search.
@@ -157,22 +157,11 @@ class BaseParser:
         """Whether this parser provides search."""
         return type(self).search is not BaseParser.search
 
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Return a parser-managed thumbnail that is downloaded on demand.
-
-        Args:
-            result: Search result whose thumbnail should be loaded.
-
-        Returns:
-            An image media component, or None when the parser has no thumbnail.
-        """
-        return None
-
     async def parse_with_redirect(
         self,
         url: str,
         headers: dict[str, str] | None = None,
-    ) -> ParseResult:
+    ) -> Post:
         """先重定向再解析"""
         redirect_url = await resolve_redirect(
             self.session,
@@ -197,20 +186,3 @@ class BaseParser:
             if searched := pattern.search(url):
                 return keyword, searched
         raise ParseException(f"无法匹配 {url}")
-
-    @classmethod
-    def result(cls, **kwargs: Unpack[ParseResultKwargs]) -> ParseResult:
-        """构建解析结果"""
-        return ParseResult(platform=cls.platform, **kwargs)
-
-    def _with_chat_text(self, result: ParseResult) -> ParseResult:
-        if self.cfg.send.render_card or not (result.contents or result.repost):
-            return result
-        group = SendGroup()
-        post = result
-        while post is not None:
-            summary = "\n".join(part for part in (post.header, post.text) if part)
-            group.contents.extend([TextContent(summary), *post.contents])
-            post = post.repost
-        result.send_groups.append(group)
-        return result

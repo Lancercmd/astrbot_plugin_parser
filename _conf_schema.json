@@ -1,7 +1,7 @@
 {
     "rules": {
         "collapsed": true,
-        "description": "解析规则",
+        "description": "自动解析",
         "type": "object",
         "items": {
             "whitelist": {
@@ -38,7 +38,7 @@
             },
             "search_card_fallback": {
                 "description": "卡片搜索兜底",
-                "hint": "开启后，官方 QQ 机器人收到的、只带标题没有链接的 B 站分享卡片（如小程序卡片）会自动按标题搜索并精确匹配视频后解析。匹配不到时不会误发",
+                "hint": "卡片无可用链接时，按标题搜索来源平台，精确匹配后解析",
                 "type": "bool",
                 "default": true
             },
@@ -52,50 +52,17 @@
                     "step": 10
                 },
                 "default": 300
-            },
-            "source_max_size": {
-                "description": "资源最大大小（MB）",
-                "hint": "允许下载的媒体资源最大体积，超过则不解析",
-                "type": "int",
-                "slider": {
-                    "min": 10,
-                    "max": 500,
-                    "step": 10
-                },
-                "default": 90
-            },
-            "source_max_minute": {
-                "description": "资源最大时长（分钟）",
-                "hint": "允许下载的媒体资源最大时长，超过则不解析",
-                "type": "int",
-                "slider": {
-                    "min": 1,
-                    "max": 60,
-                    "step": 1
-                },
-                "default": 15
-            },
-            "max_comments": {
-                "description": "评论展示数量",
-                "hint": "最多展示指定数量的一级评论。设为 0 关闭",
-                "type": "int",
-                "slider": {
-                    "min": 0,
-                    "max": 10,
-                    "step": 1
-                },
-                "default": 3
             }
         }
     },
-    "search": {
+    "collection": {
         "collapsed": true,
-        "description": "搜索配置",
+        "description": "内容采集",
         "type": "object",
         "items": {
-            "result_limit": {
-                "description": "搜索候选数量",
-                "hint": "每个搜索平台最多显示的候选数量，跨平台搜索的结果总数可能是此数量乘以启用平台数",
+            "search_count": {
+                "description": "搜索请求数量",
+                "hint": "支持指定条数的平台按此数量请求。聊天和 WebUI 的搜索候选卡最多展示此数量。解析结果仍保留平台返回的全部有效候选。",
                 "type": "int",
                 "slider": {
                     "min": 1,
@@ -104,50 +71,63 @@
                 },
                 "default": 18
             },
-            "cards_per_row": {
-                "description": "候选卡片列数",
-                "hint": "调整候选图片中每行的视频卡片数量",
+            "max_comments": {
+                "description": "评论请求数量",
+                "hint": "支持指定条数的平台按此数量请求首批一级评论。聊天最多展示此数量的一级评论，其楼中楼随所属评论展示。设为 0 时跳过单独的评论请求，聊天也不展示评论内容。解析结果仍保留平台总评论数和实际返回的评论。",
                 "type": "int",
                 "slider": {
-                    "min": 1,
-                    "max": 5,
+                    "min": 0,
+                    "max": 10,
                     "step": 1
                 },
                 "default": 3
             },
-            "timeout": {
-                "description": "选择等待时间（秒）",
-                "hint": "候选结果发出后，等待用户回复序号的最长时间",
-                "type": "int",
-                "slider": {
-                    "min": 10,
-                    "max": 300,
-                    "step": 10
-                },
-                "default": 60
-            },
-            "recall_results": {
-                "description": "撤回候选消息",
-                "hint": "选中内容并成功发送解析结果后，尝试撤回候选图片。支持 OneBot v11 和 QQ 官方机器人平台",
+            "fetch_comment_replies": {
+                "description": "补取楼中楼",
+                "hint": "支持的平台会单独请求一级评论的回复。关闭后仍保留正文或评论响应自带的楼中楼。",
                 "type": "bool",
-                "default": true
+                "default": false
             }
         }
     },
     "send": {
         "collapsed": true,
-        "description": "发送配置",
+        "description": "发送策略",
         "type": "object",
         "items": {
-            "render_card": {
-                "description": "渲染信息卡",
-                "hint": "开启后，会在解析内容前渲染并发送信息卡",
-                "type": "bool",
-                "default": true
+            "single_media_mode": {
+                "description": "单媒体发送方式",
+                "hint": "适用于只有一项主媒体且正文至多是一段简短配文的帖子。仅发媒体在失败时回退到预览或文字，智能发送按内容决定是否用信息卡，完整展示优先保留元数据、说明和评论。",
+                "type": "string",
+                "options": ["media_only", "smart", "full"],
+                "labels": ["仅发媒体", "智能发送", "完整展示"],
+                "default": "smart"
+            },
+            "card_page_height": {
+                "description": "信息卡分页高度",
+                "hint": "信息卡的目标单页高度（像素）。整卡过高时优先拆出评论区，正文过高时按内容块分页。",
+                "type": "int",
+                "slider": {
+                    "min": 0,
+                    "max": 10000,
+                    "step": 10
+                },
+                "default": 5000
+            },
+            "markdown_threshold": {
+                "description": "长文转文件字数阈值",
+                "hint": "正文中的非空白字符达到此数时，随信息卡发送完整 Markdown 文件。设为 0 时关闭自动转换。",
+                "type": "int",
+                "slider": {
+                    "min": 0,
+                    "max": 10000,
+                    "step": 100
+                },
+                "default": 5000
             },
             "forward_threshold": {
                 "description": "转发阈值",
-                "hint": "在 aiocqhttp 平台上，连续使用默认转发策略的发送组达到此消息数时合并转发",
+                "hint": "在 aiocqhttp 平台上，一次解析生成的聊天消息达到此数量时合并转发",
                 "type": "int",
                 "slider": {
                     "min": 0,
@@ -156,15 +136,26 @@
                 },
                 "default": 2
             },
-            "audio_to_file": {
-                "description": "音频以文件形式上传",
-                "hint": "是否将解析到的音频文件用文件形式上传，而不是语音形式",
-                "type": "bool",
-                "default": true
+            "forward_batch_size": {
+                "description": "每批转发消息上限",
+                "hint": "在 aiocqhttp 平台上，一批合并转发可包含的消息数。超出时按原顺序分批发送。",
+                "type": "int",
+                "slider": {
+                    "min": 1,
+                    "max": 30,
+                    "step": 1
+                },
+                "default": 20
             },
             "show_download_fail_tip": {
                 "description": "提示下载失败项",
                 "hint": "关闭后将不再发送与下载失败相关的提示（如“此项媒体下载失败”、“超过文件大小限制”）",
+                "type": "bool",
+                "default": true
+            },
+            "recall_results": {
+                "description": "撤回候选消息",
+                "hint": "成功发送选中的内容，或等待选择期间发起新搜索时，尝试撤回旧候选图片。支持 OneBot v11 和 QQ 官方机器人平台。",
                 "type": "bool",
                 "default": true
             }
@@ -172,7 +163,7 @@
     },
     "network": {
         "collapsed": true,
-        "description": "网络配置",
+        "description": "网络下载",
         "type": "object",
         "items": {
             "common_timeout": {
@@ -207,6 +198,28 @@
                     "step": 1
                 },
                 "default": 1
+            },
+            "source_max_size": {
+                "description": "单个媒体下载大小上限（MB）",
+                "hint": "限制单个媒体的大小。超限时保留帖子和媒体信息，加载该媒体时返回超限状态。",
+                "type": "int",
+                "slider": {
+                    "min": 10,
+                    "max": 500,
+                    "step": 10
+                },
+                "default": 90
+            },
+            "source_max_minute": {
+                "description": "音视频下载时长上限（分钟）",
+                "hint": "适用于支持时长检查的音视频。超限时保留帖子和媒体信息，加载该媒体时返回超限状态。",
+                "type": "int",
+                "slider": {
+                    "min": 1,
+                    "max": 60,
+                    "step": 1
+                },
+                "default": 15
             },
             "proxy": {
                 "description": "代理地址",
@@ -406,40 +419,11 @@
                         "type": "text",
                         "default": ""
                     },
-                    "show_body_text": {
-                        "description": "显示正文内容",
-                        "hint": "开启后，小黑盒帖子的正文将作为独立文本消息参与发送或合并转发。",
-                        "type": "bool",
-                        "default": true
-                    },
                     "use_original_image": {
                         "description": "原图模式",
                         "hint": "开启后去掉CDN的imageMogr2压缩参数，获取平台留存的原图（长边约1280）；关闭则发送压缩缩略图，省流量但大图会糊。",
                         "type": "bool",
                         "default": true
-                    },
-                    "mixed_layout": {
-                        "description": "图文混排",
-                        "hint": "开启后按原文顺序交错发送文字与图片；关闭则恢复旧排版：先发完全部图片，再统一发文字。",
-                        "type": "bool",
-                        "default": true
-                    },
-                    "video_send_mode": {
-                        "description": "视频发送模式",
-                        "hint": "控制发送几个视频：none 不发送视频、first 只发送第一个、all 发送全部。社区帖子最多只有一个视频，因此 first 与 all 效果相同。",
-                        "type": "string",
-                        "default": "first",
-                        "options": [
-                            "none",
-                            "first",
-                            "all"
-                        ]
-                    },
-                    "video_only": {
-                        "description": "只发送视频",
-                        "hint": "开启后仅在发送到聊天时保留视频，丢弃正文、图片、实况照片和预览卡片；WebUI/公共 API 预览仍返回完整内容。没有可发送的视频时不发送任何内容。视频数量仍由“视频发送模式”决定。",
-                        "type": "bool",
-                        "default": false
                     }
                 }
             },
@@ -482,12 +466,6 @@
                         "hint": "公开内容可尝试直接解析，部分内容需要登录",
                         "type": "text",
                         "default": ""
-                    },
-                    "card_text_limit": {
-                        "description": "卡片正文字数上限",
-                        "hint": "知乎专栏和回答超出上限时，卡片显示截断正文，全文和图片合并转发。设为 0 表示不限制",
-                        "type": "int",
-                        "default": 2000
                     }
                 }
             },
@@ -509,12 +487,6 @@
                         "hint": "选填。优先从 AstrBot 已连接的 OneBot 获取 QQ 空间 Cookie。自动获取失败或登录态失效时使用此处的 Cookie，需包含 uin 或 p_uin、p_skey。",
                         "type": "text",
                         "default": ""
-                    },
-                    "send_blue_links": {
-                        "description": "发送额外内容",
-                        "hint": "打开后，额外发送动态中的外部链接标题和链接",
-                        "type": "bool",
-                        "default": false
                     }
                 }
             },
@@ -551,12 +523,6 @@
                         "description": "使用代理",
                         "type": "bool",
                         "default": false
-                    },
-                    "show_cover": {
-                        "description": "发送文章封面",
-                        "hint": "发送公众号文章的封面图。正文里的配图按原文顺序发送。",
-                        "type": "bool",
-                        "default": true
                     },
                     "video_quality": {
                         "description": "清晰度上限",
@@ -719,18 +685,6 @@
                         "hint": "选填，登录后可解析展品图集（试阅）",
                         "type": "text",
                         "default": ""
-                    },
-                    "show_work_content": {
-                        "description": "显示图文正文",
-                        "hint": "文字类图文是否显示正文内容。关闭后文字类图文不展示正文。",
-                        "type": "bool",
-                        "default": false
-                    },
-                    "text_max_length": {
-                        "description": "文字类图文消息最大字数",
-                        "hint": "仅文字类图文生效：解析出的文本超过该字数会被截断。图片类图文不限制。0 或不填按默认 100 处理。",
-                        "type": "int",
-                        "default": 100
                     }
                 }
             },
@@ -752,12 +706,6 @@
                         "hint": "选填。公开作品可尝试免登录解析，仅支持非限制级作品。",
                         "type": "text",
                         "default": ""
-                    },
-                    "max_page": {
-                        "description": "漫画最大页数",
-                        "hint": "超出时只返回作品信息和封面。设为 0 表示不限页数。",
-                        "type": "int",
-                        "default": 0
                     }
                 }
             },
@@ -1191,11 +1139,7 @@
                 "enable": true,
                 "use_proxy": false,
                 "cookies": "",
-                "show_body_text": true,
-                "use_original_image": true,
-                "mixed_layout": true,
-                "video_send_mode": "first",
-                "video_only": false
+                "use_original_image": true
             },
             {
                 "__template_key": "weibo",
@@ -1207,15 +1151,13 @@
                 "__template_key": "zhihu",
                 "enable": true,
                 "use_proxy": false,
-                "cookies": "",
-                "card_text_limit": 2000
+                "cookies": ""
             },
             {
                 "__template_key": "qzone",
                 "enable": false,
                 "use_proxy": false,
-                "cookies": "",
-                "send_blue_links": false
+                "cookies": ""
             },
             {
                 "__template_key": "shipinhao",
@@ -1227,7 +1169,6 @@
                 "__template_key": "wechat_article",
                 "enable": true,
                 "use_proxy": false,
-                "show_cover": true,
                 "video_quality": "720"
             },
             {
@@ -1272,16 +1213,13 @@
                 "__template_key": "allcpp",
                 "enable": false,
                 "use_proxy": false,
-                "cookies": "",
-                "show_work_content": false,
-                "text_max_length": 100
+                "cookies": ""
             },
             {
                 "__template_key": "pixiv",
                 "enable": false,
                 "use_proxy": true,
-                "cookies": "",
-                "max_page": 0
+                "cookies": ""
             },
             {
                 "__template_key": "nga",

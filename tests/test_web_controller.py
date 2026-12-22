@@ -29,20 +29,21 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
     Author,
-    CodeBlockContent,
     Comment,
+    FileContent,
+    GalleryContent,
     ImageContent,
+    LinkContent,
     LivePhotoContent,
+    LiveRoomContent,
     LoginEvent,
     LoginStatus,
-    MathContent,
+    MarkdownContent,
     MediaSource,
-    ParseResult,
     Platform,
-    SearchResult,
-    SendGroup,
+    Post,
+    PostReferenceContent,
     StickerContent,
-    TableContent,
     TextContent,
     VideoContent,
 )
@@ -101,7 +102,6 @@ async def test_platform_config_persists_cookies_and_switches_live(
     controller.config.parser = ParserConfig(stored["parsers_template"])
     controller.config.save_config = stored.save_config
     service = controller.service
-    monkeypatch.setattr(service.renderer, "load_resources", lambda: None)
     await service.initialize()
     try:
         with bind_request({"platform": "bilibili", "cookies": "  SESSDATA=sample  "}):
@@ -159,7 +159,6 @@ async def test_failed_platform_updates_keep_existing_configuration(
     save_config = Mock(side_effect=OSError("Disk write failed"))
     monkeypatch.setattr(controller.config, "save_config", save_config)
     service = controller.service
-    monkeypatch.setattr(service.renderer, "load_resources", lambda: None)
     await service.initialize()
     try:
         for payload in (
@@ -199,19 +198,39 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
     large_path.write_bytes(b"too large")
     controller.config.max_size = 5
     load = AsyncMock(return_value=shared_path)
-    shared = MediaSource(load)
+    shared = MediaSource(load, filename="Display cover.png")
+    post_cover = ImageContent(shared, dimensions=(16, 9), alt="Cover")
     platform = Platform("bilibili", "Bilibili")
-    parsed = ParseResult(
+    parsed = Post(
         platform,
         title="Example",
-        author=Author("Creator", avatar=ImageContent(shared)),
+        like_count=0,
+        author=Author("Creator", avatar=shared),
+        cover=post_cover,
         contents=[
-            TextContent("Caption", export_filename="caption.txt"),
-            VideoContent(MediaSource.from_path(large_path), cover=shared),
+            TextContent("Caption"),
+            VideoContent(
+                MediaSource.from_path(large_path),
+                cover=shared,
+                description="Author description",
+                ai_summary="Raw summary",
+            ),
+            PostReferenceContent(
+                Post(
+                    platform,
+                    cover=post_cover,
+                    like_count=12000,
+                    extra={
+                        "approximate_counts": {
+                            "like_count": "1.2万",
+                            "share_count": "999+",
+                        }
+                    },
+                    contents=[post_cover],
+                ),
+                relation="quote",
+            ),
         ],
-        repost=ParseResult(
-            platform, contents=[ImageContent(shared, dimensions=(16, 9), alt="Cover")]
-        ),
     )
     parse = AsyncMock(return_value=parsed)
     register = AsyncMock(return_value="preview-token")
@@ -228,7 +247,7 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
     await job.task
     parse.assert_awaited_once_with("video URL", platform_name="bilibili")
     load.assert_awaited_once()
-    assert register.await_count == 3
+    assert register.await_count == 4
 
     with bind_request(query=f"id={key}"):
         response = await controller.result()
@@ -236,23 +255,41 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
     result = json.loads(bytes(response.body))
     assert result["status"] == "done"
     assert result["error"] is None
-    assert result["result"]["author"] == {"name": "Creator", "avatar": 0}
-    assert result["result"]["items"] == [1, 3]
-    assert result["result"]["repost"]["items"] == [4]
-    avatar, caption, cover, video, repost = result["media"]
-    assert avatar["url"] == cover["url"] == repost["url"]
+    assert result["result"]["author"] == {
+        "name": "Creator",
+        "avatar": 0,
+        "source_id": None,
+        "profile_url": None,
+    }
+    assert result["result"]["cover"] == 6
+    assert result["result"]["items"] == [1, 3, 5]
+    avatar, caption, cover, video, repost, reference, original = result["media"]
+    assert (reference["kind"], reference["relation"]) == ("post_reference", "quote")
+    assert reference["post"]["cover"] == 4
+    assert reference["post"]["items"] == [4]
+    assert reference["post"]["like_count"] == 12000
+    assert reference["post"]["share_count"] is None
+    assert reference["post"]["approximate_counts"] == {
+        "like_count": "1.2万",
+        "share_count": "999+",
+    }
+    assert result["result"]["like_count"] == 0
+    assert result["result"]["approximate_counts"] == {}
+    assert avatar["url"] == cover["url"] == original["url"] == repost["url"]
     assert avatar["url"] == "/api/v1/files/tokens/preview-token"
     assert avatar["size_bytes"] == 5
     assert (caption["status"], caption["text"]) == ("ready", "Caption")
     assert (caption["kind"], caption["name"], caption["url"]) == ("text", None, None)
     assert (video["status"], video["error"], video["cover"]) == ("failed", "limit", 2)
+    assert video["description"] == "Author description"
+    assert video["ai_summary"] == "Raw summary"
     assert (repost["width"], repost["height"], repost["alt"]) == (16, 9, "Cover")
 
     with bind_request(query=f"id={key}&item=2"):
         download = await controller.download()
     assert isinstance(download, FileResponse)
     assert download.path == shared_path.resolve()
-    assert download.filename == "cover.png"
+    assert download.filename == "Display cover.png"
 
     with bind_request(query=f"id={key}&item=3"):
         unavailable = await controller.download()
@@ -267,18 +304,199 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
 
 
 @pytest.mark.asyncio
-async def test_parse_serializes_article_math_code_and_table(
+async def test_shared_file_can_download_when_one_preview_fails(
+    controller: WebController, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    path = tmp_path / "shared.png"
+    path.write_bytes(b"cover")
+    load = AsyncMock(return_value=path)
+    source = MediaSource(load, filename=path.name)
+    post = Post(
+        Platform("bilibili", "Bilibili"),
+        contents=[ImageContent(source), ImageContent(source)],
+    )
+    monkeypatch.setattr(controller.service, "parse_url", AsyncMock(return_value=post))
+    publishing = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def register_preview(*_args, **_kwargs):
+        if not publishing.is_set():
+            publishing.set()
+            await finish.wait()
+            raise OSError("Preview token unavailable")
+        return "abcd"
+
+    monkeypatch.setattr(
+        web_controller.file_token_service, "register_file", register_preview
+    )
+    with bind_request({"text": "video URL"}):
+        response = await controller.parse()
+    key = json.loads(bytes(response.body))["id"]
+    task = controller.jobs[key].task
+    assert task is not None
+
+    try:
+        await asyncio.wait_for(publishing.wait(), timeout=2)
+        with bind_request(query=f"id={key}"):
+            response = await controller.result()
+        pending = json.loads(bytes(response.body))
+        assert pending["status"] == "media"
+        assert pending["result"]["items"] == [0, 1]
+        assert [item["status"] for item in pending["media"]] == ["pending", "pending"]
+    finally:
+        finish.set()
+        await task
+
+    with bind_request(query=f"id={key}"):
+        response = await controller.result()
+    payload = json.loads(bytes(response.body))
+    assert payload["status"] == "done"
+    failed, ready = payload["media"]
+    assert failed["status"] == ready["status"] == "ready"
+    assert (failed["preview_status"], failed["url"]) == ("failed", None)
+    assert (ready["preview_status"], ready["url"]) == (
+        "ready",
+        "/api/v1/files/tokens/abcd",
+    )
+    for index in range(2):
+        with bind_request(query=f"id={key}&item={index}"):
+            download = await controller.download()
+        assert isinstance(download, FileResponse)
+        assert download.path == path.resolve()
+    load.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_live_preview_publishes_images_at_the_room_position(
+    controller: WebController, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    cover_path = tmp_path / "cover.png"
+    cover_path.write_bytes(b"cover")
+    result = Post(
+        Platform("bilibili", "Bilibili"),
+        contents=[
+            TextContent("Before"),
+            LiveRoomContent(
+                status="live",
+                viewer_count=0,
+                cover=ImageContent(MediaSource.from_path(cover_path)),
+                keyframe=ImageContent(MediaSource.from_path(tmp_path / "missing.png")),
+            ),
+            TextContent("After"),
+        ],
+    )
+    monkeypatch.setattr(controller.service, "parse_url", AsyncMock(return_value=result))
+    monkeypatch.setattr(
+        web_controller.file_token_service,
+        "register_file",
+        AsyncMock(return_value="cover"),
+    )
+
+    job = ParseJob(owner=None)
+    await controller._parse_job(job, "https://live.bilibili.com/123", "bilibili")
+
+    assert job.result is not None
+    before, room_index, after = job.result["items"]
+    assert job.items[before].to_payload()["text"] == "Before"
+    assert job.items[after].to_payload()["text"] == "After"
+    preview = job.items[room_index].to_payload()
+    assert (preview["kind"], preview["live_status"], preview["viewer_count"]) == (
+        "live_room",
+        "live",
+        0,
+    )
+    assert (
+        job.items[preview["cover"]].to_payload()["url"] == "/api/v1/files/tokens/cover"
+    )
+    assert job.items[preview["keyframe"]].to_payload()["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_parse_serializes_image_description_and_link_preview(
+    controller: WebController, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    path = tmp_path / "preview.png"
+    path.write_bytes(b"image")
+    source = MediaSource.from_path(path)
+    platform = Platform("bilibili", "Bilibili")
+    link_url = "https://www.bilibili.com/video/BV1xx411c7mD"
+    result = Post(
+        platform,
+        author=Author(
+            "Creator", source_id="42", profile_url="https://space.bilibili.com/42"
+        ),
+        updated_at=1700000000,
+        tags=("Example",),
+        view_count=0,
+        like_count=0,
+        favorite_count=24,
+        contents=[
+            ImageContent(source, description="Caption", alt="Alternative text"),
+            FileContent(source, description="File description"),
+            LinkContent(link_url, title="A video", description="Intro", preview=source),
+        ],
+    )
+    monkeypatch.setattr(controller.service, "parse_url", AsyncMock(return_value=result))
+    monkeypatch.setattr(
+        web_controller.file_token_service,
+        "register_file",
+        AsyncMock(return_value="abcd"),
+    )
+
+    job = ParseJob(owner=None)
+    await controller._parse_job(job, link_url, platform.name)
+
+    assert job.result is not None
+    assert (job.result["updated_at"], job.result["tags"], job.result["view_count"]) == (
+        1700000000,
+        ["Example"],
+        0,
+    )
+    assert job.result["author"]["source_id"] == "42"
+    assert job.result["author"]["profile_url"] == "https://space.bilibili.com/42"
+    assert job.result["like_count"] == 0
+    assert job.result["favorite_count"] == 24
+    assert job.result["share_count"] is None
+    image_index, file_index, link_index = job.result["items"]
+    image = job.items[image_index].to_payload()
+    assert (image["kind"], image["description"], image["alt"]) == (
+        "image",
+        "Caption",
+        "Alternative text",
+    )
+    file_item = job.items[file_index].to_payload()
+    assert (file_item["kind"], file_item["description"]) == ("file", "File description")
+    assert file_item["status"] == image["status"] == "ready"
+    assert file_item["preview_status"] == "unavailable"
+    assert file_item["url"] is None
+    link = job.items[link_index].to_payload()
+    assert (link["kind"], link["link_url"], link["title"], link["description"]) == (
+        "link",
+        link_url,
+        "A video",
+        "Intro",
+    )
+    preview = job.items[link["cover"]].to_payload()
+    assert preview["kind"] == "image"
+    assert preview["url"] == image["url"] == "/api/v1/files/tokens/abcd"
+    assert list(job.assets) == [source]
+    assert all(
+        job.items[index].asset is job.assets[source]
+        for index in (image_index, file_index, link["cover"])
+    )
+
+
+@pytest.mark.asyncio
+async def test_parse_serializes_markdown_for_the_panel(
     controller: WebController, monkeypatch: pytest.MonkeyPatch
 ):
     platform = Platform("cnblogs", "CNBlogs")
-    formula = MathContent(r"\sum_{i=1}^K x_i", display=True)
-    code = CodeBlockContent("if a < b:\n    print(a)\n", "python")
-    table = TableContent(("Option", "Notes"), (("A | B", "x<y\nNext"),))
-    sentence = TextContent(
-        r"Before \(z_i\) after.",
-        inline_parts=("Before ", MathContent("z_i"), " after."),
+    markdown = (
+        r"Before `\(z_i\)` after. <strong>Literal</strong>"
+        "\n\n~~~python\nif a < b:\n    print(a)\n~~~"
+        "\n\n| Option | Notes |\n| --- | --- |\n| A | B |"
     )
-    parsed = ParseResult(platform, contents=[sentence, formula, code, table])
+    parsed = Post(platform, contents=[MarkdownContent(markdown), TextContent("After")])
     monkeypatch.setattr(controller.service, "parse_url", AsyncMock(return_value=parsed))
     monkeypatch.setattr(controller.service, "enabled_platforms", lambda: [platform])
 
@@ -292,67 +510,58 @@ async def test_parse_serializes_article_math_code_and_table(
         response = await controller.result()
 
     payload = json.loads(bytes(response.body))
-    assert payload["result"]["items"] == [0, 1, 2, 3]
-    inline, display, block, grid = payload["media"]
-    assert inline["kind"] == "text"
-    assert inline["inline_parts"] == ["Before ", {"latex": "z_i"}, " after."]
-    assert (display["kind"], display["latex"], display["display"]) == (
-        "math",
-        formula.latex,
-        True,
+    assert payload["result"]["items"] == [0, 1]
+    article, after = payload["media"]
+    assert article["kind"] == "markdown"
+    assert article["text"] == markdown
+    assert "&lt;strong&gt;Literal&lt;/strong&gt;" in article["html"]
+    assert r"<code>\(z_i\)</code>" in article["html"]
+    assert (
+        '<pre><code class="language-python">if a &lt; b:\n    print(a)\n'
+        in article["html"]
     )
-    assert (block["kind"], block["text"], block["language"]) == (
-        "code",
-        code.text,
-        "python",
-    )
-    assert (grid["kind"], grid["status"], grid["text"]) == (
-        "table",
-        "ready",
-        "Option │ Notes\nA | B │ x<y Next",
-    )
-    assert grid["headers"] == ["Option", "Notes"]
-    assert grid["rows"] == [["A | B", "x<y\nNext"]]
+    assert "<th>Option</th>" in article["html"]
+    assert "<td>B</td>" in article["html"]
+    assert after["kind"] == "text" and after["text"] == "After"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["ready", "too-large", "publish-failed"])
-async def test_parse_prefers_combined_live_photo_video(
+async def test_web_previews_original_live_photo_gallery_in_order(
     controller: WebController,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    outcome: str,
 ):
     controller.config.max_size = 10
     cover_path = tmp_path / "cover.jpg"
     still_path = tmp_path / "still.jpg"
-    combined_path = tmp_path / "combined.mp4"
     split_paths = [tmp_path / f"clip-{index}.mp4" for index in range(2)]
-    for path in [cover_path, still_path, combined_path, *split_paths]:
+    for path in [cover_path, still_path, *split_paths]:
         path.write_bytes(b"media")
-    if outcome == "too-large":
-        combined_path.write_bytes(b"x" * 11)
-
-    async def register_file(path, **kwargs):
-        if outcome == "publish-failed" and Path(path) == combined_path:
-            raise OSError("Cannot publish combined video")
-        return "preview-token"
 
     cover = ImageContent(MediaSource.from_path(cover_path))
     still = ImageContent(MediaSource.from_path(still_path))
     clips = [
-        LivePhotoContent(MediaSource(AsyncMock(return_value=path)), preview=cover)
-        for path in split_paths
+        LivePhotoContent(
+            MediaSource(AsyncMock(return_value=path)), preview=cover, duration=duration
+        )
+        for path, duration in zip(split_paths, (2.5, 0.0), strict=True)
     ]
-    video = VideoContent(MediaSource.from_path(combined_path), cover=cover)
-    parsed = ParseResult(
+    load_music = AsyncMock(
+        side_effect=AssertionError("Web previews load original clips")
+    )
+    parsed = Post(
         Platform("test", "Test"),
-        contents=[clips[0], still, clips[1]],
-        send_groups=[SendGroup(contents=[*clips], combined_video=video)],
+        contents=[
+            GalleryContent(
+                (clips[0], still, clips[1]), background_audio=MediaSource(load_music)
+            )
+        ],
     )
     monkeypatch.setattr(controller.service, "parse_url", AsyncMock(return_value=parsed))
     monkeypatch.setattr(
-        web_controller.file_token_service, "register_file", register_file
+        web_controller.file_token_service,
+        "register_file",
+        AsyncMock(return_value="preview-token"),
     )
 
     with bind_request({"text": "https://v.douyin.com/example/"}):
@@ -369,15 +578,13 @@ async def test_parse_prefers_combined_live_photo_video(
     assert payload["error"] is None
     media = payload["media"]
     indexes = payload["result"]["items"]
-    expected = (
-        [combined_path, still_path]
-        if outcome == "ready"
-        else [split_paths[0], still_path, split_paths[1]]
-    )
+    expected = [split_paths[0], still_path, split_paths[1]]
     assert [media[index]["name"] for index in indexes] == [
         path.name for path in expected
     ]
-    assert len(media) == (3 if outcome == "ready" else 5)
+    assert len(media) == 5
+    assert [media[index]["duration"] for index in indexes] == [2.5, None, None]
+    load_music.assert_not_called()
     cover_index = media[indexes[0]]["cover"]
     assert media[cover_index]["name"] == cover_path.name
     for index, path in zip(indexes, expected, strict=True):
@@ -385,9 +592,7 @@ async def test_parse_prefers_combined_live_photo_video(
             download = await controller.download()
         assert isinstance(download, FileResponse)
         assert download.path == path.resolve()
-    assert [clip.path for clip in clips] == (
-        [None, None] if outcome == "ready" else split_paths
-    )
+    assert [clip.source.path for clip in clips] == split_paths
 
 
 @pytest.mark.asyncio
@@ -403,7 +608,7 @@ async def test_parse_previews_cover_from_renamed_image_cache(
     monkeypatch.setattr(
         downloader, "_download_once", AsyncMock(side_effect=AssertionError)
     )
-    parsed = ParseResult(
+    parsed = Post(
         Platform("fanqie", "Fanqie"),
         contents=[ImageContent(downloader.download(cover_url, default_suffix=".jpg"))],
     )
@@ -441,7 +646,7 @@ async def test_parse_refuses_to_publish_media_outside_temp_dir(
     outside_path.write_bytes(b"image")
     controller.config.temp_dir = tmp_path / "cache"
     controller.config.temp_dir.mkdir()
-    parsed = ParseResult(
+    parsed = Post(
         Platform("bilibili", "Bilibili"),
         contents=[ImageContent(MediaSource.from_path(outside_path))],
     )
@@ -480,23 +685,28 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
     path.write_bytes(b"comment image")
     avatar_and_picture = MediaSource.from_path(path)
     missing = MediaSource.from_path(tmp_path / "missing.png")
-    parsed = ParseResult(
+    parsed = Post(
         Platform("bilibili", "Bilibili"),
-        text="Post",
+        contents=[TextContent("Post")],
         comments=[
             Comment(
                 "Reader",
-                "Hello [smile]",
                 timestamp=posted,
                 avatar=avatar_and_picture,
-                pictures=(avatar_and_picture,),
-                body=(TextContent("Hello "), StickerContent(missing, "[smile]")),
+                contents=(
+                    TextContent("Hello "),
+                    ImageContent(avatar_and_picture),
+                    StickerContent(missing, "[smile]"),
+                ),
                 pinned=True,
                 device="OnePlus PLU110",
                 reply_count=12,
                 replies=(
                     Comment(
-                        "Author", "Reply", timestamp=int(now) - 180, reply_to="Reader"
+                        "Author",
+                        contents=(TextContent("Reply"),),
+                        timestamp=int(now) - 180,
+                        reply_name="Reader",
                     ),
                 ),
             )
@@ -521,8 +731,9 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
     payload = json.loads(bytes(response.body))
     assert payload["status"] == "done"
     result = payload["result"]
-    assert result["text"] == "Post"
-    assert result["items"] == []
+    (body,) = result["items"]
+    assert payload["media"][body]["text"] == "Post"
+    assert "text" not in result
     assert result["comment_count"] == 42
     (comment,) = result["comments"]
     assert comment["pinned"] is True
@@ -530,18 +741,20 @@ async def test_comment_media_uses_the_job_preview_and_preserves_unavailable_stic
     assert comment["timestamp_display"] == "11-30"
     assert comment["device"] == "OnePlus PLU110"
     assert comment["reply_count"] == 12
-    assert comment["replies"][0]["reply_to"] == "Reader"
+    assert comment["replies"][0]["reply_name"] == "Reader"
     assert comment["replies"][0]["reply_count"] is None
     assert comment["replies"][0]["device"] == ""
-    assert comment["replies"][0]["text"] == "Reply"
+    assert comment["replies"][0]["contents"] == [{"text": "Reply"}]
+    assert comment["replies"][0]["replies"] == []
     assert comment["replies"][0]["timestamp_display"] == [3, "minute"]
-    assert comment["body"][0] == {"text": "Hello "}
-    sticker = comment["body"][1]
+    text, picture, sticker = comment["contents"]
+    assert text == {"text": "Hello "}
+    assert picture.keys() == {"media"}
     assert sticker["text"] == "[smile]"
     media = payload["media"]
-    assert media[sticker["image"]]["status"] == "failed"
-    assert media[sticker["image"]]["preview_status"] == "failed"
-    for index in (comment["avatar"], *comment["pictures"]):
+    assert media[sticker["media"]]["status"] == "failed"
+    assert media[sticker["media"]]["preview_status"] == "failed"
+    for index in (comment["avatar"], picture["media"]):
         assert media[index]["url"] == "/api/v1/files/tokens/preview-token"
 
 
@@ -556,18 +769,17 @@ async def test_webp_comment_sticker_has_preview_without_system_mime_mapping(
     monkeypatch.setattr(web_controller, "guess_type", lambda _: (None, None))
     token_text = "[捂脸]"
     sticker_source = MediaSource.from_path(path)
-    parsed = ParseResult(
+    parsed = Post(
         Platform("kuaishou", "Kuaishou"),
         comments=[
             Comment(
                 "Reader",
-                "Stale text",
-                body=(
+                contents=(
                     StickerContent(sticker_source, token_text),
                     TextContent(" again "),
-                    StickerContent(sticker_source, token_text, layout="block"),
+                    StickerContent(sticker_source, token_text, block=True),
+                    ImageContent(MediaSource.from_path(unknown_path)),
                 ),
-                pictures=(MediaSource.from_path(unknown_path),),
             )
         ],
     )
@@ -584,19 +796,19 @@ async def test_webp_comment_sticker_has_preview_without_system_mime_mapping(
         response = await controller.result()
     payload = json.loads(bytes(response.body))
     (comment,) = payload["result"]["comments"]
-    sticker, _, repeated = comment["body"]
-    assert comment["text"] == f"{token_text} again {token_text}"
+    sticker, text, repeated, picture_part = comment["contents"]
+    assert text == {"text": " again "}
     assert sticker["text"] == token_text
     assert sticker["layout"] == "inline"
     assert repeated["layout"] == "block"
-    assert repeated["image"] == sticker["image"]
-    media = payload["media"][sticker["image"]]
+    assert repeated["media"] == sticker["media"]
+    media = payload["media"][sticker["media"]]
     assert media["status"] == "ready"
     assert media["preview_status"] == "ready"
     assert media["url"].startswith("/api/v1/files/tokens/")
     preview = await get_token_file(media["url"].rsplit("/", 1)[-1], FileService())
     assert Path(preview.path) == path.resolve()
-    (picture_index,) = comment["pictures"]
+    picture_index = picture_part["media"]
     picture = payload["media"][picture_index]
     assert (picture["status"], picture["preview_status"], picture["url"]) == (
         "ready",
@@ -720,8 +932,17 @@ async def test_job_limit_expiration_and_shutdown(
 async def test_search_validation_and_serialization(
     controller: WebController, monkeypatch: pytest.MonkeyPatch, payload, status, message
 ):
-    candidate = SearchResult(
-        "bilibili", "example", "Sample", "https://example.invalid/v"
+    controller.config.collection.search_count = 4
+    candidate = Post(
+        Platform("bilibili", "Bilibili"),
+        contents=None,
+        source_id="example",
+        title="Sample",
+        url="https://example.invalid/v",
+        author=Author("Author"),
+        summary="Summary",
+        duration=201,
+        view_count=12000,
     )
     search = AsyncMock(
         side_effect=RuntimeError("upstream unavailable") if status == 502 else None,
@@ -738,8 +959,28 @@ async def test_search_validation_and_serialization(
 
     assert response.status_code == status
     if status == 200:
-        assert json.loads(bytes(response.body)) == [candidate.to_dict()]
-        search.assert_awaited_once_with("bilibili", "query", page=2, count=12)
+        (item,) = json.loads(bytes(response.body))
+        assert item["candidate_id"]
+        assert item["contents"] is None
+        assert item["text"] is None
+        assert (item["platform"], item["source_id"], item["url"]) == (
+            {"name": "bilibili", "display_name": "Bilibili"},
+            "example",
+            candidate.url,
+        )
+        assert item["summary"] == "Summary"
+        assert (item["author"], item["duration"], item["view_count"]) == (
+            {
+                "name": "Author",
+                "description": "",
+                "avatar": None,
+                "source_id": None,
+                "profile_url": None,
+            },
+            201,
+            12000,
+        )
+        search.assert_awaited_once_with("bilibili", "query", page=2, count=4)
     else:
         assert json.loads(bytes(response.body))["message"] == message
         if status == 400:
@@ -747,57 +988,90 @@ async def test_search_validation_and_serialization(
 
 
 @pytest.mark.asyncio
-async def test_search_cover_loads_on_demand_for_the_search_owner(
+async def test_search_images_load_on_demand_for_the_search_owner(
     controller: WebController, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
+    controller.config.collection.search_count = 3
     cover = tmp_path / "cover.jpg"
     Image.new("RGB", (2, 2)).save(cover)
-    candidate = SearchResult(
-        "weibo",
-        "123",
-        "Sample post",
-        "https://m.weibo.cn/detail/123",
-        thumbnail="https://wx1.sinaimg.cn/thumb150/sample.jpg",
-        thumbnail_via_server=True,
+    avatar = tmp_path / "avatar.png"
+    Image.new("RGB", (3, 3)).save(avatar)
+    load_cover = AsyncMock(return_value=cover)
+    load_avatar = AsyncMock(return_value=avatar)
+    load_missing = AsyncMock(side_effect=FileNotFoundError)
+    candidate = Post(
+        Platform("weibo", "Weibo"),
+        contents=None,
+        source_id="123",
+        title="Sample post",
+        url="https://m.weibo.cn/detail/123",
+        author=Author("Author", avatar=MediaSource(load_avatar)),
+        cover=ImageContent(
+            MediaSource.from_url(
+                "https://wx1.sinaimg.cn/thumb150/sample.jpg", load_cover
+            )
+        ),
     )
-    unavailable = SearchResult(
-        "weibo",
-        "456",
-        "Unavailable cover",
-        "https://m.weibo.cn/detail/456",
-        thumbnail="https://wx1.sinaimg.cn/thumb150/missing.jpg",
-        thumbnail_via_server=True,
+    unavailable = Post(
+        Platform("weibo", "Weibo"),
+        contents=None,
+        source_id="456",
+        title="Unavailable cover",
+        url="https://m.weibo.cn/detail/456",
+        cover=ImageContent(MediaSource(load_missing)),
     )
+    no_cover = Post(
+        Platform("weibo", "Weibo"),
+        contents=None,
+        source_id="789",
+        title="No cover",
+        url="https://m.weibo.cn/detail/789",
+    )
+    discarded = Post(
+        candidate.platform,
+        contents=None,
+        source_id="999",
+        title="Outside the display limit",
+        url="https://m.weibo.cn/detail/999",
+    )
+    results = [candidate, unavailable, no_cover, discarded]
     monkeypatch.setattr(
         controller.service, "searchable_platforms", lambda: [Platform("weibo", "微博")]
     )
-    monkeypatch.setattr(
-        controller.service, "search", AsyncMock(return_value=[candidate, unavailable])
-    )
-    load_cover = Mock(
-        side_effect=lambda result: (
-            ImageContent(MediaSource.from_path(cover)) if result == candidate else None
-        )
-    )
-    monkeypatch.setattr(controller.service, "search_thumbnail", load_cover)
+    search = AsyncMock(return_value=results)
+    monkeypatch.setattr(controller.service, "search", search)
 
     with bind_request({"platform": "weibo", "keyword": "query"}):
         response = await controller.search()
 
     assert response.status_code == 200
-    result, missing = json.loads(bytes(response.body))
-    key = result.pop("thumbnail_id")
-    assert result == {**candidate.to_dict(), "thumbnail": ""}
+    result, missing, plain = json.loads(bytes(response.body))
+    search.assert_awaited_once_with("weibo", "query", page=1, count=3)
+    assert len(results) == 4
+    assert [entry.post for entry in controller._search_candidates.values()] == results[
+        :3
+    ]
+    key = result["candidate_id"]
+    assert result["cover"]["url"] is None
+    assert result["author"]["avatar"]["url"] is None
     assert missing["url"] == unavailable.url
+    assert plain["candidate_id"]
+    assert plain["cover"] is None
+    assert plain["duration"] is None
+    assert plain["view_count"] is None
     load_cover.assert_not_called()
+    load_missing.assert_not_called()
 
     with bind_request(query=f"id={key}", username="other"):
         assert (await controller.search_thumbnail()).status_code == 404
+    with bind_request(query=f"id={key}&kind=avatar", username="other"):
+        assert (await controller.search_thumbnail()).status_code == 404
     load_cover.assert_not_called()
+    load_avatar.assert_not_called()
 
     with bind_request(query=f"id={key}"):
         response = await controller.search_thumbnail()
-    load_cover.assert_called_once_with(candidate)
+    load_cover.assert_awaited_once_with()
     assert response.status_code == 200
     published = json.loads(bytes(response.body))
     assert published["status"] == "ready"
@@ -806,11 +1080,70 @@ async def test_search_cover_loads_on_demand_for_the_search_owner(
     preview = await get_token_file(token, FileService())
     assert Path(preview.path) == cover.resolve()
     assert preview.headers["content-type"] == "image/jpeg"
+    load_avatar.assert_not_called()
 
-    with bind_request(query=f"id={missing['thumbnail_id']}"):
+    with bind_request(query=f"id={key}&kind=avatar"):
+        response = await controller.search_thumbnail()
+    assert response.status_code == 200
+    load_avatar.assert_awaited_once_with()
+    token = json.loads(bytes(response.body))["url"].rsplit("/", 1)[-1]
+    preview = await get_token_file(token, FileService())
+    assert Path(preview.path) == avatar.resolve()
+
+    with bind_request(query=f"id={missing['candidate_id']}"):
         response = await controller.search_thumbnail()
     assert response.status_code == 404
     assert json.loads(bytes(response.body))["message"] == "mediaUnavailable"
+    load_missing.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_selected_search_post_fills_missing_parse_metadata(
+    controller: WebController, monkeypatch: pytest.MonkeyPatch
+):
+    platform = Platform("bilibili", "Bilibili")
+    candidate = Post(
+        platform,
+        title="Search title",
+        url="https://www.bilibili.com/video/BV1xx411c7mD",
+        author=Author("Search creator"),
+        contents=None,
+        duration=0,
+        view_count=0,
+    )
+    parsed = Post(platform, title="Parsed title", contents=[TextContent("Parsed body")])
+    parse_url = AsyncMock(return_value=parsed)
+    monkeypatch.setattr(controller.service, "parse_url", parse_url)
+    monkeypatch.setattr(controller.service, "searchable_platforms", lambda: [platform])
+    monkeypatch.setattr(controller.service, "enabled_platforms", lambda: [platform])
+    monkeypatch.setattr(
+        controller.service, "search", AsyncMock(return_value=[candidate])
+    )
+    with bind_request({"platform": platform.name, "keyword": "query"}):
+        response = await controller.search()
+    (item,) = json.loads(bytes(response.body))
+    assert item["duration"] == 0
+    assert item["view_count"] == 0
+
+    payload = {
+        "text": candidate.url,
+        "platform": platform.name,
+        "candidate_id": item["candidate_id"],
+    }
+    with bind_request(payload):
+        response = await controller.parse()
+    job = controller.jobs[json.loads(bytes(response.body))["id"]]
+    await job.task
+    parse_url.assert_awaited_once_with(candidate.url, platform_name=platform.name)
+    assert job.result["title"] == "Parsed title"
+    assert job.result["author"]["name"] == "Search creator"
+    assert job.items[0].to_payload()["text"] == "Parsed body"
+
+    with bind_request(payload, username="other"):
+        response = await controller.parse()
+    other_job = controller.jobs[json.loads(bytes(response.body))["id"]]
+    await other_job.task
+    assert other_job.result["author"] is None
 
 
 @pytest.mark.asyncio

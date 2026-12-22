@@ -9,6 +9,7 @@ import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
     ImageContent,
     StickerContent,
     TextContent,
@@ -19,7 +20,12 @@ from data.plugins.astrbot_plugin_parser.core.parsers.qzone.api import qzone_gtk
 from data.plugins.astrbot_plugin_parser.core.parsers.qzone.share_page import (
     extract_post,
 )
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 SHARE_URL = CASES["qzone"]["public_share"].url
 
@@ -49,7 +55,9 @@ def test_share_page_extracts_images_and_video_from_frontpage():
         <script>var FrontPage = {{data: {json.dumps(payload)}}};</script>
         <div class="feed" data-hook="info-detail">
             <div class="feed-bd">
-                <div class="txt">Public update</div>
+                <div class="txt">Public update
+                    <a href="https://urlshare.cn/?url=https%3A%2F%2Fexample.com%2Farticle">Read more</a>
+                </div>
                 <img data-hook="viewPic" data-params="index=0" src="{cover}">
             </div>
         </div>
@@ -57,7 +65,7 @@ def test_share_page_extracts_images_and_video_from_frontpage():
 
     post = extract_post(html, SHARE_URL)
 
-    assert post.text == "Public update"
+    assert post.text == "Public update\nRead more：https://example.com/article"
     assert post.image_urls == [photo]
     assert post.video_url == video
     assert post.video_cover_url == cover
@@ -126,10 +134,12 @@ async def test_mixed_post_preserves_media_order(
 
     result = await parser.parse(*parser.search_url(SHARE_URL))
 
-    assert [type(item) for item in result.contents] == (
+    text, gallery = result.contents
+    assert isinstance(text, TextContent)
+    assert isinstance(gallery, GalleryContent)
+    assert [type(item) for item in gallery.items] == (
         [VideoContent, ImageContent] if video_first else [ImageContent, VideoContent]
     )
-    assert result.send_groups[0].contents == result.contents
     assert download_calls(downloader, ".jpg")[-1].args == (
         (original if source == "feed" else photo),
     )
@@ -189,10 +199,9 @@ async def test_public_post_extracts_text_and_photo(
 
     assert result.url == SHARE_URL
     assert result.author and result.author.name == "Alice"
-    assert result.text == "Public update"
+    assert body_text(result) == "Public update"
     assert result.timestamp == 1700000000
-    assert len(result.img_contents) == 1
-    assert result.send_groups[0].contents == result.img_contents
+    assert len(contents_of_type(result, ImageContent)) == 1
     assert download_calls(downloader, ".jpg")[-1].args == (
         (original if has_onebot else photo),
     )
@@ -219,7 +228,7 @@ async def test_share_page_comments_are_available_without_onebot(
     make_parser, http, response, downloader
 ):
     parser = make_parser(QZoneParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 0
     payload = {
         "data": {
             "cell_comment": {
@@ -257,7 +266,8 @@ async def test_share_page_comments_are_available_without_onebot(
     result = await parser.parse(*parser.search_url(SHARE_URL))
 
     assert result.comment_count == 2
-    (comment,) = result.comments
+    comment, second = result.comments
+    assert (second.author, second.text) == ("Charlie", "Second")
     assert (comment.author, comment.text, comment.timestamp) == (
         "Alice",
         "First & best [em]e400843[/em]🧐[em]e400869[/em]",
@@ -267,17 +277,12 @@ async def test_share_page_comments_are_available_without_onebot(
     assert comment.reply_count == 1
     (reply,) = comment.replies
     assert (reply.author, reply.text) == ("Bob", "[em]e400843[/em]🥳[em]bad[/em]")
-    intro, first, emoji, second = comment.body
+    intro, first, emoji, second = comment.contents
     assert isinstance(intro, TextContent) and intro.text == "First & best "
-    assert (
-        isinstance(first, StickerContent) and first.fallback_text == "[em]e400843[/em]"
-    )
+    assert isinstance(first, StickerContent) and first.alt == "[em]e400843[/em]"
     assert isinstance(emoji, TextContent) and emoji.text == "🧐"
-    assert (
-        isinstance(second, StickerContent)
-        and second.fallback_text == "[em]e400869[/em]"
-    )
-    repeated, tail = reply.body
+    assert isinstance(second, StickerContent) and second.alt == "[em]e400869[/em]"
+    repeated, tail = reply.contents
     assert isinstance(repeated, StickerContent) and repeated.source is first.source
     assert isinstance(tail, TextContent) and tail.text == "🥳[em]bad[/em]"
     assert {request.args[0] for request in download_calls(downloader, ".png")} == {
@@ -298,6 +303,7 @@ async def test_share_page_comments_are_available_without_onebot(
     [
         ("comments", False),
         ("comments", True),
+        ("partial", False),
         ("timeout", False),
         ("wrong_post", False),
     ],
@@ -306,7 +312,7 @@ async def test_comments_use_onebot_session_and_keep_public_post(
     make_parser, http, response, detail_result, canonical_keys
 ):
     parser = make_parser(QZoneParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     cookies = "uin=o12345; p_skey=onebot-key"
     get_cookies = AsyncMock(return_value={"cookies": cookies})
     platform = Mock()
@@ -339,9 +345,33 @@ async def test_comments_use_onebot_session_and_keep_public_post(
             {"name": "Charlie", "content": "Second"},
         ],
     }
+    public_comments = ""
+    if detail_result == "partial":
+        parser.cfg.collection.max_comments = 3
+        payload["cmtnum"] = 3
+        preview = {
+            "data": {
+                "cell_comment": {
+                    "iRealCount": 3,
+                    "comments": [
+                        {"name": "Dora", "content": "Only on the share page"},
+                        {
+                            "name": "Alice",
+                            "content": "First &amp; best",
+                            "date": 1700000001,
+                            "replys": [{"name": "Eva", "content": "Preview reply"}],
+                        },
+                    ],
+                }
+            }
+        }
+        public_comments = (
+            f"<script>var FrontPage = {{data: {json.dumps(preview)}}};</script>"
+        )
     http.get.side_effect = [
         response(
             html=f"""
+            {public_comments}
             <div class="feed" data-hook="info-detail">
                 <div class="feed-bd">
                     <div class="txt">Public update</div>
@@ -368,11 +398,20 @@ async def test_comments_use_onebot_session_and_keep_public_post(
         "g_tk": qzone_gtk("onebot-key"),
     }
     assert detail_request.kwargs["headers"]["Cookie"] == cookies
-    assert result.text == "Public update"
-    assert len(result.img_contents) == 1
-    if detail_result == "comments":
+    assert body_text(result) == "Public update"
+    assert len(contents_of_type(result, ImageContent)) == 1
+    if detail_result == "partial":
+        assert result.comment_count == 3
+        assert [comment.author for comment in result.comments] == [
+            "Dora",
+            "Alice",
+            "Charlie",
+        ]
+        assert [reply.author for reply in result.comments[1].replies] == ["Eva", "Bob"]
+    elif detail_result == "comments":
         assert result.comment_count == 2
-        (comment,) = result.comments
+        comment, second = result.comments
+        assert (second.author, second.text) == ("Charlie", "Second")
         assert (comment.author, comment.text, comment.timestamp) == (
             "Alice",
             "First & best",
@@ -380,7 +419,7 @@ async def test_comments_use_onebot_session_and_keep_public_post(
         )
         (reply,) = comment.replies
         assert (reply.author, reply.text) == ("Bob", "Agreed [em]e401184[/em]")
-        assert isinstance(reply.body[1], StickerContent)
+        assert isinstance(reply.contents[1], StickerContent)
     else:
         assert result.comments == []
         assert result.comment_count is None

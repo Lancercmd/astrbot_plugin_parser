@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 from urllib.parse import urljoin, urlsplit
 
 from aiohttp import ClientError
+from bs4 import Tag
 
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
@@ -18,12 +19,14 @@ from ..models import (
     Author,
     Comment,
     Content,
+    GalleryContent,
     ImageContent,
     Platform,
-    SearchResult,
+    Post,
     TextContent,
 )
-from ..utils.comments import parse_comment_count
+from ..utils.article import article_contents
+from ..utils.comments import parse_comment_count, parse_comment_id
 from ..utils.cookie import CookieJar
 from ..utils.url import is_trusted_https_url
 from .base import BaseParser, ParseException, handle
@@ -73,13 +76,13 @@ class AllcppParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search public exhibits and works without login credentials.
 
         Args:
             keyword: Search terms to send to CPP.
             page: One-based page of the merged results.
-            count: Maximum number of candidates to return.
+            count: Requested batch size, split between exhibits and works.
 
         Returns:
             Exhibits and works interleaved in their respective result order.
@@ -91,27 +94,24 @@ class AllcppParser(BaseParser):
         if not keyword or count < 1:
             return []
 
-        start = (max(1, page) - 1) * count
-        stop = start + count
+        page = max(page, 1)
+        size = min((count + 1) // 2, 40)
         exhibits, works = await gather(
-            self._search_source("d", keyword, stop),
-            self._search_source("w", keyword, stop),
+            self._search_source("d", keyword, page, size),
+            self._search_source("w", keyword, page, size),
         )
         if exhibits is None and works is None:
             raise ParseException("CPP 搜索暂不可用")
-        combined = [
+        return [
             item
             for pair in zip_longest(exhibits or (), works or ())
             for item in pair
             if item is not None
         ]
-        return combined[start:stop]
 
     async def _search_source(
-        self, kind: str, keyword: str, limit: int
-    ) -> list[SearchResult] | None:
-        # Both endpoints accept pages of up to 40 items.
-        size = min(limit, 40)
+        self, kind: str, keyword: str, page: int, size: int
+    ) -> list[Post] | None:
         is_exhibit = kind == "d"
         if is_exhibit:
             url = f"{self.BASE_URL}/api/doujinshi/getDoujinshiList.do"
@@ -131,27 +131,20 @@ class AllcppParser(BaseParser):
             page_key = "index"
             params = {"size": size, "search": keyword, "order": 1}
 
-        results: dict[str, SearchResult] = {}
-        page = 1
-        while len(results) < limit:
-            payload = await self._fetch_public_json(url, {**params, page_key: page})
-            if is_exhibit:
-                if isinstance(payload, dict) and payload.get("isSuccess") is True:
-                    payload = self._as_dict(payload.get("result")).get("list")
-                else:
-                    payload = None
-            if not isinstance(payload, list):
-                return list(results.values()) if page > 1 else None
-            previous = len(results)
-            for row in payload:
-                if isinstance(row, dict) and (item := self._search_item(kind, row)):
-                    results.setdefault(item.item_id, item)
-            if len(payload) < size or len(results) == previous:
-                break
-            page += 1
-        return list(results.values())[:limit]
+        payload = await self._fetch_public_json(url, {**params, page_key: page})
+        if is_exhibit:
+            if not isinstance(payload, dict) or payload.get("isSuccess") is not True:
+                return None
+            payload = self._as_dict(payload.get("result")).get("list")
+        if not isinstance(payload, list):
+            return None
+        results: dict[str, Post] = {}
+        for row in payload:
+            if isinstance(row, dict) and (item := self._search_item(kind, row)):
+                results.setdefault(item.source_id, item)
+        return list(results.values())
 
-    def _search_item(self, kind: str, row: dict[str, Any]) -> SearchResult | None:
+    def _search_item(self, kind: str, row: dict[str, Any]) -> Post | None:
         if kind == "d":
             item_id = str(row.get("doujinshiId", ""))
             title = row.get("doujinshiName")
@@ -170,38 +163,24 @@ class AllcppParser(BaseParser):
             label = "图文"
         if not fullmatch(r"[1-9][0-9]*", item_id):
             return None
+        url = f"{self.BASE_URL}/{kind}/{item_id}.do"
         thumbnail = self._build_pic_url(cover) if isinstance(cover, str) else None
-        if thumbnail and not is_trusted_https_url(thumbnail, self.IMAGE_DOMAINS):
-            thumbnail = None
-        return SearchResult(
-            platform=self.platform.name,
-            item_id=f"{kind}:{item_id}",
+        return Post(
+            platform=self.platform,
+            contents=None,
+            source_id=f"{kind}:{item_id}",
             title=(self._clean_text(title) if isinstance(title, str) else "")
             or f"{label} {item_id}",
-            url=f"{self.BASE_URL}/{kind}/{item_id}.do",
-            subtitle=label,
-            author=author if isinstance(author, str) else "",
-            thumbnail=thumbnail or "",
-            thumbnail_via_server=bool(thumbnail),
-        )
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Create a deferred download for a CPP search cover.
-
-        Args:
-            result: Search candidate whose cover should be loaded.
-
-        Returns:
-            The cover image when it is hosted on CPP.
-        """
-        if not is_trusted_https_url(result.thumbnail, self.IMAGE_DOMAINS):
-            return None
-        return ImageContent(
-            self.downloader.download(
-                result.thumbnail,
-                default_suffix=".jpg",
-                headers=self._image_headers(result.url),
+            url=url,
+            summary=label,
+            author=Author(author) if isinstance(author, str) and author else None,
+            cover=ImageContent(
+                self.downloader.download(
+                    thumbnail, default_suffix=".jpg", headers=self._image_headers(url)
+                )
             )
+            if thumbnail and is_trusted_https_url(thumbnail, self.IMAGE_DOMAINS)
+            else None,
         )
 
     # https://icp.red/WmBvrs8XK （短链，重定向到 allcpp 展品页）
@@ -237,7 +216,7 @@ class AllcppParser(BaseParser):
             if url.split("?", 1)[0] not in public_keys
         ]
 
-        image_contents: list[ImageContent] = []
+        image_contents: list[Content] = []
         if public_image_urls:
             image_headers = self._image_headers(page_url)
             image_contents.extend(
@@ -250,13 +229,17 @@ class AllcppParser(BaseParser):
             )
         if protected_image_urls:
             image_headers = self._image_headers(page_url, use_auth=True)
-            image_contents.extend(
-                ImageContent(
-                    self.downloader.download(
-                        url, default_suffix=".jpg", headers=image_headers
+            image_contents.append(
+                GalleryContent(
+                    tuple(
+                        ImageContent(
+                            self.downloader.download(
+                                url, default_suffix=".jpg", headers=image_headers
+                            )
+                        )
+                        for url in protected_image_urls
                     )
                 )
-                for url in protected_image_urls
             )
 
         text = self._build_text(info, title)
@@ -265,11 +248,13 @@ class AllcppParser(BaseParser):
             contents.append(TextContent(text))
         contents.extend(image_contents)
 
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=f"d:{did}",
             title=title,
-            text=text or "",
             author=author,
             contents=contents,
+            tags=tuple(tag for tag in info["tags"] if isinstance(tag, str) and tag),
             url=page_url,
         )
 
@@ -296,37 +281,58 @@ class AllcppParser(BaseParser):
             else None
         )
 
-        image_urls = self._collect_images(None, info["pics"])
+        inline_images: set[str] = set()
+
+        def read_inline_image(node: Tag) -> ImageContent | None:
+            if node.name != "img" or not isinstance(src := node.get("src"), str):
+                return None
+            if not (image_url := self._build_content_pic_url(src)):
+                return None
+            inline_images.add(image_url.split("?", 1)[0])
+            return ImageContent(
+                self.downloader.download(
+                    image_url, default_suffix=".jpg", headers=image_headers
+                )
+            )
+
+        body = article_contents(
+            info["content"] or "",
+            page_url,
+            ("allcpp.cn",),
+            self.downloader,
+            markdown=True,
+            preserve_links=True,
+            parse_special=read_inline_image,
+        )
         image_contents = [
             ImageContent(
                 self.downloader.download(
                     url, default_suffix=".jpg", headers=image_headers
                 )
             )
-            for url in image_urls
+            for url in self._collect_images(None, info["pics"])
+            if url.split("?", 1)[0] not in inline_images
         ]
 
-        show_work_content = bool(getattr(self.mycfg, "show_work_content", False))
-        max_length = int(getattr(self.mycfg, "text_max_length", 100) or 100)
-
-        text = self._build_work_text(
-            info,
-            title,
-            show_work_content=show_work_content,
-            max_length=max_length,
-        )
+        text = self._build_work_text(info, title)
         contents: list[Content] = []
         if text:
             contents.append(TextContent(text))
-        contents.extend(image_contents)
+        contents.extend(body)
+        if len(image_contents) > 1:
+            contents.append(GalleryContent(tuple(image_contents)))
+        else:
+            contents.extend(image_contents)
 
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         comments = await self._fetch_work_comments(wid, limit) if limit > 0 else []
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=f"w:{wid}",
             title=title,
-            text=text or "",
             author=author,
             contents=contents,
+            tags=tuple(tag for tag in info["tags"] if isinstance(tag, str) and tag),
             url=page_url,
             comments=comments,
         )
@@ -339,7 +345,7 @@ class AllcppParser(BaseParser):
 
         image_headers = self._image_headers(f"{self.BASE_URL}/w/{wid}.do")
         comments = []
-        for row in rows[:limit]:
+        for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
             previews = row.get("previewReplies")
@@ -347,18 +353,26 @@ class AllcppParser(BaseParser):
             reply_count = parse_comment_count(row.get("replyCount"))
             reply_limit = min(reply_count or 0, 5)
             floor_id = str(row.get("id", ""))
-            if len(replies) < reply_limit and fullmatch(r"[1-9][0-9]*", floor_id):
+            if (
+                self.cfg.collection.fetch_comment_replies
+                and index < limit
+                and len(replies) < reply_limit
+                and fullmatch(r"[1-9][0-9]*", floor_id)
+            ):
                 fetched = await self._fetch_public_json(
                     f"{url}/{floor_id}/replies", {"size": reply_limit}
                 )
-                if isinstance(fetched, list) and len(fetched) > len(replies):
-                    replies = fetched
+                if isinstance(fetched, list):
+                    replies = [
+                        *replies,
+                        *(row for row in fetched if row not in replies),
+                    ]
             comment = self._read_comment(
                 row,
                 image_headers,
                 replies=tuple(
                     reply
-                    for reply_row in replies[:5]
+                    for reply_row in replies
                     if (reply := self._read_comment(reply_row, image_headers))
                     is not None
                 ),
@@ -382,8 +396,6 @@ class AllcppParser(BaseParser):
         face = self._as_dict(user.get("face")).get("picUrl")
         avatar = self._build_face_url(face) if isinstance(face, str) else None
         reply_user = self._as_dict(row.get("replyUser")).get("nickname")
-        if row.get("replyToDiscussId") == row.get("replyDiscussId"):
-            reply_user = None
         timestamp = None
         if isinstance(created_at := row.get("createTime"), str):
             try:
@@ -393,8 +405,9 @@ class AllcppParser(BaseParser):
             except (ValueError, OverflowError, OSError):
                 pass
         return Comment(
+            source_id=parse_comment_id(row.get("id")),
             author=str(user.get("nickname") or row.get("userId") or ""),
-            text=text.strip(),
+            contents=(TextContent(text.strip()),) if text.strip() else (),
             timestamp=timestamp,
             avatar=self.downloader.download(
                 avatar, default_suffix=".jpg", headers=headers
@@ -403,7 +416,8 @@ class AllcppParser(BaseParser):
             else None,
             replies=replies,
             reply_count=parse_comment_count(row.get("replyCount")),
-            reply_to=reply_user if isinstance(reply_user, str) else "",
+            reply_id=parse_comment_id(row.get("replyToDiscussId")),
+            reply_name=reply_user if isinstance(reply_user, str) else "",
         )
 
     async def _fetch_public_json(self, url: str, params: dict[str, int | str]) -> Any:
@@ -572,8 +586,7 @@ class AllcppParser(BaseParser):
 
         content = work.get("content")
         if isinstance(content, str) and content.strip():
-            info["pics"].extend(AllcppParser._extract_content_images(content))
-            info["content"] = AllcppParser._clean_detail(content)
+            info["content"] = content
 
         pics = work.get("pics")
         if isinstance(pics, list):
@@ -596,16 +609,6 @@ class AllcppParser(BaseParser):
         if work_type == 1:
             return "文字"
         return None
-
-    @staticmethod
-    def _extract_content_images(content: str) -> list[str]:
-        """提取图文正文内嵌的图片（/uupload/image/... 相对路径）"""
-        images: list[str] = []
-        for src in findall(r'<img[^>]*src="([^"]+)"', content):
-            url = AllcppParser._build_content_pic_url(src)
-            if url:
-                images.append(url)
-        return images
 
     @staticmethod
     def _as_dict(value: Any) -> dict[str, Any]:
@@ -666,13 +669,7 @@ class AllcppParser(BaseParser):
         return "\n".join(parts) if parts else None
 
     @staticmethod
-    def _build_work_text(
-        info: dict[str, Any],
-        title: str,
-        *,
-        show_work_content: bool = False,
-        max_length: int = 100,
-    ) -> str | None:
+    def _build_work_text(info: dict[str, Any], title: str) -> str | None:
         parts: list[str] = []
         if title:
             parts.append(title)
@@ -688,21 +685,7 @@ class AllcppParser(BaseParser):
             parts.append(f"热度：{info['hot']}")
         if info.get("foreword"):
             parts.append(info["foreword"])
-        # 正文：图片类始终展示；文字类受「显示正文」配置控制
-        if info.get("content") and (
-            info.get("type_label") != "文字" or show_work_content
-        ):
-            parts.append(info["content"])
-        text = "\n".join(parts) if parts else None
-        # 仅文字类图文限制字数，图片类不截断
-        if (
-            text
-            and info.get("type_label") == "文字"
-            and max_length > 0
-            and len(text) > max_length
-        ):
-            text = text[: max_length - 1] + "…"
-        return text
+        return "\n".join(parts) if parts else None
 
     @staticmethod
     def _collect_images(cover: str | None, gallery: list[str]) -> list[str]:

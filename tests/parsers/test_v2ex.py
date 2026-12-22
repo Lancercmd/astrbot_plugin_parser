@@ -4,9 +4,11 @@ import json
 
 import pytest
 
+from data.plugins.astrbot_plugin_parser.core.models import MarkdownContent, TextContent
 from data.plugins.astrbot_plugin_parser.core.parsers import (
     V2EXParser,
 )
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import body_text
 
 
 @pytest.mark.asyncio
@@ -22,4 +24,29 @@ async def test_v2ex_falls_back_to_plain_topic_text(make_parser, http, body_respo
     )
 
     assert result.title == "Topic"
-    assert result.text == "<x>\ntext"
+    assert isinstance(result.contents[0], TextContent)
+    assert body_text(result) == "<x>\ntext"
+
+
+@pytest.mark.asyncio
+async def test_v2ex_preserves_rendered_quote(make_parser, http, body_response):
+    parser = make_parser(V2EXParser)
+    http.get.side_effect = [
+        body_response(
+            json.dumps(
+                [
+                    {
+                        "id": 12345,
+                        "title": "Topic",
+                        "content": "Plain fallback",
+                        "content_rendered": "<blockquote>Quote</blockquote><p>Reply</p>",
+                    }
+                ]
+            )
+        )
+    ]
+    result = await parser.parse(*parser.search_url("https://www.v2ex.com/t/12345"))
+
+    (body,) = result.contents
+    assert isinstance(body, MarkdownContent)
+    assert body.text == "> Quote\n\nReply"

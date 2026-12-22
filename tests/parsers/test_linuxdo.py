@@ -10,9 +10,10 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
     ImageContent,
+    MarkdownContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import LinuxDoParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, body_text
 
 
 @pytest.mark.asyncio
@@ -21,7 +22,7 @@ async def test_linuxdo_selects_main_post_and_scopes_cookie(
     make_parser, http, body_response, downloader, limit
 ):
     parser = make_parser(LinuxDoParser, cookies="_t=test-session")
-    parser.cfg.rules.max_comments = limit
+    parser.cfg.collection.max_comments = limit
     url = CASES["linuxdo"]["topic"].url
     topic_id = int(url.rsplit("/", 1)[-1])
     http.get.side_effect = [
@@ -43,7 +44,11 @@ async def test_linuxdo_selects_main_post_and_scopes_cookie(
                                 "created_at": "2026-01-01T00:00:00Z",
                                 "display_username": "Member",
                                 "avatar_template": "/avatar/{size}.png",
-                                "cooked": '<p>Main post</p><img src="/uploads/image.jpg">',
+                                "cooked": (
+                                    '<p>Main post</p><pre><code class="language-python">'
+                                    "    print(42)</code></pre>"
+                                    '<img src="/uploads/image.jpg">'
+                                ),
                             },
                             {"post_number": 3, "cooked": "<p>Another reply</p>"},
                         ]
@@ -58,12 +63,12 @@ async def test_linuxdo_selects_main_post_and_scopes_cookie(
     assert result.url == url
     assert result.author and result.author.name == "Member"
     assert result.timestamp == 1767225600
-    assert result.text == "Main post"
+    assert isinstance(result.contents[0], MarkdownContent)
+    assert body_text(result) == "Main post\n\n```python\n    print(42)\n```"
     assert isinstance(result.contents[1], ImageContent)
     assert result.comment_count == 4
-    assert [(item.author, item.text) for item in result.comments] == (
-        [("Reader", "Reply")] if limit else []
-    )
+    assert [item.text for item in result.comments] == ["Reply", "Another reply"]
+    assert result.comments[0].author == "Reader"
     http.get.assert_called_once()
     assert http.get.call_args.kwargs["headers"]["Cookie"] == "_t=test-session"
     assert http.get.call_args.kwargs["allow_redirects"] is False

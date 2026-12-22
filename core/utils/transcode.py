@@ -278,8 +278,8 @@ async def transcode_video_audio_to_lc(path: Path) -> Path:
         path: Local video file to probe and, if needed, transcode.
 
     Returns:
-        The transcoded file path, or the original path when conversion is skipped
-        or fails.
+        A temporary transcoded copy, or the original path when conversion is skipped
+        or fails. The caller owns the copy.
     """
     try:
         probe = await asyncio.create_subprocess_exec(
@@ -296,7 +296,13 @@ async def transcode_video_audio_to_lc(path: Path) -> Path:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await probe.communicate()
+        try:
+            out, _ = await probe.communicate()
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                probe.kill()
+            await probe.communicate()
+            raise
         profile = (out or b"").decode(errors="ignore").strip()
     except Exception as e:
         logger.warning(f"Skipping audio conversion because ffprobe failed: {e}")
@@ -305,21 +311,25 @@ async def transcode_video_audio_to_lc(path: Path) -> Path:
     if not profile or profile.lower() in ("lc", "aac_lc", "aac lc"):
         return path
 
-    out_path = path.with_name(f"{path.stem}_lc.mp4")
+    out_path = path.with_name(f"{uuid4().hex}_lc.mp4")
+    success = False
     try:
         await write_mp4_with_aac_lc(path, out_path)
+        size = out_path.stat().st_size
+        if not size:
+            raise RuntimeError("Audio conversion produced an empty file")
+        success = True
     except Exception as exc:
         logger.warning(
             f"Audio conversion failed for profile {profile}, using the original file: {exc}"
         )
         return path
+    finally:
+        if not success:
+            with suppress(OSError):
+                out_path.unlink(missing_ok=True)
 
     logger.info(
-        f"Converted audio from {profile} to AAC-LC: {out_path.name} "
-        f"({out_path.stat().st_size} bytes)"
+        f"Converted audio from {profile} to AAC-LC: {out_path.name} ({size} bytes)"
     )
-    try:
-        await asyncio.to_thread(path.unlink, missing_ok=True)
-    except OSError as exc:
-        logger.warning(f"Failed to remove {path}: {exc}")
     return out_path

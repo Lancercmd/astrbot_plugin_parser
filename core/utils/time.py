@@ -1,7 +1,50 @@
-"""Format timestamps for compact display."""
+"""Parse durations and format times for compact display."""
 
 from datetime import datetime, tzinfo
 from time import time
+
+
+def parse_duration(value: object) -> int | None:
+    """Read seconds or a platform duration formatted as minutes and seconds.
+
+    Args:
+        value: Duration in seconds, or a clock string with optional hours.
+
+    Returns:
+        Whole seconds, or None if the value is unavailable or malformed.
+    """
+    if type(value) is int:
+        return value if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(":")
+    if len(parts) > 3 or not all(part.isascii() and part.isdecimal() for part in parts):
+        return None
+    try:
+        seconds = 0
+        for part in parts:
+            seconds = seconds * 60 + int(part)
+        return seconds
+    except ValueError:
+        return None
+
+
+def format_duration(seconds: int | None) -> str:
+    """Format a positive duration as a clock string.
+
+    Args:
+        seconds: Duration in whole seconds.
+
+    Returns:
+        A clock string, or an empty string if the duration is unavailable or zero.
+    """
+    if seconds is None or seconds <= 0:
+        return ""
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes_remainder = divmod(minutes, 60)
+    if hours:
+        return f"{hours}:{minutes_remainder:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
 
 
 def format_friendly_time(

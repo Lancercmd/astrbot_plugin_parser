@@ -17,11 +17,12 @@ from ...downloaders import AiohttpDownloader
 from ...models import (
     Author,
     Comment,
+    GalleryContent,
     ImageContent,
     MediaSource,
-    ParseResult,
     Platform,
-    SearchResult,
+    Post,
+    TextContent,
     VideoContent,
 )
 from ...utils.comments import (
@@ -29,6 +30,7 @@ from ...utils.comments import (
     comment_media_url,
     fetch_comment_json,
     parse_comment_count,
+    parse_comment_id,
 )
 from ...utils.cookie import CookieJar
 from ...utils.live_photo import live_photo
@@ -83,34 +85,27 @@ class KuaiShouParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search for Kuaishou works using the configured website session.
 
         Args:
             keyword: Text to search for.
             page: One-based page number.
-            count: Maximum number of candidates to return.
+            count: Number of candidates to seek before stopping cursor requests.
 
         Returns:
             Candidates whose URLs are handled by this parser.
         """
         if not (keyword := keyword.strip()) or page < 1 or count < 1:
             return []
-        return await search_works(self.session, self.cookiejar, keyword, page, count)
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Create a downloadable cover for a Kuaishou search candidate.
-
-        Args:
-            result: Candidate returned by the work search.
-
-        Returns:
-            A platform cover, if the candidate includes a trusted cover URL.
-        """
-        if not is_trusted_https_url(result.thumbnail, COVER_DOMAINS):
-            return None
-        return ImageContent(
-            self.downloader.download(result.thumbnail, default_suffix=".jpg")
+        return await search_works(
+            self.session,
+            self.cookiejar,
+            keyword,
+            page,
+            count,
+            platform=self.platform,
+            downloader=self.downloader,
         )
 
     @handle("v.kuaishou", r"v\.kuaishou\.com/[A-Za-z\d._?%&+\-=/#]+")
@@ -121,7 +116,7 @@ class KuaiShouParser(BaseParser):
         r"(?<![\w.@/-])(?:https?://)?m\.gifshow\.com/fw/photo/[A-Za-z0-9]+/?"
         r"(?:\?[A-Za-z\d._%&+\-=/]*)?(?=$|[\s#<>\])，。！？])",
     )
-    async def _parse_v_kuaishou(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse_v_kuaishou(self, searched: re.Match[str]) -> Post:
         """Read a shared work and normalize its URL when the work ID is known."""
         url = "https://" + searched[0].removeprefix("https://").removeprefix("http://")
         real_url = await resolve_redirect(
@@ -177,7 +172,8 @@ class KuaiShouParser(BaseParser):
         images: list[tuple[str, ImageContent]] = []
         atlas = photo.ext_params and photo.ext_params.atlas
         single = photo.ext_params and photo.ext_params.single
-        if atlas and (img_urls := atlas.img_urls):
+        img_urls = atlas.img_urls if atlas else []
+        if atlas and img_urls:
             sizes = atlas.size
             for index, image_url in enumerate(img_urls):
                 image_size = sizes[index] if len(sizes) == len(img_urls) else {}
@@ -225,12 +221,30 @@ class KuaiShouParser(BaseParser):
             clips = await self._fetch_live_clips(
                 url, [image_url for image_url, _ in images], single_live=single_live
             )
-        contents.extend(
+        items = tuple(
             live_photo(self.live_downloader, clip, image)
             if (clip := clips.get(image_url))
             else image
             for image_url, image in images
         )
+        if atlas and img_urls:
+            music_urls = tuple(
+                dict.fromkeys(
+                    cdn.url
+                    for cdn in atlas.music_cdn_list
+                    if cdn.url and is_trusted_https_url(cdn.url, COVER_DOMAINS)
+                )
+            )
+            soundtrack = (
+                self.downloader.download(
+                    music_urls[0], default_suffix=".mp3", backup_urls=music_urls[1:]
+                )
+                if music_urls
+                else None
+            )
+            contents.append(GalleryContent(items, background_audio=soundtrack))
+        else:
+            contents.extend(items)
 
         author = Author(
             photo.name,
@@ -241,7 +255,7 @@ class KuaiShouParser(BaseParser):
 
         comments = []
         total = None
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         if (
             limit > 0
             and photo.photo_id
@@ -262,7 +276,7 @@ class KuaiShouParser(BaseParser):
                 sticker_sources: dict[str, MediaSource] = {}
                 comments = [
                     comment
-                    for row in rows[:limit]
+                    for row in rows
                     if (
                         comment := await self._read_comment(
                             row, sticker_sources, children
@@ -270,7 +284,9 @@ class KuaiShouParser(BaseParser):
                     )
                     is not None
                 ]
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=photo.photo_id,
             url=f"{self.PHOTO_URL}{photo.photo_id}"
             if photo.photo_id and re.fullmatch(r"[A-Za-z0-9]+", photo.photo_id)
             else None,
@@ -377,7 +393,7 @@ class KuaiShouParser(BaseParser):
         parsed_replies = (
             [
                 comment
-                for child in replies[:5]
+                for child in replies
                 if (comment := await self._read_comment(child, sticker_sources))
                 is not None
             ]
@@ -385,9 +401,9 @@ class KuaiShouParser(BaseParser):
             else []
         )
         return Comment(
+            source_id=parse_comment_id(row.get("commentId") or row.get("comment_id")),
             author=name,
-            text=text,
-            body=body,
+            contents=body or (TextContent(text),),
             avatar=self.downloader.download(avatar, default_suffix=".jpg")
             if avatar
             else None,

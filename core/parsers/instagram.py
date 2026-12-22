@@ -16,13 +16,16 @@ from ..downloaders import AiohttpDownloader, YtDlpDownloader
 from ..exception import ParseException
 from ..models import (
     Author,
+    GalleryContent,
     ImageContent,
     MediaSource,
     Platform,
+    Post,
     TextContent,
     VideoContent,
 )
 from ..utils.cookie import CookieJar
+from ..utils.counts import parse_count
 from ..utils.redirect import resolve_redirect
 from .base import BaseParser, handle
 
@@ -58,6 +61,28 @@ class InstagramParser(BaseParser):
         self.ytdlp = YtDlpDownloader(
             config, headers=self.headers, proxy=self.proxy or None
         )
+
+    def _gallery_items(
+        self, urls: list[str], shortcode: str | None
+    ) -> list[ImageContent | VideoContent]:
+        """Build ordered Instagram carousel or story entries."""
+        items: list[ImageContent | VideoContent] = []
+        for index, url in enumerate(urls, start=1):
+            suffix = Path(urlparse(url).path).suffix
+            if suffix.lower() in _VIDEO_SUFFIXES:
+                items.append(
+                    VideoContent(self.downloader.download(url, default_suffix=".mp4"))
+                )
+            else:
+                name = f"ig_{shortcode}_{index}{suffix}" if shortcode else None
+                items.append(
+                    ImageContent(
+                        self.downloader.download(
+                            url, file_name=name, default_suffix=".jpg"
+                        )
+                    )
+                )
+        return items
 
     async def _gallery_dl_image_urls(self, url: str) -> list[str]:
         cmd = [sys.executable, "-m", "gallery_dl", "-j"]
@@ -392,7 +417,6 @@ class InstagramParser(BaseParser):
             kind = ""
         is_video_url = kind in {"reel", "reels", "tv"}
         shortcode = self._extract_shortcode(final_url) or self._extract_shortcode(url)
-        base_prefix = f"ig_{shortcode}" if shortcode else "ig"
         # Stories 只支持用 gallery-dl 抓取：yt-dlp 的 story extractor 会要求
         # 额外的登录校验，而 gallery-dl 用同一份 cookie 即可拿到媒体直链。
         is_image_carousel = not is_video_url and (
@@ -409,7 +433,8 @@ class InstagramParser(BaseParser):
                     gallery_urls = await self._gallery_dl_image_urls(final_url)
                 except _StoryExpired:
                     # 过期属于正常生命周期结束，回一条文本说明，不当作解析失败。
-                    return self.result(
+                    return Post(
+                        platform=self.platform,
                         contents=[
                             TextContent(
                                 "Instagram 故事已过期或不存在"
@@ -418,34 +443,21 @@ class InstagramParser(BaseParser):
                         ],
                         url=final_url,
                     )
-                for idx, image_url in enumerate(gallery_urls, start=1):
-                    # Stories and galleries can contain both videos and images.
-                    if urlparse(image_url).path.lower().endswith(_VIDEO_SUFFIXES):
-                        contents.append(
-                            VideoContent(
-                                self.downloader.download(
-                                    image_url, default_suffix=".mp4"
-                                )
-                            )
-                        )
-                        continue
-                    image_name = (
-                        f"{base_prefix}_{idx}{Path(urlparse(image_url).path).suffix}"
-                        if shortcode
-                        else None
-                    )
-                    image_task = self.downloader.download(
-                        image_url, file_name=image_name, default_suffix=".jpg"
-                    )
-                    contents.append(ImageContent(image_task))
-                return self.result(contents=contents, url=final_url)
+                items = self._gallery_items(gallery_urls, shortcode)
+                return Post(
+                    platform=self.platform,
+                    contents=[GalleryContent(tuple(items))]
+                    if kind == "p" and len(items) > 1
+                    else list(items),
+                    url=final_url,
+                )
             source = self.ytdlp.download(
                 final_url,
                 cookiefile=self.cookiejar.cookie_file,
                 format="best[height<=720]/bestvideo[height<=720]+bestaudio/best",
             )
-            contents.append(VideoContent(source, format="mp4"))
-            return self.result(contents=contents, url=final_url)
+            contents.append(VideoContent(source))
+            return Post(platform=self.platform, contents=contents, url=final_url)
         entries = self._iter_entries(info)
         single_entry = len(entries) == 1
 
@@ -498,7 +510,6 @@ class InstagramParser(BaseParser):
                 and min(width, height) > 0
                 else None
             )
-            size = 0
             if audio_url:
                 output_path = self._merged_output_path(video_url, audio_url)
                 if output_path.exists():
@@ -528,9 +539,6 @@ class InstagramParser(BaseParser):
                     )
                 ):
                     video_source.url = video_url
-                    filesize = direct_format.get("filesize")
-                    if isinstance(filesize, int) and filesize > 0:
-                        size = filesize
             contents.append(
                 VideoContent(
                     video_source,
@@ -538,8 +546,9 @@ class InstagramParser(BaseParser):
                     duration=duration,
                     title=title if isinstance(title, str) else "",
                     dimensions=dimensions,
-                    size=size,
-                    format="mp4",
+                    view_count=parse_count(entry.get("view_count"))
+                    if not single_entry
+                    else None,
                 )
             )
             if meta_entry is None:
@@ -559,21 +568,11 @@ class InstagramParser(BaseParser):
                         VideoContent(
                             source,
                             duration=float(meta.get("duration") or 0),
-                            format="mp4",
                         )
                     )
             if not contents and not is_video_url:
                 gallery_urls = await self._gallery_dl_image_urls(final_url)
-                for idx, image_url in enumerate(gallery_urls, start=1):
-                    image_name = (
-                        f"{base_prefix}_{idx}{Path(urlparse(image_url).path).suffix}"
-                        if shortcode
-                        else None
-                    )
-                    image_task = self.downloader.download(
-                        image_url, file_name=image_name, default_suffix=".jpg"
-                    )
-                    contents.append(ImageContent(image_task))
+                contents.extend(self._gallery_items(gallery_urls, shortcode))
             if not contents:
                 raise ParseException("未找到可下载的视频")
         author_name = None
@@ -582,14 +581,48 @@ class InstagramParser(BaseParser):
             if isinstance(val, str) and val:
                 author_name = val
                 break
-        author = Author(author_name) if author_name else None
+        account_id = info.get("uploader_id") or meta.get("uploader_id")
+        handle = info.get("channel") or meta.get("channel")
+        author = (
+            Author(
+                author_name,
+                source_id=str(account_id)
+                if type(account_id) is int or isinstance(account_id, str)
+                else None,
+                profile_url=f"https://www.instagram.com/{handle}/"
+                if isinstance(handle, str)
+                and handle not in (".", "..")
+                and re.fullmatch(r"[A-Za-z0-9_.]+", handle)
+                else None,
+            )
+            if author_name
+            else None
+        )
         title = meta.get("title") or info.get("title") or ""
         timestamp = meta.get("timestamp") or info.get("timestamp")
 
-        return self.result(
+        def post_count(key: str) -> int | None:
+            count = parse_count(info.get(key))
+            return (
+                parse_count(meta.get(key)) if count is None and single_entry else count
+            )
+
+        description = info.get("description")
+        if not description and single_entry:
+            description = meta.get("description")
+
+        return Post(
+            platform=self.platform,
             title=title,
+            source_id=shortcode,
+            summary=description if isinstance(description, str) else "",
             author=author,
-            contents=contents,
+            contents=[GalleryContent(tuple(contents))]
+            if kind == "p" and len(contents) > 1
+            else contents,
             timestamp=timestamp,
             url=final_url,
+            like_count=post_count("like_count"),
+            comment_count=post_count("comment_count"),
+            view_count=post_count("view_count"),
         )

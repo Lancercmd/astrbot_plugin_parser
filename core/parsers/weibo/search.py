@@ -10,8 +10,9 @@ import msgspec
 from aiohttp import ClientSession, ClientTimeout
 from yarl import URL
 
+from ...downloaders import AiohttpDownloader
 from ...exception import LoginRequiredError, ParseException
-from ...models import SearchResult
+from ...models import Author, ImageContent, Platform, Post
 from ...utils.url import is_trusted_https_url
 from ...utils.webpage import fetch_public_page, read_page_body
 
@@ -45,16 +46,18 @@ class WeiboSearch:
         keyword: str,
         *,
         page: int,
-        count: int,
+        platform: Platform,
+        downloader: AiohttpDownloader,
         account_session: ClientSession | None = None,
         account_cookies: list[tuple[str, str]] | None = None,
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Return one page of matching posts as parser search candidates.
 
         Args:
             keyword: Search terms.
             page: One-based page number on Weibo.
-            count: Maximum number of returned posts.
+            platform: The platform recorded on the returned posts.
+            downloader: The parser's downloader for search covers.
             account_session: Parser session for requests with account credentials.
             account_cookies: Configured Weibo credentials for authenticated pages.
 
@@ -123,14 +126,12 @@ class WeiboSearch:
         if not isinstance(cards, list):
             raise ParseException("Weibo search returned invalid result cards")
 
-        results: dict[str, SearchResult] = {}
+        results: dict[str, Post] = {}
         for card in cards:
             if isinstance(card, dict) and (
-                result := _normalize_post(card.get("mblog"))
+                result := _normalize_post(card.get("mblog"), platform, downloader)
             ):
-                results.setdefault(result.item_id, result)
-                if len(results) == count:
-                    break
+                results.setdefault(result.source_id, result)
         return list(results.values())
 
     async def _ensure_visitor(
@@ -179,7 +180,9 @@ class WeiboSearch:
             return self._visitor_generation
 
 
-def _normalize_post(post: object) -> SearchResult | None:
+def _normalize_post(
+    post: object, platform: Platform, downloader: AiohttpDownloader
+) -> Post | None:
     if not isinstance(post, dict):
         return None
     identifier = post.get("id") or post.get("mid") or post.get("bid")
@@ -201,14 +204,14 @@ def _normalize_post(post: object) -> SearchResult | None:
     if not cover and isinstance(page_info, dict):
         page_pic = page_info.get("page_pic")
         cover = page_pic.get("url") if isinstance(page_pic, dict) else None
-    return SearchResult(
-        platform="weibo",
-        item_id=item_id,
+    return Post(
+        platform=platform,
+        contents=None,
+        source_id=item_id,
         title=title or "微博",
         url=f"{MOBILE_URL}/detail/{item_id}",
-        author=author if isinstance(author, str) else "",
-        thumbnail=cover
+        author=Author(author) if isinstance(author, str) and author else None,
+        cover=ImageContent(downloader.download(cover, default_suffix=".jpg"))
         if isinstance(cover, str) and is_trusted_https_url(cover, COVER_DOMAINS)
-        else "",
-        thumbnail_via_server=True,
+        else None,
     )

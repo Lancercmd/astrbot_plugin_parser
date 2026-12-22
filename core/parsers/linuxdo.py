@@ -15,9 +15,9 @@ from ..exception import (
     ParseException,
     VerificationRequiredError,
 )
-from ..models import Author, Comment, ParseResult, Platform, SendGroup, TextContent
+from ..models import Author, Comment, Platform, Post
 from ..utils.article import article_contents
-from ..utils.comments import html_comment_content, parse_comment_count
+from ..utils.comments import html_comment_content, parse_comment_count, parse_comment_id
 from ..utils.cookie import CookieJar
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import read_page_body
@@ -43,7 +43,7 @@ class LinuxDoParser(BaseParser):
         r"(?<![\w.@/-])https?://linux\.do/t/(?:(?![0-9]+/)[^/\s?#<>\[\]()]+/)?"
         r"(?P<id>[1-9][0-9]{0,18})(?:\.json)?(?=$|[/\s?#<>\])，。！？])",
     )
-    async def _parse_topic(self, searched: Match[str]) -> ParseResult:
+    async def _parse_topic(self, searched: Match[str]) -> Post:
         topic_id = searched["id"]
         url = f"{_ORIGIN}t/topic/{topic_id}"
         endpoint = f"{url}.json"
@@ -86,7 +86,9 @@ class LinuxDoParser(BaseParser):
         if not post or not (body := post.get("cooked")):
             raise ContentUnavailableError("Linux DO 主题未返回主帖正文")
 
-        contents = article_contents(body, url, _MEDIA_DOMAINS, self.downloader)
+        contents = article_contents(
+            body, url, _MEDIA_DOMAINS, self.downloader, markdown=True
+        )
         title = topic.get("title") or ""
         name = post.get("display_username") or post.get("name") or post.get("username")
         avatar_template = post.get("avatar_template") or ""
@@ -108,40 +110,30 @@ class LinuxDoParser(BaseParser):
             with suppress(ValueError):
                 timestamp = int(datetime.fromisoformat(created_at).timestamp())
         comments = []
-        limit = self.cfg.rules.max_comments or 0
-        if limit > 0:
-            for reply in posts:
-                match reply:
-                    case {"post_number": int(number), "cooked": str(html)} if (
-                        number > 1 and html
-                    ):
-                        comment = self._read_reply(reply, html, url)
-                        if comment is not None:
-                            comments.append(comment)
-                        if len(comments) == limit:
-                            break
+        for reply in posts:
+            match reply:
+                case {"post_number": int(number), "cooked": str(html)} if (
+                    number > 1 and html
+                ):
+                    comment = self._read_reply(reply, html, url)
+                    if comment is not None:
+                        comments.append(comment)
         total = parse_comment_count(topic.get("posts_count"))
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=topic_id,
             url=url,
             title=title,
             author=author,
             timestamp=timestamp,
-            text="\n".join(
-                item.text for item in contents if isinstance(item, TextContent)
-            ),
             contents=contents,
             comments=comments,
             comment_count=max(0, total - 1) if total is not None else None,
-            send_groups=[
-                SendGroup(contents=[TextContent(title), *contents], render_card=False)
-            ],
         )
 
     def _read_reply(self, reply: dict, html: str, url: str) -> Comment | None:
-        text, pictures = html_comment_content(
-            html, url, _MEDIA_DOMAINS, self.downloader
-        )
-        if not text and not pictures:
+        contents = html_comment_content(html, url, _MEDIA_DOMAINS, self.downloader)
+        if not contents:
             return None
         name = (
             reply.get("display_username") or reply.get("name") or reply.get("username")
@@ -151,9 +143,9 @@ class LinuxDoParser(BaseParser):
             with suppress(ValueError, OverflowError, OSError):
                 timestamp = int(datetime.fromisoformat(created).timestamp())
         return Comment(
+            source_id=parse_comment_id(reply.get("id")),
             author=name if isinstance(name, str) else "",
-            text=text,
-            pictures=pictures,
+            contents=contents,
             timestamp=timestamp,
             like_count=parse_comment_count(reply.get("reaction_users_count")),
             reply_count=parse_comment_count(reply.get("reply_count")),

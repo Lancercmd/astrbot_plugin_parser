@@ -12,8 +12,9 @@ import pytest
 from data.plugins.astrbot_plugin_parser.core.downloaders import CurlCffiDownloader
 from data.plugins.astrbot_plugin_parser.core.models import (
     ImageContent,
+    MarkdownContent,
     MediaSource,
-    QuoteContent,
+    PostReferenceContent,
     TextContent,
     VideoContent,
 )
@@ -23,7 +24,9 @@ from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
     Case,
+    body_text,
     case_params,
+    contents_of_type,
     download_calls,
 )
 
@@ -42,11 +45,11 @@ def zhihu_get(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_article_truncates_card_and_forwards_full_body_in_order(
+async def test_article_preserves_full_body_and_attachments_in_order(
     make_parser, zhihu_get, downloader, ytdlp_downloader, tmp_path
 ):
-    parser = make_parser(ZhihuParser, card_text_limit=18)
-    first = "A paragraph that exceeds the card limit."
+    parser = make_parser(ZhihuParser)
+    first = "The first paragraph."
     last = "The last paragraph."
     video_url = "https://cdn.example/embedded.mp4"
     attachment_url = "https://cdn.example/attachment.m3u8"
@@ -55,17 +58,23 @@ async def test_article_truncates_card_and_forwards_full_body_in_order(
     )
     article = {
         "title": "Sample article",
+        "voteupCount": 91,
+        "favlistsCount": 0,
+        "favorite_count": 13,
         "content": (
             f'<p>{first}</p><div><span><video><source src="{video_url}">'
             f'</video></span></div><img src="   " data-src="{PHOTO_URL}" alt="Diagram" '
-            f'data-rawwidth="800" data-rawheight="600"><blockquote>Quoted text</blockquote><p>{last}</p>'
+            'data-rawwidth="800" data-rawheight="600"><blockquote>Quoted text</blockquote>'
+            '<ul><li>List item</li></ul><pre><code class="language-python">'
+            f"    print(42)</code></pre><p>{last}</p>"
         ),
         "videos": [
             {"videoUrl": f"{video_url}?signature=duplicate"},
             {"videoUrl": attachment_url},
         ],
-        "author": {"name": "Alice"},
+        "author": {"name": "Alice", "id": "user-42", "urlToken": "alice"},
         "createdTime": TIMESTAMP,
+        "updated": TIMESTAMP + 30,
     }
     article_id = urlsplit(ARTICLE.url).path.rstrip("/").rsplit("/", 1)[-1]
     url = f"https://zhuanlan.zhihu.com/p/{article_id}"
@@ -83,34 +92,39 @@ async def test_article_truncates_card_and_forwards_full_body_in_order(
 
     assert result.url == url
     assert result.title == "Sample article"
+    assert "赞同" not in result.extra["info"]
+    assert "收藏" not in result.extra["info"]
+    assert (result.like_count, result.favorite_count, result.share_count) == (
+        91,
+        0,
+        None,
+    )
     assert result.author and result.author.name == "Alice"
     assert result.timestamp == TIMESTAMP
-    assert result.text and result.text.startswith(f"{first[:18].rstrip()}…")
-    assert last not in result.text
-    before, inline_video, ordered_image, quote, after, attachment = result.contents
+    assert result.updated_at == TIMESTAMP + 30
+    assert result.author.source_id == "user-42"
+    assert result.author.profile_url == "https://www.zhihu.com/people/alice"
+    before, inline_video, ordered_image, quote, listing, code, after, attachment = (
+        result.contents
+    )
     assert isinstance(before, TextContent) and before.text == first
     assert isinstance(inline_video, VideoContent)
     assert isinstance(ordered_image, ImageContent)
-    assert isinstance(quote, QuoteContent) and quote.text == "Quoted text"
+    assert isinstance(quote, MarkdownContent) and quote.text == "> Quoted text"
+    assert isinstance(listing, MarkdownContent) and listing.text == "- List item"
+    assert isinstance(code, MarkdownContent)
+    assert code.text == "\x60\x60\x60python\n    print(42)\n\x60\x60\x60"
     assert isinstance(after, TextContent) and after.text == last
     assert isinstance(attachment, VideoContent)
-    assert inline_video.format == ""
-    assert attachment.url == attachment_url
-    assert attachment.format == "mp4"
+    assert inline_video.source.format is None
+    assert attachment.source.url == attachment_url
+    assert attachment.source.format is None
     assert download_calls(downloader, ".mp4")[-1].args == (video_url,)
     assert download_calls(downloader, ".mp4")[-1].kwargs["impersonate"] == "safari_ios"
     assert ytdlp_downloader.download_video_relaxed.call_args.args == (attachment_url,)
 
-    forwarded, embedded_group, attachment_group = result.send_groups
-    before, image, after = forwarded.contents
-    assert isinstance(before, TextContent) and first in before.text
-    assert isinstance(image, ImageContent)
-    assert image is ordered_image
-    assert image.alt == "Diagram"
-    assert image.dimensions == (800, 600)
-    assert isinstance(after, TextContent) and after.text == f"> Quoted text\n\n{last}"
-    assert embedded_group.contents == [inline_video]
-    assert attachment_group.contents == [attachment]
+    assert ordered_image.alt == "Diagram"
+    assert ordered_image.dimensions == (800, 600)
     assert download_calls(downloader, ".jpg")[-1].args == (PHOTO_URL,)
     assert download_calls(downloader, ".jpg")[-1].kwargs["impersonate"] == "safari_ios"
 
@@ -119,7 +133,7 @@ async def test_article_truncates_card_and_forwards_full_body_in_order(
 async def test_article_loads_images_independently_of_body_and_image_order(
     make_parser, zhihu_get, monkeypatch
 ):
-    parser = make_parser(ZhihuParser, card_text_limit=0)
+    parser = make_parser(ZhihuParser)
     image_url = "https://pic1.zhimg.com/second.jpg"
     article_id = urlsplit(ARTICLE.url).path.rstrip("/").rsplit("/", 1)[-1]
     article = {
@@ -150,10 +164,13 @@ async def test_article_loads_images_independently_of_body_and_image_order(
     monkeypatch.setitem(service._parsers, parser.platform.name, parser)
     result = await service.parse_url(ARTICLE.url, platform_name=parser.platform.name)
 
-    assert result.text == "Body"
-    first, second = result.img_contents
+    assert body_text(result) == "Body"
+    first, second = contents_of_type(result, ImageContent)
     get.assert_not_awaited()
-    async with asyncio.timeout(3), aclosing(service.load_media(result)) as updates:
+    async with (
+        asyncio.timeout(3),
+        aclosing(service.load_media(sources=(first.source, second.source))) as updates,
+    ):
         ready = await anext(updates)
         assert ready.source is second.source
         assert ready.path is not None and ready.path.read_bytes() == b"image"
@@ -162,14 +179,14 @@ async def test_article_loads_images_independently_of_body_and_image_order(
         assert failed.source is first.source
         assert isinstance(failed.error, FileNotFoundError)
         assert [update async for update in updates] == []
-    assert result.img_contents == [first, second]
-    assert result.text == "Body"
+    assert contents_of_type(result, ImageContent) == [first, second]
+    assert body_text(result) == "Body"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", case_params("zhihu", "article", "answer"))
 async def test_post_falls_back_to_json_api(case: Case, make_parser, zhihu_get):
-    parser = make_parser(ZhihuParser, card_text_limit=0)
+    parser = make_parser(ZhihuParser)
     parts = urlsplit(case.url)
     if parts.hostname == "zhuanlan.zhihu.com":
         article_id = parts.path.rstrip("/").rsplit("/", 1)[-1]
@@ -203,7 +220,7 @@ async def test_post_falls_back_to_json_api(case: Case, make_parser, zhihu_get):
 
     assert result.url == url
     assert result.title == "API title"
-    assert result.text == "Body from the API"
+    assert body_text(result) == "Body from the API"
     assert result.author and result.author.name == "Alice"
     assert result.timestamp == TIMESTAMP
     assert zhihu_get.await_args.args[0].split("?")[0] == endpoint
@@ -214,12 +231,22 @@ async def test_question_refetches_first_ranked_answer_when_truncated(
     make_parser, zhihu_get
 ):
     parser = make_parser(ZhihuParser)
-    question = {"title": "Question title", "detail": "<p>Question details</p>"}
+    question_details = ("Question details. " * 8).strip()
+    question = {
+        "title": "Question title",
+        "detail": f'<p>{question_details}</p><img src="{PHOTO_URL}">',
+        "visitCount": 1234,
+        "updatedTime": TIMESTAMP + 30,
+    }
     embedded_answer = {
         "content": "<p>Truncated answer</p>",
         "contentNeedTruncated": True,
     }
-    full_answer = {"content": "<p>Complete answer</p>", "author": {"name": "Bob"}}
+    full_answer = {
+        "content": "<p>Complete answer</p>",
+        "author": {"name": "Bob"},
+        "updatedTime": TIMESTAMP + 60,
+    }
     question_id = urlsplit(QUESTION.url).path.rstrip("/").rsplit("/", 1)[-1]
     answer_id = "30"
     answer_url = f"{QUESTION.url}/answer/{answer_id}"
@@ -256,9 +283,15 @@ async def test_question_refetches_first_ranked_answer_when_truncated(
 
     assert result.url == QUESTION.url
     assert result.title == "Question title"
-    assert result.text == "Question details"
+    assert result.view_count == 1234
+    assert result.updated_at == TIMESTAMP + 30
+    assert isinstance(result.contents[0], TextContent)
+    assert result.contents[0].text == question_details
+    assert isinstance(result.contents[1], ImageContent)
     assert result.author and result.author.name == "Bob"
-    assert any("Complete answer" in item.text for item in result.text_contents)
+    assert any(
+        "Complete answer" in item.text for item in contents_of_type(result, TextContent)
+    )
     assert [call.args[0] for call in zhihu_get.await_args_list] == [
         QUESTION.url,
         answer_url,
@@ -288,6 +321,57 @@ async def test_pin_uses_json_endpoint_and_extracts_image(
     assert result.title == "Sample pin"
     assert result.author and result.author.name == "Alice"
     assert result.timestamp == TIMESTAMP
-    assert len(result.img_contents) == 1
+    assert len(contents_of_type(result, ImageContent)) == 1
     assert download_calls(downloader, ".jpg")[-1].args == (PHOTO_URL,)
     assert zhihu_get.await_args.args[0].split("?")[0] == endpoint
+
+
+@pytest.mark.asyncio
+async def test_pin_keeps_directly_quoted_content_in_its_own_post(
+    make_parser, zhihu_get, downloader
+):
+    parser = make_parser(ZhihuParser)
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
+        url, AsyncMock()
+    )
+    pin_id = urlsplit(PIN.url).path.rstrip("/").rsplit("/", 1)[-1]
+    endpoint = f"https://www.zhihu.com/api/v4/pins/{pin_id}"
+    video_url = "https://cdn.example/quoted.mp4"
+    data = {
+        "id": pin_id,
+        "content_html": "<p>Comment on the original</p>",
+        "author": {"name": "Alice"},
+        "origin_pin": {
+            "id": "12345",
+            "content_html": f'<p>Original pin</p><img src="{PHOTO_URL}">',
+            "author": {"name": "Bob"},
+            "videos": [{"videoUrl": video_url}],
+            "origin_pin": {
+                "id": "12346",
+                "videos": [{"videoUrl": "https://cdn.example/nested.mp4"}],
+            },
+        },
+    }
+    zhihu_get.side_effect = [
+        SimpleNamespace(status_code=200, url=endpoint, text=json.dumps(data))
+    ]
+
+    result = await parser.parse(*parser.search_url(PIN.url))
+
+    assert [type(item) for item in result.contents] == [
+        TextContent,
+        PostReferenceContent,
+    ]
+    (original,) = result.iter_referenced_posts()
+    assert original.url == "https://www.zhihu.com/pin/12345"
+    assert original.source_id == "12345"
+    assert original.author and original.author.name == "Bob"
+    assert body_text(original) == "Original pin"
+    assert [image.source.url for image in contents_of_type(original, ImageContent)] == [
+        PHOTO_URL
+    ]
+    assert [video.source.url for video in contents_of_type(original, VideoContent)] == [
+        video_url
+    ]
+    assert not list(original.iter_referenced_posts())
+    zhihu_get.assert_awaited_once()

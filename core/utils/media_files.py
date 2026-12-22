@@ -41,8 +41,21 @@ def detect_file_suffix(path: Path, *, content_type: str | None = None) -> str | 
 
     if header.startswith(b"%PDF-"):
         return ".pdf"
-    if header[4:12] == b"ftypM4A ":
-        return ".m4a"
+    if header[4:8] == b"ftyp":
+        brand = header[8:12]
+        if brand in {b"M4A ", b"M4B "}:
+            return ".m4a"
+        if brand == b"qt  ":
+            return ".mov"
+        if (content_type or "").partition(";")[0].strip().lower() == "audio/mp4":
+            return ".m4a"
+        if brand.startswith((b"iso", b"mp4")) or brand in {b"avc1", b"M4V ", b"MSNV"}:
+            return ".mp4"
+    if header.startswith(b"\x1a\x45\xdf\xa3"):
+        if b"webm" in header:
+            return ".webm"
+        if b"matroska" in header:
+            return ".mkv"
 
     mime = media_utils.detect_image_mime_type(header, default_mime_type=None)
     if mime is None:

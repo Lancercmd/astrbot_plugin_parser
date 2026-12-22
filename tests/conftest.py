@@ -26,30 +26,39 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 @pytest.fixture
-def make_parser_config(tmp_path: Path) -> Callable[..., PluginConfig]:
+def make_parser_config(tmp_path: Path, plugin_dir: Path) -> Callable[..., PluginConfig]:
     def create(name: str, **options: object) -> PluginConfig:
         settings = {"name": name, "use_proxy": False, "cookies": None, **options}
         config = SimpleNamespace(
             data_dir=tmp_path,
             cookie_dir=tmp_path,
             temp_dir=tmp_path,
+            resource_dir=plugin_dir / "resources",
             timezone=UTC,
             max_duration=60,
             max_size=10 * 1024 * 1024,
             result_ttl=900,
             network=SimpleNamespace(
-                common_timeout=1, download_retry_times=1, download_timeout=60, proxy=""
+                common_timeout=1,
+                download_retry_times=1,
+                download_timeout=60,
+                source_max_size=10,
+                source_max_minute=1,
+                proxy="",
             ),
-            rules=SimpleNamespace(
-                source_max_size=10, debounce_interval=0, max_comments=0
+            rules=SimpleNamespace(debounce_interval=0),
+            collection=SimpleNamespace(
+                max_comments=0, fetch_comment_replies=True, search_count=10
             ),
-            search=SimpleNamespace(
-                result_limit=10,
-                cards_per_row=3,
-                timeout=60,
+            send=SimpleNamespace(
+                card_page_height=1760,
+                markdown_threshold=3000,
+                single_media_mode="smart",
+                forward_threshold=4,
+                forward_batch_size=10,
+                show_download_fail_tip=True,
                 recall_results=True,
             ),
-            send=SimpleNamespace(render_card=False, forward_threshold=4),
             parser=SimpleNamespace(**{name: SimpleNamespace(**settings)}),
         )
         config.get_cookies = MethodType(PluginConfig.get_cookies, config)

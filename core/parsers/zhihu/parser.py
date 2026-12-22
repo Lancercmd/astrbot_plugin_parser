@@ -1,6 +1,7 @@
 """Parse Zhihu articles, answers, questions, and pins."""
 
 import re
+from dataclasses import replace
 from typing import ClassVar
 
 from bs4 import BeautifulSoup
@@ -15,18 +16,18 @@ from ...models import (
     Comment,
     Content,
     ImageContent,
-    ParseResult,
+    MarkdownContent,
     Platform,
-    QuoteContent,
-    SendGroup,
+    Post,
+    PostReferenceContent,
     TextContent,
     VideoContent,
 )
-from ...utils.comments import comment_media_url, parse_comment_count
+from ...utils.comments import comment_media_url, parse_comment_count, parse_comment_id
 from ...utils.cookie import CookieJar
 from ..base import BaseParser, handle
-from .card import card_body, card_info, format_timestamp, summarize
-from .common import ARTICLE_BASE_URL, BASE_URL, join_sections
+from .card import card_info, summarize
+from .common import ARTICLE_BASE_URL, BASE_URL
 from .content import (
     build_section_blocks,
     extract_content,
@@ -34,12 +35,18 @@ from .content import (
     pin_plain_text,
 )
 from .login import ZhihuLoginProvider
-from .models import AuthorData, BodyBlock, BodyItem, Page, Post, Question, VideoEntry
+from .models import (
+    AuthorData,
+    BodyBlock,
+    BodyItem,
+    Page,
+    PostData,
+    Question,
+    VideoEntry,
+)
 from .request import ZhihuClient
 
 __all__ = ["ZhihuParser"]
-
-_FORWARD_TEXT_LIMIT = 1200
 
 
 class ZhihuParser(BaseParser):
@@ -87,14 +94,14 @@ class ZhihuParser(BaseParser):
         "zhuanlan.zhihu.com/p/",
         r"zhuanlan\.zhihu\.com/p/(?P<article_id>\d+)(?:[/?#][^\s]*)?",
     )
-    async def _parse_article(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse_article(self, searched: re.Match[str]) -> Post:
         return await self.parse_article(searched.group("article_id"))
 
     @handle(
         "/answer/",
         r"www\.zhihu\.com/question/(?P<question_id>\d+)/answer/(?P<answer_id>\d+)(?:[/?#][^\s]*)?",
     )
-    async def _parse_answer(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse_answer(self, searched: re.Match[str]) -> Post:
         return await self.parse_answer(
             searched.group("question_id"),
             searched.group("answer_id"),
@@ -104,17 +111,17 @@ class ZhihuParser(BaseParser):
         "www.zhihu.com/question/",
         r"www\.zhihu\.com/question/(?P<question_id>\d+)(?!\d)(?!/answer)(?:[/?#][^\s]*)?",
     )
-    async def _parse_question(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse_question(self, searched: re.Match[str]) -> Post:
         return await self.parse_question(searched.group("question_id"))
 
     @handle(
         "www.zhihu.com/pin/",
         r"www\.zhihu\.com/pin/(?P<pin_id>\d+)(?:[/?#][^\s]*)?",
     )
-    async def _parse_pin(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse_pin(self, searched: re.Match[str]) -> Post:
         return await self.parse_pin(searched.group("pin_id"))
 
-    async def parse_article(self, article_id: str) -> ParseResult:
+    async def parse_article(self, article_id: str) -> Post:
         url = f"{ARTICLE_BASE_URL}/p/{article_id}"
         page = await self._client.fetch(
             url, lambda page: page.entity("articles", article_id) is not None
@@ -122,13 +129,14 @@ class ZhihuParser(BaseParser):
         article = page.entity("articles", article_id)
         if article is None:
             raise ParseException("知乎文章数据不存在")
-        post = Post.from_payload(article)
-        result = self._build_post_result(url, page, post)
-        result.comment_count = post.comments
-        await self._add_comments(result, "articles", article_id)
-        return result
+        post_data = PostData.from_payload(article)
+        post = self._build_post(url, page, post_data)
+        post.source_id = article_id
+        post.comment_count = post_data.comments
+        await self._add_comments(post, "articles", article_id)
+        return post
 
-    async def parse_answer(self, question_id: str, answer_id: str) -> ParseResult:
+    async def parse_answer(self, question_id: str, answer_id: str) -> Post:
         url = f"{BASE_URL}/question/{question_id}/answer/{answer_id}"
         page = await self._client.fetch(
             url,
@@ -141,16 +149,15 @@ class ZhihuParser(BaseParser):
         question = page.entity("questions", question_id)
         if answer is None or question is None:
             raise ParseException("知乎回答数据不存在")
-        post = Post.from_payload(answer)
-        result = self._build_post_result(
-            url, page, post, Question.from_payload(question)
-        )
-        result.comment_count = post.comments
-        await self._add_comments(result, "answers", answer_id)
-        return result
+        post_data = PostData.from_payload(answer)
+        post = self._build_post(url, page, post_data, Question.from_payload(question))
+        post.source_id = answer_id
+        post.comment_count = post_data.comments
+        await self._add_comments(post, "answers", answer_id)
+        return post
 
-    async def _add_comments(self, result: ParseResult, kind: str, item_id: str) -> None:
-        limit = self.cfg.rules.max_comments or 0
+    async def _add_comments(self, post: Post, kind: str, item_id: str) -> None:
+        limit = self.cfg.collection.max_comments
         if limit <= 0:
             return
         try:
@@ -162,7 +169,7 @@ class ZhihuParser(BaseParser):
         except (ParseException, TimeoutError, RecursionError):
             return
         domains = ("zhimg.com", "zhihu.com")
-        for row in page.data["data"][:limit]:
+        for row in page.data["data"]:
             match row:
                 case {"content": str(html), "author": dict(user)}:
                     pass
@@ -198,11 +205,14 @@ class ZhihuParser(BaseParser):
                 if isinstance(tags, list)
                 else ""
             )
-            result.comments.append(
+            post.comments.append(
                 Comment(
+                    source_id=parse_comment_id(row.get("id")),
                     author=str(user.get("name") or ""),
-                    text=text,
-                    pictures=tuple(pictures),
+                    contents=(
+                        *((TextContent(text),) if text else ()),
+                        *(ImageContent(source) for source in pictures),
+                    ),
                     avatar=self.downloader.download(avatar, default_suffix=".jpg")
                     if avatar
                     else None,
@@ -217,71 +227,54 @@ class ZhihuParser(BaseParser):
             isinstance(counts, dict)
             and (total := parse_comment_count(counts.get("total_counts"))) is not None
         ):
-            result.comment_count = total
+            post.comment_count = total
 
-    def _build_post_result(
-        self, url: str, page: Page, post: Post, question: Question | None = None
-    ) -> ParseResult:
-        """Build the preview and forwarding groups for an article or answer.
+    def _build_post(
+        self,
+        url: str,
+        page: Page,
+        post_data: PostData,
+        question: Question | None = None,
+    ) -> Post:
+        """Build the ordered content of an article or answer.
 
         Args:
-            url: Canonical link for the result.
+            url: Canonical link for the post.
             page: Page state and media request headers.
-            post: The article or answer body and metadata.
+            post_data: The article or answer body and metadata.
             question: The parent question for an answer.
 
         Returns:
-            The result to render and send.
+            The article or answer and its source metadata.
         """
-        body = extract_content(post.html, page.data, page_url=url)
-        body_text = body.text or post.excerpt
+        body = extract_content(post_data.html, page.data, page_url=url)
+        body_text = body.text or post_data.excerpt
         blocks = build_section_blocks(None, body.blocks, body_text)
-        text, overflow = card_body(blocks, body_text, self.mycfg.card_text_limit)
-        author = self._build_author(post.author, page)
-        date = format_timestamp(post.timestamp, self.cfg.timezone)
-        if question is None:
-            kind, title, title_label = "文章", post.title, "标题"
-            author_label, time_label = "作者", "发布时间"
-        else:
-            kind, title, title_label = "回答", question.title, "问题"
-            author_label, time_label = "答主", "回答时间"
-        header = join_sections(
-            [
-                f"{title_label}: {normalized_title}"
-                if (normalized_title := normalize_text(title))
-                else "",
-                f"{author_label}: {author.name}" if author else "",
-                f"专栏: {post.column}" if post.column and question is None else "",
-                f"{time_label}: {date}" if date else "",
-            ]
+        author = self._build_author(post_data.author, page)
+        kind, title = (
+            ("文章", post_data.title) if question is None else ("回答", question.title)
         )
-        contents, groups = self._build_send_groups(
-            blocks,
-            page,
-            header=header,
-            text_in_card=True,
-            forward_full_text=overflow,
-        )
-        return self.result(
+        return Post(
+            platform=self.platform,
             title=title or f"知乎{kind}",
-            text=text or "",
+            summary=normalize_text(post_data.excerpt),
             author=author,
-            timestamp=post.timestamp,
+            timestamp=post_data.timestamp,
+            updated_at=post_data.updated_at,
             url=url,
-            contents=contents,
-            send_groups=groups,
+            contents=self._build_contents(blocks, page),
+            like_count=post_data.voteups,
+            favorite_count=post_data.favorites,
             extra={
                 "info": card_info(
                     kind,
-                    ("赞同", post.voteups),
-                    ("评论", post.comments),
-                    ("收藏", post.favorites),
-                    column=post.column if question is None else "",
+                    ("评论", post_data.comments),
+                    column=post_data.column if question is None else "",
                 ),
             },
         )
 
-    async def parse_question(self, question_id: str) -> ParseResult:
+    async def parse_question(self, question_id: str) -> Post:
         url = f"{BASE_URL}/question/{question_id}"
         page = await self._client.fetch(
             url,
@@ -315,42 +308,30 @@ class ZhihuParser(BaseParser):
             if answer is None:
                 raise ParseException("知乎首条回答数据不存在")
 
-        post = Post.from_payload(answer)
+        post = PostData.from_payload(answer)
         body = extract_content(post.html, answer_page.data, page_url=answer_url)
         body_text = body.text or normalize_text(post.excerpt)
         author = self._build_author(post.author, answer_page)
-        date = format_timestamp(post.timestamp, self.cfg.timezone)
-        header = join_sections(
-            [
-                f"问题: {title}" if (title := normalize_text(question.title)) else "",
-                f"首条回答作者: {author.name}" if author else "",
-                f"首条回答时间: {date}" if date else "",
-            ]
-        )
         blocks = build_section_blocks("默认排序首条回答:", body.blocks, body_text)
-        contents, groups = self._build_send_groups(blocks, answer_page, header=header)
-        first_text = next(
-            (
-                block.value
-                for block in body.blocks
-                if isinstance(block, BodyBlock) and block.kind == "text"
-            ),
-            "",
-        )
-        result = self.result(
+        details = extract_content(question.detail, {}, page_url=url)
+        result = Post(
+            platform=self.platform,
+            source_id=question_id,
             title=question.title or "知乎问题",
-            text=summarize(question.detail, post.excerpt, first_text, body_text) or "",
             author=author,
             timestamp=post.timestamp,
+            updated_at=question.updated_at,
+            view_count=question.visit_count,
             url=url,
-            contents=contents,
-            send_groups=groups,
+            contents=[
+                *self._build_contents(details.blocks, page),
+                *self._build_contents(blocks, answer_page),
+            ],
             extra={
                 "info": card_info(
                     "问题",
                     ("回答", question.answer_count),
                     ("关注", question.follower_count),
-                    ("浏览", question.visit_count),
                 )
             },
         )
@@ -360,8 +341,7 @@ class ZhihuParser(BaseParser):
         await self._add_comments(result, "questions", question_id)
         return result
 
-    async def parse_pin(self, pin_id: str) -> ParseResult:
-        url = f"{BASE_URL}/pin/{pin_id}"
+    async def parse_pin(self, pin_id: str) -> Post:
         page = await self._client.fetch(
             f"{BASE_URL}/api/v4/pins/{pin_id}?include=content,content_html,created_time,updated_time,author,origin_pin",
             lambda page: (
@@ -382,27 +362,44 @@ class ZhihuParser(BaseParser):
                         "author",
                         "created_time",
                         "updated_time",
+                        "origin_pin",
+                        "originPin",
                     )
                 )
             ),
             json_endpoint=True,
         )
-        post = Post.from_payload(page.data)
-        body_html = str(
-            page.data.get("content_html") or page.data.get("contentHtml") or ""
-        )
-        body = extract_content(body_html, page.data, page_url=url)
-        body_text = body.text or pin_plain_text(page.data)
+        result = self._build_pin(page, pin_id)
+        original = page.data.get("origin_pin") or page.data.get("originPin")
+        if isinstance(original, dict):
+            origin_id = str(
+                original.get("id")
+                or original.get("pin_id")
+                or original.get("pinId")
+                or ""
+            )
+            if origin_id != pin_id and re.fullmatch(r"[0-9]+", origin_id):
+                result.contents.append(
+                    PostReferenceContent(
+                        self._build_pin(replace(page, data=original), origin_id),
+                        relation="quote",
+                    )
+                )
+        return result
+
+    def _build_pin(self, page: Page, pin_id: str) -> Post:
+        url = f"{BASE_URL}/pin/{pin_id}"
+        data = {
+            key: value
+            for key, value in page.data.items()
+            if key not in ("origin_pin", "originPin")
+        }
+        post = PostData.from_payload(data)
+        body_html = str(data.get("content_html") or data.get("contentHtml") or "")
+        body = extract_content(body_html, data, page_url=url)
+        body_text = body.text or pin_plain_text(data)
         author = self._build_author(post.author, page)
-        date = format_timestamp(post.timestamp, self.cfg.timezone)
-        header = join_sections(
-            [
-                f"作者: {author.name}" if author else "",
-                f"发布时间: {date}" if date else "",
-            ]
-        )
         blocks = build_section_blocks(None, body.blocks, body_text)
-        contents, groups = self._build_send_groups(blocks, page, header=header)
         first_text = next(
             (
                 block.value
@@ -411,18 +408,19 @@ class ZhihuParser(BaseParser):
             ),
             "",
         )
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=pin_id,
             title=summarize(body_html, first_text, body_text) or "知乎想法",
             author=author,
             timestamp=post.timestamp,
+            updated_at=post.updated_at,
             url=url,
-            contents=contents,
-            send_groups=groups,
-            extra={
-                "info": card_info(
-                    "想法", ("赞同", post.voteups), ("评论", post.comments)
-                )
-            },
+            contents=self._build_contents(blocks, page),
+            comment_count=post.comments,
+            like_count=post.voteups,
+            favorite_count=post.favorites,
+            extra={"info": "想法"},
         )
 
     def _build_author(self, author: AuthorData | None, page: Page) -> Author | None:
@@ -439,28 +437,21 @@ class ZhihuParser(BaseParser):
             if author.avatar_url
             else None,
             description=normalize_text(author.headline),
+            source_id=author.source_id,
+            profile_url=f"{BASE_URL}{author.profile_path}"
+            if author.profile_path
+            else None,
         )
 
-    def _build_send_groups(
-        self,
-        blocks: list[BodyItem],
-        page: Page,
-        *,
-        header: str,
-        text_in_card: bool = False,
-        forward_full_text: bool = False,
-    ) -> tuple[list[Content], list[SendGroup]]:
-        """Build the ordered body and its chat delivery groups.
+    def _build_contents(self, blocks: list[BodyItem], page: Page) -> list[Content]:
+        """Build the ordered body.
 
         Args:
             blocks: Ordered body blocks, including any section heading.
             page: The fetched page with its request headers and browser profile.
-            header: Metadata shown before the forwarded body.
-            text_in_card: Whether the body is displayed in a standalone card.
-            forward_full_text: Whether to forward the full body after a truncated card.
 
         Returns:
-            Body contents in document order and their send groups.
+            Body contents in document order.
         """
         contents: list[Content] = []
         for block in blocks:
@@ -488,11 +479,7 @@ class ZhihuParser(BaseParser):
                     if block.cover_url
                     else None
                 )
-                contents.append(
-                    VideoContent(
-                        source, cover=cover, format="mp4" if is_playlist else ""
-                    )
-                )
+                contents.append(VideoContent(source, cover=cover))
             elif block.kind == "image":
                 contents.append(
                     ImageContent(
@@ -507,48 +494,7 @@ class ZhihuParser(BaseParser):
                     )
                 )
             elif block.value.strip():
-                if block.kind == "quote":
-                    quote = "\n".join(
-                        line[1:].removeprefix(" ") for line in block.value.splitlines()
-                    )
-                    contents.append(QuoteContent(quote))
-                else:
-                    contents.append(TextContent(block.value.strip()))
+                component = MarkdownContent if block.kind == "markdown" else TextContent
+                contents.append(component(block.value.strip()))
 
-        primary: list[Content] = []
-        videos: list[VideoContent] = []
-        send_text = not text_in_card or forward_full_text
-        pending = [header] if send_text and header else []
-
-        def flush_text() -> None:
-            text = join_sections(pending)
-            pending.clear()
-            while forward_full_text and len(text) > _FORWARD_TEXT_LIMIT:
-                end = text.rfind("\n", 0, _FORWARD_TEXT_LIMIT + 1)
-                if end < _FORWARD_TEXT_LIMIT // 2:
-                    end = _FORWARD_TEXT_LIMIT
-                primary.append(TextContent(text[:end]))
-                text = text[end:]
-            if text:
-                primary.append(TextContent(text))
-
-        for content in contents:
-            if isinstance(content, ImageContent):
-                flush_text()
-                primary.append(content)
-            elif isinstance(content, VideoContent):
-                videos.append(content)
-            elif send_text and isinstance(content, TextContent):
-                pending.append(content.text)
-            elif send_text and isinstance(content, QuoteContent):
-                pending.append(content.plain_text)
-        flush_text()
-
-        groups = []
-        if text_in_card:
-            if primary:
-                groups.append(SendGroup(contents=primary, render_card=True))
-        elif primary:
-            groups.append(SendGroup(contents=primary, render_card=True))
-        groups.extend(SendGroup(contents=[video]) for video in videos)
-        return contents, groups
+        return contents

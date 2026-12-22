@@ -6,8 +6,7 @@ from typing import ClassVar
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
-from bs4.element import Comment as HtmlComment
-from bs4.element import NavigableString, Tag
+from bs4.element import Tag
 
 from ...config import PluginConfig
 from ...constants import COMMON_HEADER
@@ -22,14 +21,12 @@ from ...login.qr import QRLogin
 from ...models import (
     Author,
     Comment,
-    Content,
     ImageContent,
-    ParseResult,
     Platform,
-    SendGroup,
-    TextContent,
+    Post,
     VideoContent,
 )
+from ...utils.article import article_contents
 from ...utils.comments import html_comment_content
 from ...utils.cookie import CookieJar
 from ...utils.url import is_trusted_https_url
@@ -58,7 +55,7 @@ class TiebaParser(BaseParser):
         "tieba.baidu.com/p/",
         r"(?<![\w.@/-])(?:https?://)?tieba\.baidu\.com/p/(?P<id>\d{1,24})(?![\w])",
     )
-    async def _parse_thread(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse_thread(self, searched: re.Match[str]) -> Post:
         thread_id = searched["id"]
         url = f"https://tieba.baidu.com/p/{thread_id}"
         cookies = self.cookies.get(path=f"/p/{thread_id}")
@@ -67,7 +64,7 @@ class TiebaParser(BaseParser):
             **COMMON_HEADER,
             "Cookie": "; ".join(f"{key}={value}" for key, value in cookies.items()),
         }
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         async with self.session.get(
             url,
             params={"see_lz": "0" if limit > 0 else "1", "pn": "1"},
@@ -129,20 +126,10 @@ class TiebaParser(BaseParser):
         if not author and (name := first.select_one(".p_author_name")):
             author = name.get_text(strip=True)
 
-        for node in body.select("script, style, noscript"):
-            node.decompose()
-        contents: list[Content] = []
-        text_parts: list[str] = []
-        video_added = False
+        seen_videos: set[str] = set()
         media_headers = {"Referer": url}
-        for node in body.descendants:
-            if isinstance(node, NavigableString) and not isinstance(node, HtmlComment):
-                text_parts.append(str(node))
-                continue
-            if not isinstance(node, Tag):
-                continue
-            if node.name in {"blockquote", "div", "li", "p", "pre", "section", "br"}:
-                text_parts.append("\n")
+
+        def parse_media(node: Tag) -> ImageContent | VideoContent | str | None:
             if node.name == "img":
                 raw_image = (
                     node.get("data-original")
@@ -154,15 +141,22 @@ class TiebaParser(BaseParser):
                     urljoin(url, raw_image) if isinstance(raw_image, str) else ""
                 )
                 if not is_trusted_https_url(media_url, self.MEDIA_DOMAINS):
-                    continue
-                media: Content = ImageContent(
+                    return None
+                return ImageContent(
                     self.downloader.download(
                         media_url, default_suffix=".jpg", headers=media_headers
                     )
                 )
-            elif node.name in {"a", "embed", "source", "video"} and not video_added:
+            elif node.name in {"a", "embed", "source", "video"}:
                 media_url = ""
-                for value in node.attrs.values():
+                attributes = list(node.attrs.values())
+                if node.name == "video":
+                    attributes.extend(
+                        value
+                        for source in node.find_all("source")
+                        for value in source.attrs.values()
+                    )
+                for value in attributes:
                     if not isinstance(value, str):
                         continue
                     for candidate in re.findall(
@@ -179,7 +173,9 @@ class TiebaParser(BaseParser):
                     if media_url:
                         break
                 if not media_url:
-                    continue
+                    return None
+                if media_url in seen_videos:
+                    return None if node.name == "a" else ""
                 source = (
                     self.ytdlp.download(media_url, headers=media_headers)
                     if urlsplit(media_url).path.lower().endswith(".m3u8")
@@ -187,44 +183,40 @@ class TiebaParser(BaseParser):
                         media_url, default_suffix=".mp4", headers=media_headers
                     )
                 )
-                media = VideoContent(source)
-                video_added = True
-            else:
-                continue
-            if text := "".join(text_parts).strip():
-                contents.append(TextContent(text))
-            text_parts.clear()
-            contents.append(media)
-        if text := "".join(text_parts).strip():
-            contents.append(TextContent(text))
+                seen_videos.add(media_url)
+                return VideoContent(source)
+            return None
+
+        contents = article_contents(
+            body,
+            url,
+            self.MEDIA_DOMAINS,
+            self.downloader,
+            markdown=True,
+            parse_special=parse_media,
+        )
         comments = []
-        if limit > 0:
-            for row in page.select(".l_post")[1:]:
-                if (reply := row.select_one(".d_post_content")) is None:
-                    continue
-                text, pictures = html_comment_content(
-                    str(reply), url, self.MEDIA_DOMAINS, self.downloader
+        for row in page.select(".l_post")[1:]:
+            if (reply := row.select_one(".d_post_content")) is None:
+                continue
+            reply_contents = html_comment_content(
+                str(reply), url, self.MEDIA_DOMAINS, self.downloader
+            )
+            if not reply_contents:
+                continue
+            name = row.select_one(".p_author_name")
+            comments.append(
+                Comment(
+                    author=name.get_text(strip=True) if name else "",
+                    contents=reply_contents,
                 )
-                if not text and not pictures:
-                    continue
-                name = row.select_one(".p_author_name")
-                comments.append(
-                    Comment(
-                        author=name.get_text(strip=True) if name else "",
-                        text=text,
-                        pictures=pictures,
-                    )
-                )
-                if len(comments) >= limit:
-                    break
-        return self.result(
+            )
+        return Post(
+            platform=self.platform,
+            source_id=thread_id,
             url=url,
             title=title.get_text(strip=True) if title else f"贴吧帖子 {thread_id}",
             author=Author(author) if author else None,
-            text="\n".join(
-                item.text for item in contents if isinstance(item, TextContent)
-            ),
             contents=contents,
             comments=comments,
-            send_groups=[SendGroup(contents=contents, render_card=False)],
         )

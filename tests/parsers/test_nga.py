@@ -8,8 +8,14 @@ from aiohttp import CookieJar
 from yarl import URL
 
 from data.plugins.astrbot_plugin_parser.core.exception import ContentUnavailableError
+from data.plugins.astrbot_plugin_parser.core.models import ImageContent
 from data.plugins.astrbot_plugin_parser.core.parsers.nga import NGAParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -35,8 +41,8 @@ async def test_thread_extracts_author_and_expands_relative_images(
     assert result.url == f"https://bbs.nga.cn/read.php?tid={thread_id}"
     assert result.title == "Thread title"
     assert result.author and result.author.name == "Alice"
-    assert result.text == "Thread body"
-    assert len(result.img_contents) == 1
+    assert body_text(result) == "Thread body"
+    assert len(contents_of_type(result, ImageContent)) == 1
     assert download_calls(downloader, ".jpg")[-1].args == (
         "https://img.nga.cn/attachments/2026/photo.jpg",
     )
@@ -47,7 +53,9 @@ async def test_thread_reads_replies_and_nested_comments_from_linked_page(
     make_parser, http, response
 ):
     parser = make_parser(NGAParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
+    main_text = "首帖" * 260
+    reply_text = "正文" * 260
     payload = {
         "data": {
             "__T": {"replies": 21},
@@ -56,9 +64,12 @@ async def test_thread_reads_replies_and_nested_comments_from_linked_page(
                 "0": {
                     "lou": 20,
                     "authorid": 7,
-                    "content": "[b]第二页[/b]<br />正文",
+                    "content": f"[b]第二页[/b]<br />{reply_text}",
                     "alterinfo": "literal\ttab",
-                    "comment": [{"authorid": 8, "content": "楼中楼"}],
+                    "comment": [
+                        {"authorid": 8, "content": "楼中楼"},
+                        {"authorid": 7, "content": "另一条楼中楼"},
+                    ],
                 },
                 "1": {"lou": 21, "authorid": 8, "content": "超出展示限制"},
             },
@@ -66,20 +77,22 @@ async def test_thread_reads_replies_and_nested_comments_from_linked_page(
     }
     http.get.side_effect = [
         response(
-            html='<h1 id="postsubject0">主题</h1><div id="postcontent0">首帖</div>'
+            html=f'<h1 id="postsubject0">主题</h1><div id="postcontent0">{main_text}</div>'
         ),
         response(html=json.dumps(payload, ensure_ascii=False).replace(r"\t", "\t")),
     ]
 
     result = await parser.parse(*parser.search_url(CASES["nga"]["thread"].url))
 
-    assert result.text == "首帖"
+    assert body_text(result) == main_text
     assert result.comment_count == 21
     assert [(reply.author, reply.text) for reply in result.comments] == [
-        ("楼主", "第二页\n正文")
+        ("楼主", f"第二页\n{reply_text}"),
+        ("回复者", "超出展示限制"),
     ]
     assert [(reply.author, reply.text) for reply in result.comments[0].replies] == [
-        ("回复者", "楼中楼")
+        ("回复者", "楼中楼"),
+        ("楼主", "另一条楼中楼"),
     ]
     assert URL(http.get.call_args.args[0]).query["page"] == "2"
 
@@ -89,7 +102,7 @@ async def test_thread_keeps_main_post_when_comments_are_unavailable(
     make_parser, http, response
 ):
     parser = make_parser(NGAParser)
-    parser.cfg.rules.max_comments = 3
+    parser.cfg.collection.max_comments = 3
     http.get.side_effect = [
         response(
             html='<h1 id="postsubject0">主题</h1><div id="postcontent0">首帖</div>'
@@ -100,7 +113,7 @@ async def test_thread_keeps_main_post_when_comments_are_unavailable(
     result = await parser.parse(*parser.search_url(CASES["nga"]["bbs_domain"].url))
 
     assert result.title == "主题"
-    assert result.text == "首帖"
+    assert body_text(result) == "首帖"
     assert not result.comments
 
 
@@ -109,7 +122,7 @@ async def test_comment_avatars_use_embedded_or_deferred_guest_lookup(
     make_parser, http, response, downloader
 ):
     parser = make_parser(NGAParser)
-    parser.cfg.rules.max_comments = 4
+    parser.cfg.collection.max_comments = 4
     embedded = "https://img4.nga.cn/avatars/embedded.png"
     fallback = "https://img.nga.cn/avatars/lookup.jpg"
     payload = {
@@ -142,6 +155,9 @@ async def test_comment_avatars_use_embedded_or_deferred_guest_lookup(
     assert lookup.avatar is lookup.replies[0].avatar
     assert anonymous.avatar is None
 
+    path = downloader.download.return_value.path
+    assert path is not None
+    path.write_bytes(b"avatar")
     assert direct.avatar and await direct.avatar.get_path()
     assert http.get.call_count == 2
     assert lookup.avatar and await lookup.avatar.get_path()
@@ -177,16 +193,29 @@ async def test_guest_search_filters_and_deduplicates_across_board_pages(
                 {"data": {"__T": [first, {"tid": 101, "subject": "Unrelated"}]}}
             )
         ),
-        response(html=json.dumps({"data": {"__T": {"0": first, "1": second}}})),
+        response(
+            html=json.dumps(
+                {
+                    "data": {
+                        "__T": {
+                            "0": first,
+                            "1": second,
+                            "2": {"tid": 300, "subject": "More wow results"},
+                        }
+                    }
+                }
+            )
+        ),
     ]
 
     results = await parser.search("fid:-7 wow", count=2)
 
-    assert [(result.item_id, result.title) for result in results] == [
+    assert [(result.source_id, result.title) for result in results] == [
         ("100", "WOW & Friends"),
         ("200", "New wow guide"),
+        ("300", "More wow results"),
     ]
-    assert results[1].author == "Alice"
+    assert results[1].author.name == "Alice"
     assert parser.search_url(results[1].url)[1]["tid"] == "200"
     requests = [URL(call.args[0]).query for call in http.get.call_args_list]
     assert [query["fid"] for query in requests] == ["-7"] * 4

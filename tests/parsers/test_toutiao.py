@@ -7,13 +7,20 @@ from urllib.parse import quote
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.models import (
+    ImageContent,
+    MarkdownContent,
     StickerContent,
     TextContent,
+    VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import (
     ToutiaoParser,
 )
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -53,7 +60,7 @@ async def test_toutiao_preserves_the_public_playback_query(
         *parser.search_url("https://www.toutiao.com/video/12345/")
     )
 
-    assert len(result.video_contents) == 1
+    assert len(contents_of_type(result, VideoContent)) == 1
     assert str(http.get.call_args.args[0]) == f"https://vod.bytedanceapi.com/?{query}"
     assert download_calls(parser.downloader, ".mp4")[-1].args == (video_url,)
 
@@ -71,9 +78,10 @@ async def test_toutiao_micro_post_reads_thread_base(make_parser, http, body_resp
     http.get.side_effect = [body_response(f"<script>{state}</script>")]
     result = await parser.parse(*parser.search_url("https://m.toutiao.com/w/12345/"))
 
-    assert result.text == "Post"
+    assert isinstance(result.contents[0], TextContent)
+    assert body_text(result) == "Post"
     assert result.author and result.author.name == "Ada"
-    assert len(result.img_contents) == 1
+    assert len(contents_of_type(result, ImageContent)) == 1
     http.request.assert_not_called()
 
 
@@ -83,7 +91,7 @@ async def test_toutiao_reads_optional_public_comments(
     make_parser, http, body_response, downloader, available
 ):
     parser = make_parser(ToutiaoParser)
-    parser.cfg.rules.max_comments = 2
+    parser.cfg.collection.max_comments = 2
     article_id = "1234567890123456789"
     url = f"https://www.toutiao.com/article/{article_id}/"
     avatar_url = "https://p3-sign.toutiaoimg.com/avatar.png?x-signature=a%2Fb%3D"
@@ -121,7 +129,8 @@ async def test_toutiao_reads_optional_public_comments(
 
     result = await parser.parse(*parser.search_url(url))
 
-    assert result.text == "Article body"
+    assert isinstance(result.contents[0], MarkdownContent)
+    assert body_text(result) == "Article body"
     http.request.assert_called_once()
     assert http.request.call_args.args == (
         "GET",
@@ -133,7 +142,7 @@ async def test_toutiao_reads_optional_public_comments(
     assert params["count"] == 2
     if available:
         assert result.comment_count == 12
-        comment, second_comment = result.comments
+        comment, second_comment, third_comment = result.comments
         assert (comment.author, comment.text) == ("Ada", "First comment")
         assert (comment.timestamp, comment.like_count, comment.reply_count) == (
             1700000000,
@@ -143,6 +152,7 @@ async def test_toutiao_reads_optional_public_comments(
         assert comment.avatar is downloader.download.return_value
         downloader.download.assert_called_once_with(avatar_url, default_suffix=".jpg")
         assert (second_comment.text, second_comment.avatar) == ("Second comment", None)
+        assert third_comment.text == "Third comment"
     else:
         assert result.comments == []
         assert result.comment_count is None
@@ -154,7 +164,7 @@ async def test_toutiao_restores_inline_comment_stickers(
     make_parser, http, body_response, response, downloader, catalog_available
 ):
     parser = make_parser(ToutiaoParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     state = quote(json.dumps({"articleInfo": {"gid": "12345", "content": "Body"}}))
     text = "前缀[捂脸]中间[未知标记][捂脸]"
     comments = {"err_no": 0, "data": [{"comment": {"text": text}}]}
@@ -175,11 +185,11 @@ async def test_toutiao_restores_inline_comment_stickers(
     assert comment.text == text
     assert http.request.call_count == 2
     if catalog_available:
-        prefix, first, middle, second = comment.body
+        prefix, first, middle, second = comment.contents
         assert isinstance(prefix, TextContent) and prefix.text == "前缀"
         assert isinstance(middle, TextContent) and middle.text == "中间[未知标记]"
         assert isinstance(first, StickerContent) and isinstance(second, StickerContent)
-        assert first.fallback_text == second.fallback_text == "[捂脸]"
+        assert first.alt == second.alt == "[捂脸]"
         assert first.source is second.source
         downloader.download.assert_called_once_with(
             "https://lf-tt-sourcecdn-tos.bytegecko.com/obj/byte-gurd-source/1381/"
@@ -187,5 +197,6 @@ async def test_toutiao_restores_inline_comment_stickers(
             default_suffix=".png",
         )
     else:
-        assert comment.body == ()
+        (fallback,) = comment.contents
+        assert isinstance(fallback, TextContent) and fallback.text == text
         downloader.download.assert_not_called()

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from PIL import Image
 from yarl import URL
 
 from data.plugins.astrbot_plugin_parser.core.exception import (
@@ -16,15 +17,23 @@ from data.plugins.astrbot_plugin_parser.core.models import (
     ImageContent,
     LivePhotoContent,
     LoginStatus,
+    MarkdownContent,
+    MediaSource,
+    StickerContent,
     TextContent,
+    VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.xiaoheihe import XiaoheiheParser
 from data.plugins.astrbot_plugin_parser.core.parsers.xiaoheihe import login as qr_login
 from data.plugins.astrbot_plugin_parser.core.parsers.xiaoheihe.post import (
-    parse_body_segments,
+    parse_body_contents,
 )
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -36,8 +45,6 @@ async def test_post_preserves_inline_image_order(
     parser = make_parser(
         XiaoheiheParser,
         cookies="x_xhh_tokenid=Btest-device",
-        show_body_text=True,
-        mixed_layout=True,
     )
     photo = (
         "https://imgheybox1.max-c.com/live/photo.webp"
@@ -55,7 +62,7 @@ async def test_post_preserves_inline_image_order(
                         "user": {"username": "Alice"},
                         "text": json.dumps(
                             [
-                                {"text": "<p>Before</p>"},
+                                {"text": "<blockquote>Before</blockquote>"},
                                 {
                                     "type": "img",
                                     "url": f"{photo}?imageMogr2/thumbnail/850x",
@@ -79,15 +86,14 @@ async def test_post_preserves_inline_image_order(
     assert result.title == "Sample post"
     assert result.author and result.author.name == "Alice"
     before, image, after = result.contents
-    assert isinstance(before, TextContent) and before.text == "Before"
+    assert isinstance(before, MarkdownContent) and before.text == "> Before"
     if live:
         assert isinstance(image, LivePhotoContent)
-        assert image.url == clip
+        assert image.source.url == clip
         assert isinstance(image.preview, ImageContent)
     else:
         assert isinstance(image, ImageContent)
-    assert isinstance(after, TextContent) and after.text == "After"
-    assert result.send_groups[0].contents == result.contents
+    assert isinstance(after, MarkdownContent) and after.text == "After"
     assert download_calls(downloader, ".jpg")[-1].args == (photo,)
     assert http.get.call_args.args == ("https://api.xiaoheihe.cn/bbs/app/link/tree",)
     request = http.get.call_args.kwargs
@@ -97,16 +103,93 @@ async def test_post_preserves_inline_image_order(
     http.post.assert_not_called()
 
 
-def test_post_body_images_require_https_cdn():
+@pytest.mark.asyncio
+async def test_post_requests_limited_comments_and_keeps_the_returned_batch(
+    make_parser, http, response, downloader, tmp_path
+):
+    parser = make_parser(XiaoheiheParser)
+    parser.cfg.collection.max_comments = 1
+    token = "[cube_滑稽]"
+    unknown = "[cube_尚未收录]"
+    first = f"First {token} comment {unknown}"
+    replies = [token, *(f"Reply {index}" for index in range(5))]
+    sheet_url = "https://imgheybox.max-c.com/heybox_web/emoji/cube/cube_emoji_v37.png"
+    sheet_path = tmp_path / "sprite.png"
+    with Image.new("RGBA", (60, 190)) as sprite:
+        sprite.paste((255, 40, 20, 255), (30, 20, 40, 30))
+        sprite.save(sheet_path)
+    load_sheet = AsyncMock(return_value=sheet_path)
+    downloader.download.return_value = MediaSource.from_url(sheet_url, load_sheet)
+    http.get.side_effect = [
+        response(
+            {
+                "status": "ok",
+                "result": {"link": {"title": "Sample post", "text": "Body"}},
+            }
+        ),
+        response(
+            {
+                "status": "ok",
+                "result": {
+                    "comment": {
+                        "comments": [
+                            {
+                                "comment": [
+                                    {"text": first, "user": {}},
+                                    *({"text": text, "user": {}} for text in replies),
+                                ]
+                            },
+                            {"comment": [{"text": "Also returned", "user": {}}]},
+                        ]
+                    }
+                },
+            }
+        ),
+    ]
+
+    url = CASES["xiaoheihe"]["post"].url
+    post = await parser.parse(*parser.search_url(url))
+
+    comment, other = post.comments
+    assert (comment.text, other.text) == (first, "Also returned")
+    assert [reply.text for reply in comment.replies] == replies
+    before, sticker, after = comment.contents
+    assert isinstance(before, TextContent) and before.text == "First "
+    assert (
+        isinstance(sticker, StickerContent)
+        and sticker.alt == token
+        and not sticker.block
+    )
+    assert isinstance(after, TextContent) and after.text == f" comment {unknown}"
+    (reply_sticker,) = comment.replies[0].contents
+    assert isinstance(reply_sticker, StickerContent)
+    assert reply_sticker.source is sticker.source
+    downloader.download.assert_called_once_with(sheet_url, default_suffix=".png")
+    load_sheet.assert_not_awaited()
+    with Image.open(await sticker.source.get_path()) as tile:
+        assert tile.size == (10, 10)
+        assert tile.getpixel((0, 0)) == (255, 40, 20, 255)
+    load_sheet.assert_awaited_once()
+    assert http.get.call_count == 2
+    assert http.get.call_args.kwargs["params"]["limit"] == 1
+
+
+def test_post_body_images_require_https_cdn(downloader):
     safe = "https://imgheybox.max-c.com/bbs/photo.jpg"
     unsafe = "https://media.example.invalid/bbs/photo.jpg"
     blocks = [
         {"type": "img", "url": unsafe},
         {"type": "img", "url": safe.replace("https:", "http:")},
         {"type": "html", "text": f'<img src="{unsafe}"><img src="{safe}">'},
+        {"type": "img", "url": f"{safe}?imageMogr2/thumbnail/850x"},
     ]
 
-    assert [segment.value for segment in parse_body_segments(blocks)] == [safe]
+    contents = parse_body_contents(
+        blocks, "https://www.xiaoheihe.cn/app/bbs/link/12345", downloader
+    )
+    (image,) = contents
+    assert isinstance(image, ImageContent)
+    downloader.download.assert_called_once_with(safe, default_suffix=".jpg")
 
 
 @pytest.mark.asyncio
@@ -124,11 +207,50 @@ async def test_shared_session_does_not_keep_response_cookies(make_parser_config)
 
 
 @pytest.mark.asyncio
+async def test_game_keeps_all_distinct_videos(make_parser, http, response, downloader):
+    parser = make_parser(XiaoheiheParser)
+    first = "https://videoheybox.max-c.com/intro.mp4"
+    second = "https://videoheybox.max-c.com/gameplay.m3u8"
+    third = "https://videoheybox.max-c.com/trailer.mp4"
+    state = [
+        {
+            "appid": "sample",
+            "name": "Game",
+            "video_url": first,
+            "score": "9.3",
+            "comment_stats": {"score_comment": "123"},
+        }
+    ]
+    http.get.side_effect = [
+        response(
+            html=f'<script id="__NUXT_DATA__">{json.dumps(state)}</script>'
+            f'<video src="{second}"></video><video src="{third}"></video>'
+        )
+    ]
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
+        url, AsyncMock()
+    )
+    url = "https://www.xiaoheihe.cn/app/topic/game/steam/sample"
+
+    result = await parser.parse(*parser.search_url(url))
+
+    assert "info" not in result.extra
+    assert result.extra["platform_metrics"] == {
+        "rating": {"value": 9.3, "vote_count": 123}
+    }
+    assert [video.source.url for video in contents_of_type(result, VideoContent)] == [
+        first,
+        second,
+        third,
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("wrapped", [False, True], ids=["top-level", "wrapped"])
 async def test_guest_post_resolves_live_photo_and_video(
     make_parser, http, response, downloader, wrapped
 ):
-    parser = make_parser(XiaoheiheParser, show_body_text=True)
+    parser = make_parser(XiaoheiheParser)
     clip_url = "https://imgheybox.max-c.com/live/photo/video.mov"
     video_url = "https://videoheybox.max-c.com/post.mp4"
     http.get.side_effect = [
@@ -166,11 +288,11 @@ async def test_guest_post_resolves_live_photo_and_video(
 
     assert result.title == "Guest post"
     assert result.author and result.author.name == "Alice"
+    assert "info" not in result.extra
     before, photo, after, video = result.contents
-    assert isinstance(before, TextContent) and before.text == "Before"
-    assert isinstance(photo, LivePhotoContent) and photo.url == clip_url
+    assert isinstance(before, MarkdownContent) and before.text == "Before"
+    assert isinstance(photo, LivePhotoContent) and photo.source.url == clip_url
     assert isinstance(after, TextContent) and after.text == "After"
-    assert result.send_groups[1].contents == [video]
     assert result.extra["video_url"] == video_url
     assert (video_url,) in [call.args for call in download_calls(downloader, ".mp4")]
     assert [call.args[0] for call in http.get.call_args_list] == [

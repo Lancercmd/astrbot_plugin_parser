@@ -7,8 +7,9 @@ import msgspec
 from aiohttp import ClientSession
 from yarl import URL
 
+from ...downloaders import AiohttpDownloader
 from ...exception import LoginRequiredError, ParseException, VerificationRequiredError
-from ...models import SearchResult
+from ...models import Author, ImageContent, Platform, Post
 from ...utils.comments import parse_comment_count
 from ...utils.cookie import CookieJar, is_safe_cookie_value
 from ...utils.url import is_trusted_https_url
@@ -21,8 +22,15 @@ COVER_DOMAINS = ("kuaishou.com", "kwai.net", "yximgs.com", "kwimgs.com")
 
 
 async def search_works(
-    session: ClientSession, cookies: CookieJar, keyword: str, page: int, count: int
-) -> list[SearchResult]:
+    session: ClientSession,
+    cookies: CookieJar,
+    keyword: str,
+    page: int,
+    count: int,
+    *,
+    platform: Platform,
+    downloader: AiohttpDownloader,
+) -> list[Post]:
     """Fetch a page of matching works from the Kuaishou website.
 
     Args:
@@ -30,7 +38,9 @@ async def search_works(
         cookies: Parser cookie jar containing the configured website session.
         keyword: Search terms.
         page: One-based page number.
-        count: Maximum results per page.
+        count: Number of candidates to seek before stopping cursor requests.
+        platform: The platform recorded on the returned posts.
+        downloader: The parser's downloader for search covers.
 
     Returns:
         Normalized works in search order.
@@ -61,11 +71,12 @@ async def search_works(
 
     signer = KuaishouSearchSigner()
     query = {"keyword": keyword, "page": "search", "webPageArea": "", "pcursor": ""}
-    low, high = (page - 1) * count, page * count
-    results: dict[str, SearchResult] = {}
+    result_page = 1
+    results: list[Post] = []
+    seen: set[str] = set()
     visited_cursors: set[str] = set()
     search_session = ""
-    while len(results) < high:
+    while True:
         body = msgspec.json.encode(query)
         signature = signer.sign(body)
         url = URL(
@@ -100,8 +111,15 @@ async def search_works(
         if not isinstance(rows, list):
             raise ParseException("Kuaishou search results have an invalid format")
         for work in rows:
-            if result := _normalize_work(work):
-                results.setdefault(result.item_id, result)
+            if result := _normalize_work(work, platform, downloader):
+                if result.source_id not in seen:
+                    seen.add(result.source_id)
+                    results.append(result)
+        if len(results) >= count:
+            if result_page == page:
+                return results
+            result_page += 1
+            results.clear()
 
         cursor = str(payload.get("pcursor") or "")
         search_session = str(payload.get("searchSessionId") or search_session)
@@ -115,10 +133,12 @@ async def search_works(
             "pcursor": cursor,
             "searchSessionId": search_session,
         }
-    return list(results.values())[low:high]
+    return results if result_page == page else []
 
 
-def _normalize_work(work: object) -> SearchResult | None:
+def _normalize_work(
+    work: object, platform: Platform, downloader: AiohttpDownloader
+) -> Post | None:
     if not isinstance(work, dict) or not isinstance(
         photo := work.get("photo", work), dict
     ):
@@ -134,18 +154,20 @@ def _normalize_work(work: object) -> SearchResult | None:
     cover = photo.get("coverUrl") or photo.get("coverUrls")
     if isinstance(cover, list) and cover:
         cover = cover[0].get("url") if isinstance(cover[0], dict) else cover[0]
-    seconds = (parse_comment_count(photo.get("duration")) or 0) // 1000
-    minutes, seconds = divmod(seconds, 60)
-    return SearchResult(
-        platform="kuaishou",
-        item_id=item_id,
+    duration_ms = parse_comment_count(photo.get("duration"))
+    return Post(
+        platform=platform,
+        contents=None,
+        source_id=item_id,
         title=str(photo.get("caption") or photo.get("title") or "").strip()
         or "快手作品",
         url=f"{SHARE_PHOTO_URL}{item_id}",
-        thumbnail=cover
+        cover=ImageContent(downloader.download(cover, default_suffix=".jpg"))
         if isinstance(cover, str) and is_trusted_https_url(cover, COVER_DOMAINS)
-        else "",
-        author=str(name or "").strip(),
-        duration=f"{minutes}:{seconds:02d}" if minutes or seconds else "",
-        play_count=parse_comment_count(photo.get("viewCount")) or 0,
+        else None,
+        author=Author(name)
+        if isinstance(name, str) and (name := name.strip())
+        else None,
+        duration=duration_ms // 1000 if duration_ms is not None else None,
+        view_count=parse_comment_count(photo.get("viewCount")),
     )

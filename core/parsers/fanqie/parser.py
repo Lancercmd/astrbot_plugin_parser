@@ -8,7 +8,14 @@ from ...config import PluginConfig
 from ...constants import COMMON_HEADER
 from ...downloaders import AiohttpDownloader
 from ...exception import ContentUnavailableError, ParseException
-from ...models import Author, ImageContent, LinkContent, ParseResult, Platform
+from ...models import (
+    Author,
+    ImageContent,
+    LinkContent,
+    Platform,
+    Post,
+    TextContent,
+)
 from ...utils.time import format_friendly_time
 from ...utils.url import is_trusted_https_url
 from ...utils.webpage import fetch_public_page
@@ -44,7 +51,7 @@ class FanqieParser(BaseParser):
         "fanqienovel.com/page/",
         rf"(?<![\w.@/-])https://(?:[\w-]+\.)?fanqienovel\.com/page/{NOVEL_ID}/?(?![\w])",
     )
-    async def _parse_book(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse_book(self, searched: re.Match[str]) -> Post:
         current = searched.group(0)
         book_id = ""
         for _ in range(6):
@@ -98,9 +105,11 @@ class FanqieParser(BaseParser):
             )
             if part
         )
-        result = self.result(
+        result = Post(
+            platform=self.platform,
             url=final_url,
             title=book.title,
+            updated_at=book.updated_at,
             author=(
                 Author(
                     book.author,
@@ -113,7 +122,7 @@ class FanqieParser(BaseParser):
                 if book.author
                 else None
             ),
-            text=text,
+            contents=[TextContent(text)] if text else [],
         )
         if is_trusted_https_url(book.cover_url, self.IMAGE_DOMAINS):
             result.contents.append(
@@ -139,14 +148,14 @@ class FanqieParser(BaseParser):
                     url=f"{self.ORIGIN}/reader/{book.latest_chapter_id}", title=title
                 )
             )
-        return self._with_chat_text(result)
+        return result
 
     @handle(
         "fanqienovel.com/reader/",
         rf"(?<![\w.@/-])https://(?:[\w-]+\.)?fanqienovel\.com/reader/({NOVEL_ID})/?"
         r"(?=$|[\s?#<>\"'\])，。！？）】])",
     )
-    async def _parse_chapter(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse_chapter(self, searched: re.Match[str]) -> Post:
         item_id = searched[1]
         path = f"/reader/{item_id}"
         html, final_url = await fetch_public_page(
@@ -165,22 +174,24 @@ class FanqieParser(BaseParser):
         author = first_text(chapter, ("author",))
         book_name = first_text(chapter, ("bookName",))
         words = positive_integer(chapter.get("chapterWordNumber"))
-        result = self.result(
+        details = " · ".join(
+            part
+            for part in (
+                f"《{book_name}》" if book_name else "",
+                f"{words:,} 字" if words else "",
+            )
+            if part
+        )
+        result = Post(
+            platform=self.platform,
             url=final_url,
             title=title,
             author=Author(author) if author else None,
-            text=" · ".join(
-                part
-                for part in (
-                    f"《{book_name}》" if book_name else "",
-                    f"{words:,} 字" if words else "",
-                )
-                if part
-            ),
+            contents=[TextContent(details)] if details else [],
             timestamp=positive_integer(chapter.get("firstPassTime")),
         )
         if book_id := chapter_id(chapter.get("bookId")):
             result.contents.append(
                 LinkContent(url=f"{self.ORIGIN}/page/{book_id}", title="作品主页")
             )
-        return self._with_chat_text(result)
+        return result

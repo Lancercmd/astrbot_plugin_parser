@@ -3,7 +3,7 @@
 import json
 from collections.abc import Iterator
 from itertools import groupby
-from re import Match, findall, fullmatch, search
+from re import Match, findall, fullmatch, search, sub
 from typing import Any, ClassVar
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -18,17 +18,18 @@ from ..models import (
     Author,
     Comment,
     Content,
+    GalleryContent,
     ImageContent,
+    MarkdownContent,
     MediaSource,
-    ParseResult,
     Platform,
-    SearchResult,
-    SendGroup,
+    Post,
     StickerContent,
     TextContent,
     VideoContent,
 )
 from ..utils.comments import catalog_comment_body, parse_comment_count
+from ..utils.markdown import escape_markdown
 from ..utils.media_files import generate_file_name
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import fetch_public_page
@@ -132,13 +133,13 @@ class TapTapParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search public TapTap community posts.
 
         Args:
             keyword: Text to search for.
             page: One-based result page.
-            count: Maximum number of results to return.
+            count: Requested page size.
 
         Returns:
             Community posts in the order returned by TapTap.
@@ -160,7 +161,7 @@ class TapTapParser(BaseParser):
                 "TapTap community search returned an invalid result list"
             )
 
-        results: list[SearchResult] = []
+        results: list[Post] = []
         seen: set[str] = set()
         for row in rows:
             match row:
@@ -172,7 +173,7 @@ class TapTapParser(BaseParser):
                 case _:
                     continue
             title = ""
-            thumbnail = ""
+            thumbnail = None
             summary = ""
             author = ""
             if isinstance(sharing := moment.get("sharing"), dict):
@@ -182,10 +183,7 @@ class TapTapParser(BaseParser):
                     summary = value.strip()
                 if isinstance(image := sharing.get("image"), dict):
                     for key in ("small_url", "url", "original_url"):
-                        if isinstance(
-                            url := image.get(key), str
-                        ) and is_trusted_https_url(url, _MEDIA_DOMAINS):
-                            thumbnail = url
+                        if thumbnail := self._image_source(image.get(key)):
                             break
             if not summary:
                 match row:
@@ -195,38 +193,23 @@ class TapTapParser(BaseParser):
                 case {"author": {"user": {"name": str(value)}}}:
                     author = value.strip()
             results.append(
-                SearchResult(
-                    platform=self.platform.name,
-                    item_id=moment_id,
+                Post(
+                    platform=self.platform,
+                    contents=None,
+                    source_id=moment_id,
                     title=title or summary or f"TapTap 动态 {moment_id}",
                     url=f"{_WEB_ORIGIN}/moment/{moment_id}",
-                    subtitle=summary if title and summary != title else "",
-                    thumbnail=thumbnail,
-                    author=author,
-                    thumbnail_via_server=bool(thumbnail),
+                    summary=summary if title and summary != title else "",
+                    cover=ImageContent(thumbnail) if thumbnail else None,
+                    author=Author(author) if author else None,
                 )
             )
             seen.add(moment_id)
-            if len(results) == count:
-                break
         return results
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Create an on-demand cover for a community post.
-
-        Args:
-            result: Search item with its optional TapTap cover URL.
-
-        Returns:
-            The cover image if a trusted URL is available.
-        """
-        if source := self._image_source(result.thumbnail):
-            return ImageContent(source)
-        return None
 
     @handle("taptap.cn/", _TAPTAP_URL)
     @handle("taptap.com/", _TAPTAP_URL)
-    async def _parse_moment(self, searched: Match[str]) -> ParseResult:
+    async def _parse_moment(self, searched: Match[str]) -> Post:
         moment_id = searched["id"]
         url = f"{_WEB_ORIGIN}/moment/{moment_id}"
         data = await self._fetch("moment/v3/detail", id=moment_id)
@@ -236,35 +219,44 @@ class TapTapParser(BaseParser):
             raise ContentUnavailableError("TapTap 动态不存在或无法公开访问")
 
         post_parts = self._rich_parts(
-            (first_post.get("contents") or {}).get("json") or []
+            (first_post.get("contents") or {}).get("json") or [], markdown=True
         )
         contents: list[Content] = []
         for is_text, items in groupby(
             post_parts, key=lambda item: isinstance(item, str)
         ):
             if is_text:
-                text = "".join(str(item) for item in items).strip()
+                text = sub(
+                    r"\n{3,}", "\n\n", "".join(str(item) for item in items)
+                ).strip()
                 if text:
-                    contents.append(TextContent(text))
+                    contents.append(MarkdownContent(text))
             else:
                 contents.extend(
                     item for item in items if isinstance(item, ImageContent)
                 )
-        image_urls = {item.url for item in contents if isinstance(item, ImageContent)}
+        image_urls = {
+            item.source.url for item in contents if isinstance(item, ImageContent)
+        }
         for images in (
             first_post.get("images"),
             first_post.get("footer_images"),
         ):
             if not isinstance(images, list):
                 continue
+            attachments: list[ImageContent] = []
             for image in images:
                 if not isinstance(image, dict):
                     continue
                 url_candidate = image.get("original_url") or image.get("url")
                 if isinstance(url_candidate, str) and url_candidate not in image_urls:
                     if source := self._image_source(url_candidate):
-                        contents.append(ImageContent(source))
+                        attachments.append(ImageContent(source))
                         image_urls.add(source.url)
+            if len(attachments) > 1:
+                contents.append(GalleryContent(tuple(attachments)))
+            else:
+                contents.extend(attachments)
 
         topic = moment.get("topic") or {}
         if video_id := (topic.get("pin_video") or {}).get("video_id"):
@@ -306,7 +298,6 @@ class TapTapParser(BaseParser):
                                 (video.get("raw_cover") or {}).get("url")
                             ),
                             duration=(video.get("info") or {}).get("duration") or 0,
-                            format="mp4",
                         )
                     )
                     break
@@ -318,7 +309,7 @@ class TapTapParser(BaseParser):
         name = user.get("name")
         comments = []
         total = parse_comment_count(moment.get("comments"))
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         if limit > 0:
             try:
                 comment_data = await self._fetch(
@@ -340,30 +331,22 @@ class TapTapParser(BaseParser):
                     sticker_sources: dict[str, MediaSource] = {}
                     comments = [
                         self._read_comment(row, sticker_sources, include_replies=True)
-                        for row in rows[:limit]
+                        for row in rows
                         if isinstance(row, dict)
                     ]
-        result = self.result(
+        return Post(
+            platform=self.platform,
+            source_id=moment_id,
             url=url,
             title=title,
             author=Author(name, avatar=self._image_source(user.get("avatar")))
             if name
             else None,
             timestamp=moment.get("created_time"),
-            text="\n".join(
-                item.text for item in contents if isinstance(item, TextContent)
-            ),
             contents=contents,
             comments=comments,
             comment_count=total,
         )
-        if contents:
-            if self.cfg.send.render_card:
-                items = [item for item in contents if not isinstance(item, TextContent)]
-            else:
-                items = [TextContent(result.header or title), *contents]
-            result.send_groups.append(SendGroup(contents=items))
-        return result
 
     def _read_comment(
         self,
@@ -382,7 +365,9 @@ class TapTapParser(BaseParser):
             else []
         )
         pictures = {
-            part.url: part.origin for part in parts if isinstance(part, ImageContent)
+            part.source.url: part.source
+            for part in parts
+            if isinstance(part, ImageContent)
         }
         body: list[TextContent | StickerContent] = []
         for is_text, items in groupby(
@@ -399,7 +384,6 @@ class TapTapParser(BaseParser):
                         self.downloader,
                         sticker_sources,
                     )
-                    or (TextContent(text),)
                 )
             else:
                 body.extend(part for part in items if isinstance(part, StickerContent))
@@ -419,19 +403,20 @@ class TapTapParser(BaseParser):
         return Comment(
             author=str(author.get("name") or ""),
             avatar=self._image_source(author.get("avatar")),
-            text="".join(part for part in parts if isinstance(part, str)).strip(),
-            body=tuple(
-                part for part in body if isinstance(part, StickerContent) or part.text
-            )
-            if any(isinstance(part, StickerContent) for part in body)
-            else (),
-            pictures=tuple(pictures.values()),
+            contents=(
+                *(
+                    part
+                    for part in body
+                    if isinstance(part, StickerContent) or part.text
+                ),
+                *(ImageContent(source) for source in pictures.values()),
+            ),
             timestamp=parse_comment_count(row.get("created_time")),
             like_count=parse_comment_count(row.get("ups")),
             reply_count=parse_comment_count(row.get("comments")),
             replies=tuple(
                 self._read_comment(reply, sticker_sources)
-                for reply in replies[:5]
+                for reply in replies
                 if isinstance(reply, dict)
             )
             if include_replies and isinstance(replies, list)
@@ -482,6 +467,7 @@ class TapTapParser(BaseParser):
         self,
         parts: list[dict[str, Any]],
         *,
+        markdown: bool = False,
         sticker_sources: dict[str, MediaSource] | None = None,
     ) -> Iterator[str | ImageContent | StickerContent]:
         for part in parts:
@@ -521,17 +507,23 @@ class TapTapParser(BaseParser):
                 yield ImageContent(source)
                 if part.get("type") == "tap_emoji":
                     continue
+            kind = part.get("type")
+            if markdown:
+                if kind == "horizontal-rule":
+                    yield "\n\n---\n\n"
+                    continue
+                if kind == "heading":
+                    yield "\n\n## "
+                elif kind == "list-item":
+                    yield "- "
             if isinstance(text := part.get("text"), str) and text:
-                yield text
+                yield escape_markdown(text) if markdown else text
             if isinstance(children := part.get("children"), list):
-                yield from self._rich_parts(children, sticker_sources=sticker_sources)
-            if part.get("type") in {
-                "paragraph",
-                "heading",
-                "list-item",
-                "horizontal-rule",
-            }:
-                yield "\n"
+                yield from self._rich_parts(
+                    children, markdown=markdown, sticker_sources=sticker_sources
+                )
+            if kind in {"paragraph", "heading", "list-item", "horizontal-rule"}:
+                yield "\n\n" if markdown and kind != "list-item" else "\n"
 
     def _image_source(self, url: object) -> MediaSource | None:
         if isinstance(url, str) and is_trusted_https_url(url, _MEDIA_DOMAINS):

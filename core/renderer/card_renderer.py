@@ -1,1756 +1,702 @@
-"""Render cards from parsed results."""
+"""Render ordered post previews and paginate them to fit the chat."""
 
 import asyncio
 import re
-import uuid
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from functools import lru_cache, wraps
-from io import BytesIO
-from itertools import chain, groupby
-from math import ceil, floor
+from collections import deque
+from collections.abc import Iterator
+from contextlib import aclosing
+from dataclasses import dataclass, replace
+from datetime import datetime
+from itertools import groupby, islice
+from math import isfinite
 from pathlib import Path
-from time import time
-from typing import ClassVar, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
-import aiofiles
-from apilmoji import Apilmoji, EmojiCDNSource
-from apilmoji.core import get_font_height
-from apilmoji.helper import NodeType, parse_lines
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
+import blitz_py
+from markupsafe import Markup
 
 from astrbot.api import logger
 
 from ..config import PluginConfig
 from ..models import (
-    GraphicsContent,
+    AudioContent,
+    Comment,
+    FileContent,
+    GalleryContent,
     ImageContent,
     LinkContent,
     LivePhotoContent,
+    LiveRoomContent,
+    MarkdownContent,
     MediaSource,
-    ParseResult,
     PollContent,
-    QuoteContent,
+    Post,
+    PostReferenceContent,
     StickerContent,
     TextContent,
     VideoContent,
 )
-from ..utils.time import format_friendly_time
+from ..utils.chat import (
+    format_live_details,
+    live_preview,
+    reference_heading,
+    reply_display_name,
+)
+from ..utils.counts import interaction_count_labels
+from ..utils.gallery import iter_content_items
+from ..utils.markdown import render_markdown
+from ..utils.time import format_duration, format_friendly_time
+from .images import RenderImage, read_image
+from .theme import load_theme
 
-P = ParamSpec("P")
-T = TypeVar("T")
+if TYPE_CHECKING:
+    from ..service import ParserService
 
-Color = tuple[int, int, int]
-PILImage = Image.Image
-
-
-def suppress_exception[**P, T](
-    func: Callable[P, T],
-) -> Callable[P, T | None]:
-    @wraps(func)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> T | None:
-        try:
-            return func(*args, **kwargs)
-        except Exception as e:
-            logger.debug(f"{func.__name__} failed: {e}")
-            return None
-
-    return wrapper
+type _Block = Markup | TextContent
 
 
-def suppress_exception_async[**P, T](
-    func: Callable[P, Awaitable[T]],
-) -> Callable[P, Awaitable[T | None]]:
-    @wraps(func)
-    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T | None:
-        try:
-            return await func(*args, **kwargs)
-        except Exception as e:
-            logger.debug(f"{func.__name__} failed: {e}")
-            return None
+class _ImageDescription(TextContent):
+    """Visible text associated with an image."""
 
-    return wrapper
+    __slots__ = ()
 
 
-@dataclass(eq=False, frozen=True, slots=True)
-class FontInfo:
-    font: ImageFont.FreeTypeFont
-    line_height: int
-    pixel_size: int
+class _VideoSummary(TextContent):
+    """Video description styled separately from the post body."""
 
-    def __hash__(self) -> int:
-        return hash((id(self.font), self.line_height, self.pixel_size))
-
-    @lru_cache(maxsize=400)
-    def get_char_width(self, char: str) -> int:
-        return int(self.font.getlength(char))
-
-    def get_char_width_fast(self, char: str) -> int:
-        if "\u4e00" <= char <= "\u9fff":
-            return self.pixel_size
-        else:
-            return self.get_char_width(char)
-
-    def get_text_width(self, text: str) -> int:
-        if not text:
-            return 0
-
-        total_width = 0
-        for char in text:
-            total_width += self.get_char_width_fast(char)
-        return total_width
+    __slots__ = ()
 
 
-@dataclass(eq=False, frozen=True, slots=True)
-class FontSet:
-    _FONT_SIZES = (
-        ("name", 28),
-        ("title", 30),
-        ("text", 24),
-        ("extra", 24),
-        ("comment_author", 22),
-        ("comment_meta", 18),
-        ("indicator", 60),
-    )
+class _VideoAISummary(_VideoSummary):
+    """AI summary with a separate section label."""
 
-    name_font: FontInfo
-    title_font: FontInfo
-    text_font: FontInfo
-    extra_font: FontInfo
-    comment_author_font: FontInfo
-    comment_meta_font: FontInfo
-    indicator_font: FontInfo
-
-    @classmethod
-    def new(cls, font_data: bytes):
-        font_infos: dict[str, FontInfo] = {}
-        for name, size in cls._FONT_SIZES:
-            font = ImageFont.truetype(BytesIO(font_data), size)
-            font_infos[f"{name}_font"] = FontInfo(
-                font=font,
-                line_height=get_font_height(font),
-                pixel_size=size,
-            )
-        return FontSet(**font_infos)
-
-
-@dataclass(eq=False, frozen=True, slots=True)
-class SectionData:
-    height: int
-
-
-@dataclass(eq=False, frozen=True, slots=True)
-class HeaderSectionData(SectionData):
-    avatar: PILImage | None
-    name_lines: list[str]
-    time_lines: list[str]
-    text_height: int
-
-
-@dataclass(eq=False, frozen=True, slots=True)
-class TitleSectionData(SectionData):
-    lines: list[str]
-
-
-@dataclass(eq=False, frozen=True, slots=True)
-class CoverSectionData(SectionData):
-    cover_img: PILImage
-
-
-@dataclass(eq=False, frozen=True, slots=True)
-class TextSectionData(SectionData):
-    lines: list[str]
-
-
-@dataclass(eq=False, frozen=True, slots=True)
-class QuoteSectionData(SectionData):
-    lines: list[str]
-
-
-@dataclass(eq=False, frozen=True, slots=True)
-class ExtraSectionData(SectionData):
-    lines: list[str]
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True)
-class CommentRow:
-    author: str
-    body_lines: list[list[tuple[int, str | PILImage]] | PILImage]
-    likes: str
-    likes_offset: int
-    avatar: PILImage | None
-    pictures: list[tuple[int, int, PILImage]]
-    pictures_height: int
-    details: list[str]
-    pinned: bool
-    is_reply: bool
+class RenderedCard:
+    """Rendered pages and identities of the text blocks and images they display."""
+
+    paths: tuple[Path, ...]
+    images: frozenset[MediaSource]
+    content_ids: frozenset[int] = frozenset()
+    comment_paths: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _FittedImage:
+    src: str
+    width: int
     height: int
 
 
-@dataclass(eq=False, frozen=True, slots=True)
-class CommentsSectionData(SectionData):
-    rows: list[CommentRow]
-    title: str
+@dataclass(frozen=True, slots=True)
+class _Asset:
+    key: str
+    image: RenderImage
+
+    def fit(self, size: tuple[int, int], *, upscale: bool = False) -> _FittedImage:
+        scale = min(size[0] / self.image.width, size[1] / self.image.height)
+        if not upscale:
+            scale = min(1, scale)
+        width = max(1, round(self.image.width * scale))
+        height = max(1, round(self.image.height * scale))
+        return _FittedImage(self.key, width, height)
 
 
-@dataclass(eq=False, frozen=True, slots=True)
-class RepostSectionData(SectionData):
-    scaled_image: PILImage
+class PostCardRenderer:
+    """Render local chat cards from posts."""
 
-
-@dataclass(eq=False, frozen=True, slots=True)
-class ImageGridSectionData(SectionData):
-    images: list[PILImage]
-    cols: int
-    rows: int
-    has_more: bool
-    remaining_count: int
-
-
-@dataclass(eq=False, frozen=True, slots=True)
-class GraphicsSectionData(SectionData):
-    text_lines: list[str]
-    image: PILImage
-    alt_text: str | None = None
-
-
-@dataclass
-class RenderContext:
-    result: ParseResult
-    card_width: int
-    content_width: int
-    image: PILImage
-    draw: ImageDraw.ImageDraw
-    not_repost: bool = True
-    y_pos: int = 0
-
-
-class Renderer:
-    """Render parsed results as PNG cards.
-
-    Args:
-        config: Plugin configuration for temporary files and emoji assets.
-        load_media: Resolve a parsed media source to a usable local file.
-    """
-
-    PADDING = 25
-    AVATAR_SIZE = 80
-    AVATAR_TEXT_GAP = 15
-    MAX_COVER_WIDTH = 1000
-    MAX_COVER_HEIGHT = 800
     DEFAULT_CARD_WIDTH = 800
-    MIN_CARD_WIDTH = 400
-    SECTION_SPACING = 15
-    NAME_TIME_GAP = 5
-    AVATAR_UPSCALE_FACTOR = 2
-
-    MIN_COVER_WIDTH = 300
-    MIN_COVER_HEIGHT = 200
-    MAX_IMAGE_HEIGHT = 800
-    IMAGE_3_GRID_SIZE = 300
-    IMAGE_2_GRID_SIZE = 400
-    IMAGE_GRID_SPACING = 4
-    MAX_IMAGES_DISPLAY = 9
-    IMAGE_GRID_COLS = 3
-
-    REPOST_PADDING = 12
-    REPOST_SCALE = 0.88
-    COMMENTS_PADDING = 22
-    COMMENTS_ROW_PADDING = 14
-    COMMENTS_LINE_GAP = 6
-    COMMENT_META_GAP = 14
-    COMMENT_PIN_SIZE = 14
-    COMMENT_PIN_GAP = 5
-    COMMENT_HEART_SIZE = 14
-    COMMENT_HEART_GAP = 5
-    COMMENT_AVATAR_SIZE = 36
-    COMMENT_REPLY_AVATAR_SIZE = 26
-    COMMENT_AVATAR_GAP = 12
-    COMMENT_REPLY_INDENT = 48
-    COMMENT_REPLY_SPACING = 12
-    COMMENT_REPLY_LIMIT = 2
-    COMMENT_SINGLE_PICTURE_SIZE = (240, 180)
-    COMMENT_MULTI_PICTURE_SIZE = (144, 128)
-    COMMENT_BLOCK_STICKER_SIZE = 160
-    COMMENT_PICTURE_LIMIT = 3
-    COMMENT_PICTURE_GAP = 8
-    COMMENT_MEDIA_TIMEOUT = 3
-
-    BG_COLOR: ClassVar[Color] = (255, 255, 255)
-    TEXT_COLOR: ClassVar[Color] = (51, 51, 51)
-    HEADER_COLOR: ClassVar[Color] = (0, 122, 255)
-    EXTRA_COLOR: ClassVar[Color] = (136, 136, 136)
-    REPOST_BG_COLOR: ClassVar[Color] = (247, 247, 247)
-    REPOST_BORDER_COLOR: ClassVar[Color] = (230, 230, 230)
-    COMMENTS_DIVIDER_COLOR: ClassVar[Color] = (235, 239, 244)
-    COMMENTS_AUTHOR_COLOR: ClassVar[Color] = (51, 65, 85)
-    COMMENTS_META_COLOR: ClassVar[Color] = (89, 105, 125)
-    COMMENT_HEART_COLOR: ClassVar[Color] = (110, 110, 110)
-
-    _EMOJIS = "parser_emojis"
+    GALLERY_PREVIEW_COUNT = 9
 
     def __init__(
         self,
         config: PluginConfig,
-        load_media: Callable[[ParseResult, MediaSource], Awaitable[Path | None]],
-    ):
+        service: "ParserService",
+    ) -> None:
         self.cfg = config
-        self._load_media = load_media
-        self.EMOJI_SOURCE = EmojiCDNSource(cache_dir=self.cfg.temp_dir / self._EMOJIS)
+        self._service = service
+        self._font: bytes | None = None
+        self._logos: dict[str, bytes] = {}
 
     def load_resources(self) -> None:
-        """Load the bundled fonts and images before rendering any cards."""
-        self._load_fonts()
-        self._load_video_button()
-        self._load_platform_logos()
+        """Read the template, font and platform logos for card rendering."""
+        load_theme(self.cfg.resource_dir, "card")
+        self._font = self.cfg.font_path.read_bytes()
+        self._logos = {
+            path.stem: path.read_bytes() for path in self.cfg.logo_dir.glob("*.png")
+        }
 
-    def _load_fonts(self) -> None:
-        font_path = self.cfg.font_path
-        self.fontset = FontSet.new(font_path.read_bytes())
-        logger.debug(f"Loaded font {font_path.name}")
-
-    def _load_video_button(self) -> None:
-        with Image.open(self.cfg.video_button_path) as img:
-            self.video_button_image = img.convert("RGBA")
-        alpha = self.video_button_image.split()[-1]
-        alpha = alpha.point(lambda x: int(x * 0.3))
-        self.video_button_image.putalpha(alpha)
-
-    def _load_platform_logos(self) -> None:
-        self.platform_logos: dict[str, PILImage] = {}
-        for p in self.cfg.logo_dir.rglob("*.png"):
-            try:
-                with Image.open(p) as img:
-                    self.platform_logos[p.stem] = img.convert("RGBA")
-            except Exception:
-                continue
-
-    async def text(
-        self,
-        ctx: RenderContext,
-        xy: tuple[int, int],
-        lines: list[str],
-        font: FontInfo,
-        fill: Color,
-    ) -> int:
-        await Apilmoji.text(
-            ctx.image,
-            xy,
-            lines,
-            font.font,
-            fill=fill,
-            line_height=font.line_height,
-            source=self.EMOJI_SOURCE,
-        )
-        return font.line_height * len(lines)
-
-    async def _create_card_image(
-        self,
-        result: ParseResult,
-        not_repost: bool = True,
-    ) -> PILImage:
-        card_width = self.DEFAULT_CARD_WIDTH
-        content_width = card_width - 2 * self.PADDING
-        sections = await self._calculate_sections(result, content_width)
-        card_height = sum(section.height for section in sections)
-        card_height += self.PADDING * 2 + self.SECTION_SPACING * (len(sections) - 1)
-        bg_color = self.BG_COLOR if not_repost else self.REPOST_BG_COLOR
-        image = Image.new(
-            "RGB",
-            (card_width, card_height),
-            bg_color,
-        )
-        ctx = RenderContext(
-            result=result,
-            card_width=card_width,
-            content_width=content_width,
-            image=image,
-            draw=ImageDraw.Draw(image),
-            not_repost=not_repost,
-            y_pos=self.PADDING,
-        )
-        await self._draw_sections(ctx, sections)
-        return image
-
-    async def render_card(self, result: ParseResult) -> Path | None:
-        """Render a parsed result as a PNG card in the temporary directory.
+    async def render_card(self, post: Post) -> RenderedCard | None:
+        """Render a post in reading order and return every page.
 
         Args:
-            result: Parsed content to render.
+            post: Parsed post and its ordered content.
 
         Returns:
-            The path to the PNG card, or None if rendering fails.
+            Rendered pages and embedded media, or None on rendering failure.
         """
-        cache = self.cfg.temp_dir / f"card_{uuid.uuid4().hex}.png"
         try:
-            img = await self._create_card_image(result)
-            buf = BytesIO()
-            await asyncio.to_thread(img.save, buf, format="PNG")
-
-            async with aiofiles.open(cache, "wb") as fp:
-                await fp.write(buf.getvalue())
-            return cache
+            if self._font is None:
+                await asyncio.to_thread(self.load_resources)
+            assets = await self._load_assets(post)
+            return await asyncio.to_thread(self._render, post, assets)
         except Exception:
-            logger.error(
-                f"Failed to render card for result={result}",
-            )
+            logger.exception(f"Failed to render card for {post.platform.name}")
             return None
 
-    @suppress_exception
-    def _load_and_resize_cover(
-        self,
-        cover_path: Path | None,
-        content_width: int,
-    ) -> PILImage | None:
-        if not cover_path or not cover_path.exists():
-            return None
-
-        with Image.open(cover_path) as original_img:
-            if original_img.mode not in ("RGB", "RGBA"):
-                cover_img = original_img.convert("RGB")
-            else:
-                cover_img = original_img
-            target_width = content_width
-            if cover_img.width != target_width:
-                scale_ratio = target_width / cover_img.width
-                new_width = target_width
-                new_height = int(cover_img.height * scale_ratio)
-                if new_height > self.MAX_COVER_HEIGHT:
-                    scale_ratio = self.MAX_COVER_HEIGHT / new_height
-                    new_height = self.MAX_COVER_HEIGHT
-                    new_width = int(new_width * scale_ratio)
-
-                cover_img = cover_img.resize(
-                    (new_width, new_height),
-                    Image.Resampling.LANCZOS,
+    async def _load_assets(self, post: Post) -> dict[MediaSource, _Asset]:
+        sources: dict[MediaSource, bool] = {}
+        for related_post in (post, *post.iter_referenced_posts()):
+            if related_post.author and related_post.author.avatar:
+                sources.setdefault(related_post.author.avatar, True)
+            if related_post.cover is not None and (
+                not related_post.contents
+                or any(
+                    isinstance(item, VideoContent) and item.cover is None
+                    for item in related_post.contents
                 )
-            elif cover_img is original_img:
-                cover_img = cover_img.copy()
-
-            return cover_img
-
-    @suppress_exception
-    def _load_and_process_avatar(
-        self, avatar: Path | None, size: int
-    ) -> PILImage | None:
-        if not avatar or not avatar.exists():
-            return None
-
-        with Image.open(avatar) as original_img:
-            if original_img.mode != "RGBA":
-                avatar_img = original_img.convert("RGBA")
-            else:
-                avatar_img = original_img
-            scale = self.AVATAR_UPSCALE_FACTOR
-            temp_size = size * scale
-            avatar_img = avatar_img.resize(
-                (temp_size, temp_size),
-                Image.Resampling.LANCZOS,
-            )
-            mask = Image.new("L", (temp_size, temp_size), 0)
-            mask_draw = ImageDraw.Draw(mask)
-            mask_draw.ellipse((0, 0, temp_size - 1, temp_size - 1), fill=255)
-            output_avatar = Image.new(
-                "RGBA",
-                (temp_size, temp_size),
-                (0, 0, 0, 0),
-            )
-            output_avatar.paste(avatar_img, (0, 0))
-            output_avatar.putalpha(mask)
-            output_avatar = output_avatar.resize(
-                (size, size),
-                Image.Resampling.LANCZOS,
-            )
-
-            return output_avatar
-
-    async def _calculate_sections(
-        self, result: ParseResult, content_width: int
-    ) -> list[SectionData]:
-        sections: list[SectionData] = []
-
-        header_section = await self._calculate_header_section(result, content_width)
-        if header_section is not None:
-            sections.append(header_section)
-
-        if result.title:
-            title_lines = self._wrap_text(
-                result.title,
-                content_width,
-                self.fontset.title_font,
-            )
-            title_height = len(title_lines) * self.fontset.title_font.line_height
-            sections.append(TitleSectionData(height=title_height, lines=title_lines))
-
-        photos: list[ImageContent] = []
-        has_photos = False
-        for item in result.contents:
-            if isinstance(item, ImageContent):
-                photos.append(item)
-                has_photos = True
-            elif isinstance(item, LivePhotoContent) and item.preview is not None:
-                photos.append(item.preview)
-                has_photos = True
-            elif isinstance(item, VideoContent) and item.cover is not None:
-                photos.append(ImageContent(item.cover))
-                has_photos |= item.animated
-        if has_photos:
-            img_grid_section = await self._calculate_image_grid_section(
-                result,
-                content_width,
-                photos,
-            )
-            if img_grid_section:
-                sections.append(img_grid_section)
-        elif photos and (
-            cover_img := self._load_and_resize_cover(
-                await self._load_media(result, photos[0]),
-                content_width=content_width,
-            )
-        ):
-            sections.append(
-                CoverSectionData(height=cover_img.height, cover_img=cover_img)
-            )
-        for graphics_content in result.graphics_contents:
-            graphics_section = await self._calculate_graphics_section(
-                result, graphics_content, content_width
-            )
-            if graphics_section:
-                sections.append(graphics_section)
-
-        if result.text:
-            body = [(False, result.text)]
-            if any(isinstance(item, QuoteContent) for item in result.contents):
-                body = [
-                    (
-                        quote,
-                        "\n".join(
-                            line[1:].removeprefix(" ") if quote else line
-                            for line in lines
-                        ).strip(),
-                    )
-                    for quote, lines in groupby(
-                        result.text.splitlines(),
-                        key=lambda line: line == ">" or line.startswith("> "),
-                    )
-                ]
-            for quote, text in body:
-                if not text:
-                    continue
-                lines = self._wrap_text(
-                    text, content_width - (15 if quote else 0), self.fontset.text_font
-                )
-                section_type = QuoteSectionData if quote else TextSectionData
-                sections.append(
-                    section_type(
-                        height=len(lines) * self.fontset.text_font.line_height,
-                        lines=lines,
-                    )
-                )
-
-        for item in result.contents:
-            if not isinstance(item, (LinkContent, PollContent)):
-                continue
-            if isinstance(item, LinkContent) and item.preview is not None:
-                graphics = GraphicsContent(item.preview, text=item.plain_text)
-                if section := await self._calculate_graphics_section(
-                    result, graphics, content_width
-                ):
-                    sections.append(section)
-                    continue
-            lines = self._wrap_text(
-                item.plain_text, content_width, self.fontset.text_font
-            )
-            sections.append(
-                TextSectionData(
-                    height=len(lines) * self.fontset.text_font.line_height, lines=lines
-                )
-            )
-
-        if result.extra_info:
-            extra_lines = self._wrap_text(
-                result.extra_info,
-                content_width,
-                self.fontset.extra_font,
-            )
-            extra_height = len(extra_lines) * self.fontset.extra_font.line_height
-            sections.append(ExtraSectionData(height=extra_height, lines=extra_lines))
-
-        if result.repost:
-            repost_section = await self._calculate_repost_section(result.repost)
-            sections.append(repost_section)
-
-        if result.comments:
-            sections.append(
-                await self._calculate_comments_section(result, content_width)
-            )
-
-        return sections
-
-    async def _calculate_comments_section(
-        self, result: ParseResult, content_width: int
-    ) -> CommentsSectionData:
-        @suppress_exception_async
-        async def load_media(source: MediaSource) -> Path | None:
-            async with asyncio.timeout(self.COMMENT_MEDIA_TIMEOUT):
-                return await self._load_media(result, source)
-
-        comments = []
-        for comment in result.comments:
-            comments.append((comment, False))
-            comments.extend(
-                (reply, True) for reply in comment.replies[: self.COMMENT_REPLY_LIMIT]
-            )
-        sources = dict.fromkeys(
-            source
-            for comment, _ in comments
-            for source in chain(
-                (comment.avatar,),
-                comment.pictures[: self.COMMENT_PICTURE_LIMIT],
-                (
-                    part.source
-                    for part in comment.body
-                    if isinstance(part, StickerContent)
-                ),
-            )
-            if source is not None
-        )
-        loaded = await asyncio.gather(*(load_media(source) for source in sources))
-        paths = dict(zip(sources, loaded, strict=True))
-        width = (
-            content_width
-            - 2 * self.COMMENTS_PADDING
-            - self.COMMENT_AVATAR_SIZE
-            - self.COMMENT_AVATAR_GAP
-        )
-        fonts = self.fontset
-        sticker_size = fonts.text_font.pixel_size
-        meta_font = fonts.comment_meta_font.font
-        height = 2 * self.COMMENTS_PADDING + fonts.comment_author_font.line_height
-        height += (
-            self.COMMENTS_ROW_PADDING
-            + 2 * (len(result.comments) - 1) * self.COMMENTS_ROW_PADDING
-        )
-        rows: list[CommentRow] = []
-        now = time()
-        for comment, is_reply in comments:
-            avatar_size = (
-                self.COMMENT_REPLY_AVATAR_SIZE if is_reply else self.COMMENT_AVATAR_SIZE
-            )
-            row_width = width
-            if is_reply:
-                row_width -= self.COMMENT_REPLY_INDENT - (
-                    self.COMMENT_AVATAR_SIZE - avatar_size
-                )
-                height += self.COMMENT_REPLY_SPACING
-            author = self._fit_comment_author(comment.author, row_width)
-            picture_paths = [
-                path
-                for source in comment.pictures[: self.COMMENT_PICTURE_LIMIT]
-                if (path := paths.get(source)) is not None
-            ]
-            picture_width, picture_height = (
-                self.COMMENT_SINGLE_PICTURE_SIZE
-                if len(picture_paths) == 1
-                else self.COMMENT_MULTI_PICTURE_SIZE
-            )
-            picture_size = (min(picture_width, row_width), picture_height)
-            pictures: list[tuple[int, int, PILImage]] = []
-            picture_x = picture_y = line_height = 0
-            for path in picture_paths:
-                picture = self._load_comment_image(path, picture_size)
-                if picture is None:
-                    continue
-                if picture_x + picture.width > row_width:
-                    picture_x = 0
-                    picture_y += line_height + self.COMMENT_PICTURE_GAP
-                    line_height = 0
-                pictures.append((picture_x, picture_y, picture))
-                picture_x += picture.width + self.COMMENT_PICTURE_GAP
-                line_height = max(line_height, picture.height)
-            pictures_height = picture_y + line_height
-
-            stickers = {}
-            for part in comment.body:
-                if not isinstance(part, StickerContent) or part in stickers:
-                    continue
-                inline = part.layout == "inline"
-                size = sticker_size if inline else self.COMMENT_BLOCK_STICKER_SIZE
-                if image := self._load_comment_image(
-                    paths.get(part.source),
-                    (min(size, row_width), size),
-                    allow_upscale=inline,
-                ):
-                    stickers[part] = image
-            message = comment.text or (
-                "[图片]" if comment.pictures and not pictures else ""
-            )
-            prefix = f"回复 @{comment.reply_to} " if comment.reply_to else ""
-            parts = (
-                (TextContent(prefix), *comment.body)
-                if comment.body
-                else (TextContent(f"{prefix}{message}".rstrip()),)
-            )
-            body = self._layout_comment_body(parts, row_width, stickers)
-
-            labels = ["置顶"] if comment.pinned else []
-            if timestamp := format_friendly_time(
-                comment.timestamp, self.cfg.timezone, now=now
             ):
-                labels.append(timestamp)
-            location = re.sub(
-                r"^IP\s*属地\s*[:：]\s*",
-                "",
-                comment.location.strip(),
-                flags=re.IGNORECASE,
-            )
-            if location:
-                labels.append(location)
-            if device := comment.device.strip():
-                labels.append(device)
-            if comment.author_liked:
-                labels.append("UP主赞过")
-            if comment.reply_count:
-                labels.append(f"{comment.reply_count:,}条回复")
-            details_width = row_width
-            if comment.pinned:
-                details_width -= self.COMMENT_PIN_SIZE + self.COMMENT_PIN_GAP
-            details = self._wrap_text(
-                " ".join(labels),
-                details_width,
-                fonts.comment_meta_font,
-                punctuation_overhang=0,
-            )
-            likes = ""
-            likes_offset = 0
-            if comment.like_count is not None:
-                likes = f"{comment.like_count:,}"
-                likes_width = (
-                    self.COMMENT_HEART_SIZE
-                    + self.COMMENT_HEART_GAP
-                    + ceil(meta_font.getlength(likes))
-                )
-                if details:
-                    likes_offset = (
-                        ceil(meta_font.getlength(details[-1])) + self.COMMENT_META_GAP
-                    )
-                if not details or likes_offset + likes_width > details_width:
-                    details.append("")
-                    likes_offset = 0
-            text_height = fonts.comment_author_font.line_height
-            for block_height in (
-                sum(
-                    line.height + 2 * self.COMMENTS_LINE_GAP
-                    if isinstance(line, PILImage)
-                    else fonts.text_font.line_height
-                    for line in body
-                ),
-                pictures_height,
-                len(details) * fonts.comment_meta_font.line_height,
-            ):
-                if block_height:
-                    text_height += self.COMMENTS_LINE_GAP + block_height
-            row_height = max(text_height, avatar_size)
-            rows.append(
-                CommentRow(
-                    author,
-                    body,
-                    likes,
-                    likes_offset,
-                    self._load_and_process_avatar(
-                        paths.get(comment.avatar), avatar_size
-                    )
-                    if comment.avatar is not None
-                    else None,
-                    pictures,
-                    pictures_height,
-                    details,
-                    comment.pinned,
-                    is_reply,
-                    row_height,
-                )
-            )
-            height += row_height
-
-        title = (
-            f"评论 {result.comment_count:,}"
-            if result.comment_count is not None
-            else "评论"
-        )
-        return CommentsSectionData(height=height, rows=rows, title=title)
-
-    @suppress_exception
-    def _load_comment_image(
-        self, path: Path | None, size: tuple[int, int], *, allow_upscale: bool = False
-    ) -> PILImage | None:
-        if path is None:
-            return None
-        with Image.open(path) as image:
-            rgba = image.convert("RGBA")
-            if allow_upscale:
-                return ImageOps.contain(rgba, size, Image.Resampling.LANCZOS)
-            rgba.thumbnail(size, Image.Resampling.LANCZOS)
-            return rgba
-
-    def _layout_comment_body(
-        self,
-        body: tuple[TextContent | StickerContent, ...],
-        width: int,
-        stickers: dict[StickerContent, PILImage],
-    ) -> list[list[tuple[int, str | PILImage]] | PILImage]:
-        font = self.fontset.text_font
-        if not stickers:
-            text = "".join(
-                part.text if isinstance(part, TextContent) else part.fallback_text
-                for part in body
-            )
-            return [
-                [(0, line)]
-                for line in self._wrap_text(
-                    text, width, font, punctuation_overhang=self.COMMENTS_PADDING - 4
-                )
-            ]
-
-        paragraphs: list[list[tuple[str | PILImage, int]] | PILImage] = []
-        tokens: list[tuple[str | PILImage, int]] = []
-        for part in body:
-            if (
-                isinstance(part, StickerContent)
-                and (image := stickers.get(part)) is not None
-            ):
-                if part.layout == "block":
-                    if any(
-                        not isinstance(token, str) or token.strip()
-                        for token, _ in tokens
-                    ):
-                        paragraphs.append(tokens)
-                    paragraphs.append(image)
-                    tokens = []
-                else:
-                    tokens.append((image, font.pixel_size))
-                continue
-            text = part.text if isinstance(part, TextContent) else part.fallback_text
-            for index, segment in enumerate(text.split("\n")):
-                if index:
-                    paragraphs.append(tokens)
-                    tokens = []
-                for node in parse_lines([segment])[0]:
-                    if node.type is NodeType.EMOJI:
-                        tokens.append((node.content, font.pixel_size))
-                    else:
-                        tokens.extend(
-                            (char, ceil(font.font.getlength(char)))
-                            for char in node.content
-                        )
-        if tokens or not paragraphs or not isinstance(paragraphs[-1], PILImage):
-            paragraphs.append(tokens)
-        lines: list[list[tuple[int, str | PILImage]] | PILImage] = []
-        for paragraph in paragraphs:
-            if isinstance(paragraph, PILImage):
-                lines.append(paragraph)
-                continue
-            line: list[tuple[int, str | PILImage]] = []
-            x = 0
-            for token, advance in paragraph:
-                if x and x + advance > width:
-                    lines.append(line)
-                    line = []
-                    x = 0
-                if (
-                    isinstance(token, str)
-                    and line
-                    and isinstance(previous := line[-1][1], str)
-                ):
-                    line[-1] = (line[-1][0], previous + token)
-                else:
-                    line.append((x, token))
-                x += advance
-            lines.append(line)
-        return lines
-
-    def _fit_comment_author(self, author: str, width: int) -> str:
-        author = " ".join(author.split())
-        font_info = self.fontset.comment_author_font
-        font = font_info.font
-        nodes = parse_lines([author])[0]
-        # Match Apilmoji's width for emoji and keep their sequences intact.
-        full_width = ceil(
-            sum(
-                font_info.pixel_size
-                if node.type is NodeType.EMOJI
-                else font.getlength(node.content)
-                for node in nodes
-            )
-        )
-        if full_width <= width:
-            return author
-
-        remaining = width - font.getlength("…")
-        if remaining < 0:
-            return ""
-        pieces: list[tuple[str, float]] = []
-        for node in nodes:
-            if node.type is NodeType.EMOJI:
-                pieces.append((node.content, font_info.pixel_size))
-            else:
-                pieces.extend((char, font.getlength(char)) for char in node.content)
-        visible: list[str] = []
-        for piece, advance in pieces:
-            if advance > remaining:
-                break
-            visible.append(piece)
-            remaining -= advance
-        return "".join(visible).rstrip() + "…"
-
-    @suppress_exception_async
-    async def _calculate_graphics_section(
-        self, result: ParseResult, graphics_content: GraphicsContent, content_width: int
-    ) -> GraphicsSectionData | None:
-        img_path = await self._load_media(result, graphics_content)
-        if img_path is None:
-            return None
-        with Image.open(img_path) as original_img:
-            if original_img.width > content_width:
-                ratio = content_width / original_img.width
-                new_height = int(original_img.height * ratio)
-                image = original_img.resize(
-                    (content_width, new_height),
-                    Image.Resampling.LANCZOS,
-                )
-            else:
-                image = original_img.copy()
-
-            text_lines = []
-            if graphics_content.text:
-                text_lines = self._wrap_text(
-                    graphics_content.text,
-                    content_width,
-                    self.fontset.text_font,
-                )
-
-            text_height = (
-                len(text_lines) * self.fontset.text_font.line_height
-                if text_lines
-                else 0
-            )
-            alt_height = (
-                self.fontset.extra_font.line_height if graphics_content.alt else 0
-            )
-            total_height = text_height + image.height + alt_height
-            if text_lines:
-                total_height += self.SECTION_SPACING
-            if graphics_content.alt:
-                total_height += self.SECTION_SPACING
-
-            return GraphicsSectionData(
-                height=total_height,
-                text_lines=text_lines,
-                image=image,
-                alt_text=graphics_content.alt,
-            )
-
-    async def _calculate_header_section(
-        self,
-        result: ParseResult,
-        content_width: int,
-    ) -> HeaderSectionData | None:
-        if result.author is None:
-            return None
-        avatar = result.author.avatar
-        avatar_img = self._load_and_process_avatar(
-            await self._load_media(result, avatar) if avatar is not None else None,
-            self.AVATAR_SIZE,
-        )
-        text_area_width = content_width - (self.AVATAR_SIZE + self.AVATAR_TEXT_GAP)
-        name_lines = self._wrap_text(
-            result.author.name,
-            text_area_width,
-            self.fontset.name_font,
-        )
-
-        time_text = result.formatted_datetime()
-        time_lines = self._wrap_text(
-            time_text,
-            text_area_width,
-            self.fontset.extra_font,
-        )
-
-        text_height = len(name_lines) * self.fontset.name_font.line_height
-        if time_lines:
-            text_height += (
-                self.NAME_TIME_GAP
-                + len(time_lines) * self.fontset.extra_font.line_height
-            )
-        header_height = max(self.AVATAR_SIZE, text_height)
-
-        return HeaderSectionData(
-            height=header_height,
-            avatar=avatar_img,
-            name_lines=name_lines,
-            time_lines=time_lines,
-            text_height=text_height,
-        )
-
-    async def _calculate_repost_section(self, repost: ParseResult) -> RepostSectionData:
-        repost_image = await self._create_card_image(repost, False)
-        scaled_width = int(repost_image.width * self.REPOST_SCALE)
-        scaled_height = int(repost_image.height * self.REPOST_SCALE)
-        repost_image_scaled = repost_image.resize(
-            (scaled_width, scaled_height),
-            Image.Resampling.LANCZOS,
-        )
-
-        return RepostSectionData(
-            height=scaled_height + self.REPOST_PADDING * 2,
-            scaled_image=repost_image_scaled,
-        )
-
-    async def _calculate_image_grid_section(
-        self, result: ParseResult, content_width: int, photos: list[ImageContent]
-    ) -> ImageGridSectionData | None:
-        img_contents = photos[: self.MAX_IMAGES_DISPLAY]
-        remaining_count = len(photos) - len(img_contents)
-
-        processed_images = []
-        img_count = len(img_contents)
-
-        for img_content in img_contents:
-            img_path = await self._load_media(result, img_content)
-            if img_path is None:
-                continue
-            img = await self._load_and_process_grid_image(
-                img_path, content_width, img_count
-            )
-            if img is not None:
-                processed_images.append(img)
-
-        if not processed_images:
-            return None
-
-        image_count = len(processed_images)
-
-        if image_count == 1:
-            cols, rows = 1, 1
-        elif image_count in (2, 4):
-            cols, rows = 2, (image_count + 1) // 2
-        else:
-            cols = self.IMAGE_GRID_COLS
-            rows = (image_count + cols - 1) // cols
-
-        max_img_height = max(img.height for img in processed_images)
-        if len(processed_images) == 1:
-            grid_height = max_img_height
-        else:
-            grid_height = self.IMAGE_GRID_SPACING + rows * (
-                max_img_height + self.IMAGE_GRID_SPACING
-            )
-
-        return ImageGridSectionData(
-            height=grid_height,
-            images=processed_images,
-            cols=cols,
-            rows=rows,
-            has_more=remaining_count > 0,
-            remaining_count=remaining_count,
-        )
-
-    @suppress_exception_async
-    async def _load_and_process_grid_image(
-        self,
-        img_path: Path,
-        content_width: int,
-        img_count: int,
-    ) -> PILImage | None:
-        if not img_path.exists():
-            return None
-
-        with Image.open(img_path) as original_img:
-            img = original_img
-
-            if img_count >= 2:
-                img = self._crop_to_square(img)
-
-            if img_count == 1:
-                max_width = content_width
-                max_height = min(self.MAX_IMAGE_HEIGHT, content_width)
-                if img.width > max_width or img.height > max_height:
-                    ratio = min(max_width / img.width, max_height / img.height)
-                    new_size = (int(img.width * ratio), int(img.height * ratio))
-                    img = img.resize(new_size, Image.Resampling.LANCZOS)
-                elif img is original_img:
-                    img = img.copy()
-            else:
-                if img_count in (2, 4):
-                    num_gaps = 3
-                    max_size = (content_width - self.IMAGE_GRID_SPACING * num_gaps) // 2
-                    max_size = min(max_size, self.IMAGE_2_GRID_SIZE)
-                else:
-                    num_gaps = self.IMAGE_GRID_COLS + 1
-                    max_size = (
-                        content_width - self.IMAGE_GRID_SPACING * num_gaps
-                    ) // self.IMAGE_GRID_COLS
-                    max_size = min(max_size, self.IMAGE_3_GRID_SIZE)
-
-                if img.width > max_size or img.height > max_size:
-                    ratio = min(max_size / img.width, max_size / img.height)
-                    new_size = (int(img.width * ratio), int(img.height * ratio))
-                    img = img.resize(new_size, Image.Resampling.LANCZOS)
-                elif img is original_img:
-                    img = img.copy()
-
-            return img
-
-    def _crop_to_square(self, img: PILImage) -> PILImage:
-        width, height = img.size
-
-        if width == height:
-            return img
-
-        if width > height:
-            left = (width - height) // 2
-            right = left + height
-            return img.crop((left, 0, right, height))
-        else:
-            top = (height - width) // 2
-            bottom = top + width
-            return img.crop((0, top, width, bottom))
-
-    async def _draw_sections(
-        self, ctx: RenderContext, sections: list[SectionData]
-    ) -> None:
-        for section in sections:
-            match section:
-                case HeaderSectionData() as header:
-                    await self._draw_header(ctx, header)
-                case TitleSectionData() as title:
-                    await self._draw_title(ctx, title.lines)
-                case CoverSectionData() as cover:
-                    self._draw_cover(ctx, cover.cover_img)
-                case TextSectionData() as text:
-                    await self._draw_text(ctx, text.lines)
-                case QuoteSectionData() as quote:
-                    ctx.draw.line(
-                        (
-                            self.PADDING,
-                            ctx.y_pos,
-                            self.PADDING,
-                            ctx.y_pos + quote.height,
-                        ),
-                        fill=self.EXTRA_COLOR,
-                        width=3,
-                    )
-                    ctx.y_pos += await self.text(
-                        ctx,
-                        (self.PADDING + 15, ctx.y_pos),
-                        quote.lines,
-                        self.fontset.text_font,
-                        fill=self.TEXT_COLOR,
-                    )
-                    ctx.y_pos += self.SECTION_SPACING
-                case GraphicsSectionData() as graphics:
-                    await self._draw_graphics(ctx, graphics)
-                case ExtraSectionData() as extra:
-                    await self._draw_extra(ctx, extra.lines)
-                case CommentsSectionData() as comments:
-                    await self._draw_comments(ctx, comments)
-                case RepostSectionData() as repost:
-                    self._draw_repost(ctx, repost)
-                case ImageGridSectionData() as image_grid:
-                    self._draw_image_grid(ctx, image_grid)
-
-    def _create_avatar_placeholder(self, size: int) -> PILImage:
-        placeholder_bg_color = (230, 230, 230, 255)
-        placeholder_fg_color = (200, 200, 200, 255)
-        head_ratio = 0.35
-        head_radius_ratio = 1 / 6
-        shoulder_y_ratio = 0.55
-        shoulder_width_ratio = 0.55
-        shoulder_height_ratio = 0.6
-
-        placeholder = Image.new(
-            "RGBA",
-            (size, size),
-            (0, 0, 0, 0),
-        )
-        draw = ImageDraw.Draw(placeholder)
-
-        draw.ellipse(
-            (0, 0, size - 1, size - 1),
-            fill=placeholder_bg_color,
-        )
-
-        center_x = size // 2
-
-        head_radius = int(size * head_radius_ratio)
-        head_y = int(size * head_ratio)
-        draw.ellipse(
-            (
-                center_x - head_radius,
-                head_y - head_radius,
-                center_x + head_radius,
-                head_y + head_radius,
-            ),
-            fill=placeholder_fg_color,
-        )
-
-        shoulder_y = int(size * shoulder_y_ratio)
-        shoulder_width = int(size * shoulder_width_ratio)
-        shoulder_height = int(size * shoulder_height_ratio)
-        draw.ellipse(
-            (
-                center_x - shoulder_width // 2,
-                shoulder_y,
-                center_x + shoulder_width // 2,
-                shoulder_y + shoulder_height,
-            ),
-            fill=placeholder_fg_color,
-        )
-
-        mask = Image.new("L", (size, size), 0)
-        mask_draw = ImageDraw.Draw(mask)
-        mask_draw.ellipse((0, 0, size - 1, size - 1), fill=255)
-
-        placeholder.putalpha(mask)
-        return placeholder
-
-    async def _draw_header(
-        self, ctx: RenderContext, section: HeaderSectionData
-    ) -> None:
-        x_pos = self.PADDING
-
-        avatar = section.avatar or self._create_avatar_placeholder(self.AVATAR_SIZE)
-        ctx.image.paste(avatar, (x_pos, ctx.y_pos), avatar)
-
-        text_x = self.PADDING + self.AVATAR_SIZE + self.AVATAR_TEXT_GAP
-
-        avatar_center = ctx.y_pos + self.AVATAR_SIZE // 2
-        text_start_y = avatar_center - section.text_height // 2
-        text_y = text_start_y
-
-        text_y += await self.text(
-            ctx,
-            (text_x, text_y),
-            section.name_lines,
-            self.fontset.name_font,
-            fill=self.HEADER_COLOR,
-        )
-
-        if section.time_lines:
-            text_y += self.NAME_TIME_GAP
-            text_y += await self.text(
-                ctx,
-                (text_x, text_y),
-                section.time_lines,
-                self.fontset.extra_font,
-                fill=self.EXTRA_COLOR,
-            )
-
-        if ctx.not_repost:
-            platform_name = ctx.result.platform.name
-            if platform_name in self.platform_logos:
-                logo_img = self.platform_logos[platform_name]
-                logo_x = ctx.image.width - self.PADDING - logo_img.width
-                logo_y = ctx.y_pos + (self.AVATAR_SIZE - logo_img.height) // 2
-                ctx.image.paste(logo_img, (logo_x, logo_y), logo_img)
-
-        ctx.y_pos += section.height + self.SECTION_SPACING
-
-    async def _draw_title(self, ctx: RenderContext, lines: list[str]) -> None:
-        ctx.y_pos += await self.text(
-            ctx,
-            (self.PADDING, ctx.y_pos),
-            lines,
-            self.fontset.title_font,
-            self.TEXT_COLOR,
-        )
-
-        ctx.y_pos += self.SECTION_SPACING
-
-    def _draw_cover(self, ctx: RenderContext, cover_img: PILImage) -> None:
-        x_pos = self.PADDING
-        ctx.image.paste(cover_img, (x_pos, ctx.y_pos))
-
-        button_size = 128
-        button_x = x_pos + (cover_img.width - button_size) // 2
-        button_y = ctx.y_pos + (cover_img.height - button_size) // 2
-        ctx.image.paste(
-            self.video_button_image,
-            (button_x, button_y),
-            self.video_button_image,
-        )
-
-        ctx.y_pos += cover_img.height + self.SECTION_SPACING
-
-    async def _draw_text(self, ctx: RenderContext, lines: list[str]) -> None:
-        ctx.y_pos += await self.text(
-            ctx,
-            (self.PADDING, ctx.y_pos),
-            lines,
-            self.fontset.text_font,
-            fill=self.TEXT_COLOR,
-        )
-        ctx.y_pos += self.SECTION_SPACING
-
-    async def _draw_graphics(
-        self, ctx: RenderContext, section: GraphicsSectionData
-    ) -> None:
-        if section.text_lines:
-            ctx.y_pos += await self.text(
-                ctx,
-                (self.PADDING, ctx.y_pos),
-                section.text_lines,
-                self.fontset.text_font,
-                fill=self.TEXT_COLOR,
-            )
-            ctx.y_pos += self.SECTION_SPACING
-
-        x_pos = self.PADDING + (ctx.content_width - section.image.width) // 2
-        ctx.image.paste(section.image, (x_pos, ctx.y_pos))
-        ctx.y_pos += section.image.height
-
-        if section.alt_text:
-            ctx.y_pos += self.SECTION_SPACING
-            extra_font_info = self.fontset.extra_font
-            text_width = extra_font_info.get_text_width(section.alt_text)
-            text_x = self.PADDING + (ctx.content_width - text_width) // 2
-            ctx.y_pos += await self.text(
-                ctx,
-                (text_x, ctx.y_pos),
-                [section.alt_text],
-                self.fontset.extra_font,
-                fill=self.EXTRA_COLOR,
-            )
-
-        ctx.y_pos += self.SECTION_SPACING
-
-    async def _draw_extra(self, ctx: RenderContext, lines: list[str]) -> None:
-        ctx.y_pos += await self.text(
-            ctx,
-            (self.PADDING, ctx.y_pos),
-            lines,
-            self.fontset.extra_font,
-            fill=self.EXTRA_COLOR,
-        )
-        ctx.y_pos += self.SECTION_SPACING
-
-    async def _draw_comments(
-        self, ctx: RenderContext, section: CommentsSectionData
-    ) -> None:
-        left = self.PADDING
-        right = left + ctx.content_width - 1
-        bottom = ctx.y_pos + section.height
-        ctx.draw.line(
-            (left, ctx.y_pos, right, ctx.y_pos),
-            fill=self.COMMENTS_DIVIDER_COLOR,
-        )
-
-        x = left + self.COMMENTS_PADDING
-        y = ctx.y_pos + self.COMMENTS_PADDING
-        fonts = self.fontset
-        y += await self.text(
-            ctx, (x, y), [section.title], fonts.comment_author_font, self.TEXT_COLOR
-        )
-        y += self.COMMENTS_ROW_PADDING
-        meta_font = fonts.comment_meta_font.font
-        ascent, _ = meta_font.getmetrics()
-        _, number_top, _, number_bottom = meta_font.getbbox("0", anchor="ls")
-
-        heart = Image.new("L", (32, 32))
-        icon = ImageDraw.Draw(heart)
-        icon.ellipse((2, 3, 17, 20), fill=255)
-        icon.ellipse((14, 3, 29, 20), fill=255)
-        icon.polygon(((3, 15), (28, 15), (16, 29)), fill=255)
-        heart = ImageChops.subtract(heart, heart.filter(ImageFilter.MinFilter(5)))
-        heart = heart.resize(
-            (self.COMMENT_HEART_SIZE, self.COMMENT_HEART_SIZE), Image.Resampling.LANCZOS
-        )
-        heart_y_offset = ascent + floor((number_top + number_bottom - heart.height) / 2)
-
-        pin = Image.new("L", (32, 32))
-        pin_draw = ImageDraw.Draw(pin)
-        pin_draw.line(
-            (
-                (19, 3),
-                (29, 13),
-                (26, 16),
-                (23, 13),
-                (18, 18),
-                (18, 22),
-                (16, 24),
-                (8, 16),
-                (10, 14),
-                (14, 14),
-                (19, 9),
-                (16, 6),
-                (19, 3),
-            ),
-            fill=255,
-            width=3,
-            joint="curve",
-        )
-        pin_draw.line(((12, 20), (4, 28)), fill=255, width=3)
-        pin = pin.resize(
-            (self.COMMENT_PIN_SIZE, self.COMMENT_PIN_SIZE), Image.Resampling.LANCZOS
-        )
-        pin_y_offset = ascent + floor((number_top + number_bottom - pin.height) / 2)
-
-        placeholder = self._create_avatar_placeholder(self.COMMENT_AVATAR_SIZE)
-        reply_placeholder = self._create_avatar_placeholder(
-            self.COMMENT_REPLY_AVATAR_SIZE
-        )
-        for index, row in enumerate(section.rows):
-            avatar_x = x + self.COMMENT_REPLY_INDENT if row.is_reply else x
-            avatar_size = (
-                self.COMMENT_REPLY_AVATAR_SIZE
-                if row.is_reply
-                else self.COMMENT_AVATAR_SIZE
-            )
-            text_x = avatar_x + avatar_size + self.COMMENT_AVATAR_GAP
-            if row.is_reply:
-                y += self.COMMENT_REPLY_SPACING
-            elif index:
-                y += self.COMMENTS_ROW_PADDING
-                ctx.draw.line(
-                    (text_x, y, right - self.COMMENTS_PADDING, y),
-                    fill=self.COMMENTS_DIVIDER_COLOR,
-                )
-                y += self.COMMENTS_ROW_PADDING
-            row_top = y
-            avatar = row.avatar or (reply_placeholder if row.is_reply else placeholder)
-            ctx.image.paste(avatar, (avatar_x, row_top), avatar)
-            await self.text(
-                ctx,
-                (text_x, y),
-                [row.author],
-                fonts.comment_author_font,
-                self.COMMENTS_AUTHOR_COLOR,
-            )
-            body_y = row_top + fonts.comment_author_font.line_height
-            if row.body_lines:
-                body_y += self.COMMENTS_LINE_GAP
-                for line in row.body_lines:
-                    if isinstance(line, PILImage):
-                        body_y += self.COMMENTS_LINE_GAP
-                        ctx.image.paste(line, (text_x, body_y), line)
-                        body_y += line.height + self.COMMENTS_LINE_GAP
+                sources[related_post.cover.source] = False
+            for item in related_post.contents or ():
+                match item:
+                    case GalleryContent(items=items):
+                        for entry in items[: self.GALLERY_PREVIEW_COUNT]:
+                            if source := self._preview_source(entry):
+                                sources[source] = False
                         continue
-                    for offset, content in line:
-                        if isinstance(content, str):
-                            await self.text(
-                                ctx,
-                                (text_x + offset, body_y),
-                                [content],
-                                fonts.text_font,
-                                self.TEXT_COLOR,
+                    case LiveRoomContent():
+                        source = self._preview_source(live_preview(item))
+                    case LinkContent(preview=source) | AudioContent(cover=source):
+                        pass
+                    case StickerContent(source=source):
+                        pass
+                    case _:
+                        source = self._preview_source(item)
+                if source is not None:
+                    sources[source] = False
+            for comment in related_post.comments:
+                for row in (comment, *comment.replies):
+                    media = (
+                        row.avatar,
+                        *(
+                            part.source
+                            for part in iter_content_items(row.contents)
+                            if isinstance(part, (ImageContent, StickerContent))
+                        ),
+                    )
+                    for source in media:
+                        if source is not None:
+                            sources.setdefault(source, True)
+
+        async def load(
+            index: int, source: MediaSource, optional: bool
+        ) -> tuple[MediaSource, _Asset] | None:
+            try:
+                async with aclosing(
+                    self._service.load_media(
+                        sources=(source,), timeout=3 if optional else None
+                    )
+                ) as updates:
+                    path = (await anext(updates)).path
+                if path is not None:
+                    image = await asyncio.to_thread(
+                        read_image, path, (self.DEFAULT_CARD_WIDTH, 920)
+                    )
+                    return source, _Asset(f"media-{index}.png", image)
+            except Exception as error:
+                logger.debug(f"Failed to load card image: {error}")
+            return None
+
+        loaded = await asyncio.gather(
+            *(
+                load(index, source, optional)
+                for index, (source, optional) in enumerate(sources.items())
+            )
+        )
+        return dict(item for item in loaded if item is not None)
+
+    @staticmethod
+    def _preview_source(item: object) -> MediaSource | None:
+        match item:
+            case ImageContent(source=source) | VideoContent(cover=source):
+                return source
+            case LivePhotoContent(preview=ImageContent(source=source)):
+                return source
+        return None
+
+    def _render(
+        self,
+        post: Post,
+        assets: dict[MediaSource, _Asset],
+    ) -> RenderedCard:
+        template, css = load_theme(self.cfg.resource_dir, "card")
+        # Jinja adds the exported macros as attributes at runtime.
+        markup: Any = template.module
+        resources = {asset.key: asset.image.data for asset in assets.values()}
+        images: set[MediaSource] = set()
+        content_ids: set[int] = set()
+        blocks = list(
+            self._post_blocks(
+                replace(
+                    post,
+                    comments=[],
+                    comment_count=None if post.comments else post.comment_count,
+                ),
+                assets,
+                resources,
+                images,
+                content_ids,
+                markup,
+            )
+        )
+        comments = (
+            list(self._comment_blocks(post, assets, markup)) if post.comments else []
+        )
+
+        assert self._font is not None
+        options = {
+            "width": self.DEFAULT_CARD_WIDTH,
+            "fonts": [self._font],
+            "default_font_family": "HYSongYunLangHeiW",
+            "resources": resources,
+            "css": css,
+        }
+        height_limit = self.cfg.send.card_page_height
+        pages: list[list[Markup]] = []
+        comment_pages = 0
+        combined = [self._block_html(block, markup) for block in (*blocks, *comments)]
+        if combined:
+            layout = blitz_py.Template(markup.page(combined), height=1, **options)
+            _, _, _, height = layout.get_box("page")
+            del layout
+            if height <= height_limit:
+                pages.append(combined)
+            elif blocks and comments:
+                pages = self._paginate(blocks, markup, options, height_limit)
+                split_comments = self._paginate(comments, markup, options, height_limit)
+                comment_pages = len(split_comments)
+                pages.extend(split_comments)
+            else:
+                pages = self._paginate(
+                    blocks or comments, markup, options, height_limit
+                )
+
+        paths: list[Path] = []
+        try:
+            for page in pages:
+                data = blitz_py.render_png(markup.page(page), **options)
+                path = self.cfg.temp_dir / f"card_{uuid4().hex}.png"
+                paths.append(path)
+                path.write_bytes(data)
+        except Exception:
+            for path in paths:
+                path.unlink(missing_ok=True)
+            raise
+
+        return RenderedCard(
+            tuple(paths),
+            frozenset(images),
+            frozenset(content_ids),
+            tuple(paths[-comment_pages:]) if comment_pages else (),
+        )
+
+    def _paginate(
+        self,
+        blocks: list[_Block],
+        markup: Any,
+        options: dict[str, Any],
+        height_limit: int,
+    ) -> list[list[Markup]]:
+        pages: list[list[Markup]] = []
+        pending = deque(blocks)
+        page: list[Markup] = []
+        while pending:
+            batch = [self._block_html(block, markup) for block in islice(pending, 16)]
+            layout = blitz_py.Template(
+                markup.page([*page, *batch]), height=height_limit, **options
+            )
+            boxes = layout.boxes()
+            del layout
+            for index, block_html in enumerate(batch, len(page)):
+                _, y, _, height = boxes[f"block-{index}"]
+                # Leave space for spacing and padding below the block.
+                if y + height > height_limit - 80:
+                    break
+                page.append(block_html)
+                pending.popleft()
+            else:
+                continue
+            if page:
+                pages.append(page)
+                page = []
+            elif split := self._split_block(pending.popleft()):
+                pending.extendleft(reversed(split))
+            else:
+                pages.append(batch[:1])
+        if page:
+            pages.append(page)
+        return pages
+
+    def _post_blocks(
+        self,
+        post: Post,
+        assets: dict[MediaSource, _Asset],
+        resources: dict[str, bytes],
+        images: set[MediaSource],
+        content_ids: set[int],
+        markup: Any,
+        *,
+        include_reference: bool = True,
+    ) -> Iterator[_Block]:
+        author = post.author
+        avatar = assets.get(author.avatar) if author and author.avatar else None
+        logo_key = ""
+        if logo := self._logos.get(post.platform.name):
+            logo_key = f"logo-{len(resources)}.png"
+            resources[logo_key] = logo
+        published_at = ""
+        if post.timestamp is not None:
+            try:
+                timestamp = datetime.fromtimestamp(post.timestamp, self.cfg.timezone)
+                published_at = f"{timestamp:%Y-%m-%d %H:%M:%S}"
+            except (OverflowError, OSError, ValueError):
+                pass
+        if author or published_at or logo_key:
+            yield markup.header(
+                author.name if author else None,
+                avatar.key if avatar else "",
+                published_at,
+                logo_key,
+            )
+        if post.title:
+            yield markup.title(post.title)
+
+        contents = [
+            entry
+            for item in post.contents or ()
+            for entry in (
+                item.items
+                if isinstance(item, GalleryContent) and len(item.items) == 1
+                else (item,)
+            )
+        ]
+        body = [item for item in contents if not isinstance(item, PostReferenceContent)]
+        standalone_video = (
+            len(body) == 1
+            and isinstance(body[0], VideoContent)
+            and not body[0].animated
+        )
+        if not body and post.summary:
+            yield TextContent(post.summary)
+        if not body and post.cover and (asset := assets.get(post.cover.source)):
+            images.add(post.cover.source)
+            yield markup.photo(asset.fit((self.DEFAULT_CARD_WIDTH - 50, 750)), True)
+        post_duration = format_duration(post.duration)
+        videos = [
+            item
+            for item in body
+            if isinstance(item, VideoContent) and not item.animated
+        ]
+        duration_video = videos[0] if len(videos) == 1 else None
+        duration_cover = self._preview_source(duration_video)
+        if standalone_video and duration_cover not in assets and post.cover:
+            duration_cover = post.cover.source
+        if post_duration and duration_cover not in assets:
+            yield markup.metadata(f"时长 {post_duration}")
+        inline_end = 0
+        for index, item in enumerate(contents):
+            if index < inline_end:
+                continue
+            following = contents[index + 1] if index + 1 < len(contents) else None
+            if (
+                isinstance(item, StickerContent)
+                and not item.block
+                or isinstance(item, TextContent)
+                and isinstance(following, StickerContent)
+                and not following.block
+            ):
+                parts = []
+                inline_end = index
+                for part in islice(contents, index, None):
+                    if isinstance(part, TextContent):
+                        parts.append(part.text)
+                    elif isinstance(part, StickerContent) and not part.block:
+                        if asset := assets.get(part.source):
+                            parts.append(
+                                markup.image(asset.fit((24, 24)), "inline-sticker")
                             )
                         else:
-                            image_x = (
-                                text_x
-                                + offset
-                                + (fonts.text_font.pixel_size - content.width) // 2
-                            )
-                            image_y = (
-                                body_y
-                                + (fonts.text_font.line_height - content.height) // 2
-                            )
-                            ctx.image.paste(content, (image_x, image_y), content)
-                    body_y += fonts.text_font.line_height
-            if row.pictures:
-                body_y += self.COMMENTS_LINE_GAP
-                for offset_x, offset_y, picture in row.pictures:
-                    ctx.image.paste(
-                        picture, (text_x + offset_x, body_y + offset_y), picture
-                    )
-                body_y += row.pictures_height
-            if row.details:
-                footer_y = body_y + self.COMMENTS_LINE_GAP
-                footer_x = text_x
-                if row.pinned:
-                    ctx.image.paste(
-                        self.COMMENTS_META_COLOR,
-                        (footer_x, footer_y + pin_y_offset),
-                        pin,
-                    )
-                    footer_x += self.COMMENT_PIN_SIZE + self.COMMENT_PIN_GAP
-                await self.text(
-                    ctx,
-                    (footer_x, footer_y),
-                    row.details,
-                    fonts.comment_meta_font,
-                    self.COMMENTS_META_COLOR,
-                )
-                if row.likes:
-                    likes_y = (
-                        footer_y
-                        + (len(row.details) - 1) * fonts.comment_meta_font.line_height
-                    )
-                    heart_x = footer_x + row.likes_offset
-                    ctx.image.paste(
-                        self.COMMENT_HEART_COLOR,
-                        (heart_x, likes_y + heart_y_offset),
-                        heart,
-                    )
-                    ctx.draw.text(
-                        (
-                            heart_x + self.COMMENT_HEART_SIZE + self.COMMENT_HEART_GAP,
-                            likes_y + ascent,
-                        ),
-                        row.likes,
-                        font=meta_font,
-                        fill=self.COMMENTS_META_COLOR,
-                        anchor="ls",
-                    )
-            y = row_top + row.height
-        ctx.y_pos = bottom + self.SECTION_SPACING
-
-    def _draw_repost(self, ctx: RenderContext, section: RepostSectionData) -> None:
-        repost_image = section.scaled_image
-
-        repost_x = self.PADDING
-        repost_y = ctx.y_pos
-        repost_width = ctx.content_width
-        repost_height = section.height
-
-        self._draw_rounded_rectangle(
-            ctx.image,
-            (repost_x, repost_y, repost_x + repost_width, repost_y + repost_height),
-            self.REPOST_BG_COLOR,
-            radius=8,
-        )
-
-        self._draw_rounded_rectangle_border(
-            ctx.draw,
-            (repost_x, repost_y, repost_x + repost_width, repost_y + repost_height),
-            self.REPOST_BORDER_COLOR,
-            radius=8,
-            width=1,
-        )
-
-        card_x = repost_x + (repost_width - repost_image.width) // 2
-        card_y = repost_y + self.REPOST_PADDING
-
-        ctx.image.paste(repost_image, (card_x, card_y))
-
-        ctx.y_pos += repost_height + self.SECTION_SPACING
-
-    def _draw_image_grid(
-        self, ctx: RenderContext, section: ImageGridSectionData
-    ) -> None:
-        images = section.images
-        cols = section.cols
-        rows = section.rows
-        has_more = section.has_more
-        remaining_count = section.remaining_count
-
-        if not images:
-            return
-
-        available_width = ctx.content_width
-        img_spacing = self.IMAGE_GRID_SPACING
-
-        if len(images) == 1:
-            max_img_size = available_width
-        else:
-            num_gaps = cols + 1
-            calculated_size = (available_width - img_spacing * num_gaps) // cols
-            max_img_size = (
-                self.IMAGE_2_GRID_SIZE if cols == 2 else self.IMAGE_3_GRID_SIZE
-            )
-            max_img_size = min(calculated_size, max_img_size)
-
-        current_y = ctx.y_pos
-
-        for row in range(rows):
-            row_start = row * cols
-            row_end = min(row_start + cols, len(images))
-            row_images = images[row_start:row_end]
-
-            max_height = max(img.height for img in row_images)
-
-            for i, img in enumerate(row_images):
-                img_x = self.PADDING + img_spacing + i * (max_img_size + img_spacing)
-
-                img_y = current_y + img_spacing
-
-                y_offset = (max_height - img.height) // 2
-                ctx.image.paste(img, (img_x, img_y + y_offset))
-
-                if (
-                    has_more
-                    and row == rows - 1
-                    and i == len(row_images) - 1
-                    and len(images) == self.MAX_IMAGES_DISPLAY
-                ):
-                    self._draw_more_indicator(
-                        ctx.image,
-                        img_x,
-                        img_y,
-                        max_img_size,
-                        max_height,
-                        remaining_count,
-                    )
-
-            current_y += img_spacing + max_height
-
-        ctx.y_pos = current_y + img_spacing + self.SECTION_SPACING
-
-    def _draw_more_indicator(
-        self,
-        image: PILImage,
-        img_x: int,
-        img_y: int,
-        img_width: int,
-        img_height: int,
-        count: int,
-    ):
-        draw = ImageDraw.Draw(image)
-
-        overlay = Image.new("RGBA", (img_width, img_height), (0, 0, 0, 0))
-        overlay_draw = ImageDraw.Draw(overlay)
-        overlay_draw.rectangle(
-            (0, 0, img_width - 1, img_height - 1), fill=(0, 0, 0, 100)
-        )
-
-        image.paste(overlay, (img_x, img_y), overlay)
-
-        text = f"+{count}"
-        font_info = self.fontset.indicator_font
-        text_width = font_info.get_text_width(text)
-        text_x = img_x + (img_width - text_width) // 2
-        text_y = img_y + (img_height - font_info.line_height) // 2
-
-        draw.text((text_x, text_y), text, fill=(255, 255, 255), font=font_info.font)
-
-    def _draw_rounded_rectangle(
-        self,
-        image: PILImage,
-        bbox: tuple[int, int, int, int],
-        fill_color: Color,
-        radius: int = 8,
-    ):
-        x1, y1, x2, y2 = bbox
-        draw = ImageDraw.Draw(image)
-
-        draw.rectangle((x1 + radius, y1, x2 - radius, y2), fill=fill_color)
-        draw.rectangle((x1, y1 + radius, x2, y2 - radius), fill=fill_color)
-
-        draw.pieslice(
-            (x1, y1, x1 + 2 * radius, y1 + 2 * radius), 180, 270, fill=fill_color
-        )
-        draw.pieslice(
-            (x2 - 2 * radius, y1, x2, y1 + 2 * radius), 270, 360, fill=fill_color
-        )
-        draw.pieslice(
-            (x1, y2 - 2 * radius, x1 + 2 * radius, y2), 90, 180, fill=fill_color
-        )
-        draw.pieslice(
-            (x2 - 2 * radius, y2 - 2 * radius, x2, y2), 0, 90, fill=fill_color
-        )
-
-    def _draw_rounded_rectangle_border(
-        self,
-        draw: ImageDraw.ImageDraw,
-        bbox: tuple[int, int, int, int],
-        border_color: Color,
-        radius: int = 8,
-        width: int = 1,
-    ):
-        x1, y1, x2, y2 = bbox
-
-        draw.rectangle((x1 + radius, y1, x2 - radius, y1 + width), fill=border_color)
-        draw.rectangle((x1 + radius, y2 - width, x2 - radius, y2), fill=border_color)
-        draw.rectangle((x1, y1 + radius, x1 + width, y2 - radius), fill=border_color)
-        draw.rectangle((x2 - width, y1 + radius, x2, y2 - radius), fill=border_color)
-
-        draw.arc(
-            (x1, y1, x1 + 2 * radius, y1 + 2 * radius),
-            180,
-            270,
-            fill=border_color,
-            width=width,
-        )
-        draw.arc(
-            (x2 - 2 * radius, y1, x2, y1 + 2 * radius),
-            270,
-            360,
-            fill=border_color,
-            width=width,
-        )
-        draw.arc(
-            (x1, y2 - 2 * radius, x1 + 2 * radius, y2),
-            90,
-            180,
-            fill=border_color,
-            width=width,
-        )
-        draw.arc(
-            (x2 - 2 * radius, y2 - 2 * radius, x2, y2),
-            0,
-            90,
-            fill=border_color,
-            width=width,
-        )
-
-    def _wrap_text(
-        self,
-        text: str | None,
-        max_width: int,
-        font_info: FontInfo,
-        *,
-        punctuation_overhang: int | None = None,
-    ) -> list[str]:
-        if not text:
-            return []
-
-        lines: list[str] = []
-        paragraphs = text.splitlines()
-
-        def is_punctuation(char: str) -> bool:
-            return char in (
-                "\uff0c\u3002\uff01\uff1f\uff1b\uff1a\u3001\uff09\u3011\u300b"
-                "\u3009\u300d\u300f\u3015\u3017\u3019\u301b\u2026\u2014\u00b7"
-                ",.;:!?)]}"
-            )
-
-        for paragraph in paragraphs:
-            if not paragraph:
-                lines.append("")
+                            parts.append(part.alt)
+                    else:
+                        break
+                    inline_end += 1
+                    content_ids.add(id(part))
+                if any(parts):
+                    yield markup.copy_parts(parts)
                 continue
+            match item:
+                case PostReferenceContent() if include_reference or item.is_embedded:
+                    yield markup.repost_heading(reference_heading(item))
+                    yield from self._post_blocks(
+                        item.post,
+                        assets,
+                        resources,
+                        images,
+                        content_ids,
+                        markup,
+                        include_reference=include_reference and item.is_embedded,
+                    )
+                case (
+                    MarkdownContent(text=markdown) | TextContent(markdown=markdown)
+                ) if markdown:
+                    content_ids.add(id(item))
+                    for html in render_markdown(markdown):
+                        yield markup.markdown(Markup(html))
+                case TextContent(text=text) if text.strip():
+                    content_ids.add(id(item))
+                    if len(contents) > 1 or text.strip() != post.title.strip():
+                        yield item
+                case AudioContent() | FileContent():
+                    if isinstance(item, AudioContent):
+                        if asset := assets.get(item.cover):
+                            yield markup.photo(asset.fit((440, 360)), True)
+                        details = (item.title, item.description, item.transcript)
+                    else:
+                        details = (item.description,)
+                    if text := "\n\n".join(filter(None, details)):
+                        content_ids.add(id(item))
+                        yield TextContent(text)
+                case LinkContent() | PollContent():
+                    content_ids.add(id(item))
+                    if isinstance(item, LinkContent) and item.preview:
+                        if asset := assets.get(item.preview):
+                            images.add(item.preview)
+                            yield markup.image(
+                                asset.fit((self.DEFAULT_CARD_WIDTH - 52, 720)), "media"
+                            )
+                    text = (
+                        "\n".join(filter(None, (item.title, item.description)))
+                        if isinstance(item, LinkContent)
+                        else item.plain_text
+                    )
+                    if text:
+                        yield TextContent(text)
+                case LiveRoomContent():
+                    content_ids.add(id(item))
+                    yield TextContent(format_live_details(item))
+                    if (preview := live_preview(item)) and (
+                        asset := assets.get(preview.source)
+                    ):
+                        images.add(preview.source)
+                        yield markup.photo(
+                            asset.fit((self.DEFAULT_CARD_WIDTH - 50, 750)), True
+                        )
+                case GalleryContent():
+                    entries = []
+                    for entry in item.items[: self.GALLERY_PREVIEW_COUNT]:
+                        source = self._preview_source(entry)
+                        asset = assets.get(source) if source is not None else None
+                        moving = isinstance(entry, (LivePhotoContent, VideoContent))
+                        if moving and asset is not None and source is not None:
+                            images.add(source)
+                        entries.append((asset.key if asset else "", moving))
+                    if entries:
+                        yield markup.gallery(entries, len(item.items) - len(entries))
+                case StickerContent():
+                    if asset := assets.get(item.source):
+                        content_ids.add(id(item))
+                        yield markup.image(asset.fit((160, 160)), "block-sticker")
+                    elif item.alt.strip():
+                        content_ids.add(id(item))
+                        yield TextContent(item.alt)
+                case ImageContent() | VideoContent() | LivePhotoContent():
+                    video = isinstance(item, (VideoContent, LivePhotoContent))
+                    source = self._preview_source(item)
+                    if standalone_video and source not in assets and post.cover:
+                        source = post.cover.source
+                    if source is not None and (asset := assets.get(source)):
+                        content_width = self.DEFAULT_CARD_WIDTH - 50
+                        max_height = (
+                            min(800, content_width)
+                            if isinstance(item, ImageContent)
+                            else 800
+                        )
+                        photo = asset.fit(
+                            (content_width, max_height),
+                            upscale=standalone_video,
+                        )
+                        if video:
+                            duration = ""
+                            if isinstance(item, VideoContent) and not item.animated:
+                                if isfinite(item.duration):
+                                    duration = format_duration(int(item.duration))
+                                if item is duration_video and not duration:
+                                    duration = post_duration
+                            yield markup.video(photo, duration=duration)
+                            if (
+                                isinstance(item, VideoContent)
+                                and item.title
+                                and item.title != post.title
+                            ):
+                                yield TextContent(item.title)
+                        else:
+                            yield markup.photo(photo, True)
+                        images.add(source)
+                    elif video:
+                        label = item.title if isinstance(item, VideoContent) else ""
+                        yield markup.video(None, label)
+                    if isinstance(item, VideoContent):
+                        if item.description_markdown:
+                            content_ids.add(id(item))
+                            for html in render_markdown(item.description_markdown):
+                                yield markup.markdown(Markup(html))
+                        elif item.description:
+                            content_ids.add(id(item))
+                            yield _VideoSummary(item.description)
+                        if item.ai_summary:
+                            content_ids.add(id(item))
+                            yield _VideoAISummary(item.ai_summary)
+                    if isinstance(item, ImageContent) and item.description.strip():
+                        content_ids.add(id(item))
+                        yield _ImageDescription(item.description)
+                    elif (
+                        isinstance(item, ImageContent)
+                        and source not in assets
+                        and item.alt
+                    ):
+                        content_ids.add(id(item))
+                        yield _ImageDescription(item.alt)
+        if info := post.extra.get("info"):
+            yield markup.metadata(info)
+        labels = interaction_count_labels(post.extra.get("approximate_counts"))
+        counts = (
+            ("like_count", post.like_count),
+            ("favorite_count", post.favorite_count),
+            ("share_count", post.share_count),
+        )
+        if (
+            post.view_count is not None
+            or labels
+            or any(count is not None for _, count in counts)
+        ):
+            views = f"{post.view_count:,}" if post.view_count else None
+            interactions = [
+                (field, None if count == 0 else labels.get(field, count))
+                for field, count in counts
+            ]
+            view_label = "播放量" if standalone_video else "浏览量"
+            yield markup.post_stats(views, interactions, view_label)
+        yield from self._comment_blocks(post, assets, markup)
 
-            current_line = ""
-            current_line_width = 0
-            remaining_text = paragraph
+    def _comment_blocks(
+        self, post: Post, assets: dict[MediaSource, _Asset], markup: Any
+    ) -> Iterator[Markup]:
+        if not post.comments and (
+            post.comment_count is None or post.comment_count <= 0
+        ):
+            return
+        total = str(post.comment_count) if post.comment_count is not None else ""
+        yield markup.comment_heading(total)
+        for index, comment in enumerate(post.comments):
+            yield self._comment(comment, assets, markup, separated=index > 0)
+            for reply in comment.replies:
+                yield self._comment(reply, assets, markup, parent=comment)
 
-            while remaining_text:
-                next_char = remaining_text[0]
-                char_width = font_info.get_char_width_fast(next_char)
-                if not current_line:
-                    current_line = next_char
-                    current_line_width = char_width
-                    remaining_text = remaining_text[1:]
-                    continue
+    def _comment(
+        self,
+        comment: Comment,
+        assets: dict[MediaSource, _Asset],
+        markup: Any,
+        *,
+        parent: Comment | None = None,
+        separated: bool = False,
+    ) -> Markup:
+        avatar = assets.get(comment.avatar) if comment.avatar else None
+        blocks = []
+        for is_gallery, group in groupby(
+            iter_content_items(comment.contents),
+            key=lambda part: isinstance(part, ImageContent),
+        ):
+            if is_gallery:
+                pictures = [
+                    assets[part.source]
+                    for part in group
+                    if isinstance(part, ImageContent) and part.source in assets
+                ]
+                picture_size = (420, 350) if len(pictures) == 1 else (200, 180)
+                if pictures:
+                    blocks.append(
+                        markup.comment_pictures(
+                            [asset.fit(picture_size) for asset in pictures]
+                        )
+                    )
+                continue
+            body = []
+            for part in group:
+                if isinstance(part, TextContent) and part.text:
+                    body.append(part.text)
+                elif isinstance(part, StickerContent):
+                    if asset := assets.get(part.source):
+                        size = (160, 160) if part.block else (24, 24)
+                        style = "block-sticker" if part.block else "inline-sticker"
+                        body.append(markup.image(asset.fit(size), style))
+                    elif part.alt:
+                        body.append(part.alt)
+            if body:
+                blocks.append(markup.comment_body(body))
+        location = re.sub(
+            r"^IP\s*属地\s*[:：]\s*", "", comment.location.strip(), flags=re.I
+        )
+        details = " ".join(
+            filter(
+                None,
+                (
+                    format_friendly_time(comment.timestamp, self.cfg.timezone),
+                    location,
+                    comment.device.strip(),
+                    "置顶" if comment.pinned else "",
+                    "作者赞过" if comment.author_liked else "",
+                    f"{comment.reply_count}条回复" if comment.reply_count else "",
+                ),
+            )
+        )
+        name = comment.author
+        if target := reply_display_name(comment, parent):
+            name += f" 回复 {target}"
+        likes = str(comment.like_count) if comment.like_count is not None else ""
+        return markup.comment(
+            name,
+            avatar.key if avatar else "",
+            blocks,
+            details,
+            likes,
+            parent is not None,
+            separated,
+        )
 
-                test_width = current_line_width + char_width
-                if is_punctuation(next_char) and (
-                    punctuation_overhang is None
-                    or test_width <= max_width + punctuation_overhang
-                ):
-                    current_line += next_char
-                    current_line_width = test_width
-                    remaining_text = remaining_text[1:]
-                    continue
+    @staticmethod
+    def _block_html(block: _Block, markup: Any) -> Markup:
+        match block:
+            case Markup():
+                return block
+            case _ImageDescription():
+                return markup.image_description(block.text)
+            case TextContent():
+                return markup.copy(
+                    block.text,
+                    isinstance(block, _VideoSummary),
+                    isinstance(block, _VideoAISummary),
+                )
 
-                if test_width <= max_width:
-                    current_line += next_char
-                    current_line_width = test_width
-                    remaining_text = remaining_text[1:]
-                else:
-                    lines.append(current_line)
-                    current_line = next_char
-                    current_line_width = char_width
-                    remaining_text = remaining_text[1:]
-
-            if current_line:
-                lines.append(current_line)
-
-        return lines
+    @staticmethod
+    def _split_block(block: _Block) -> tuple[_Block, _Block] | None:
+        if not isinstance(block, TextContent) or len(block.text) < 2:
+            return None
+        text = block.text
+        middle = len(text) // 2
+        newline = text.rfind("\n", middle // 2, middle)
+        cut = newline + 1 if newline >= 0 else middle
+        return replace(block, text=text[:cut]), replace(block, text=text[cut:])

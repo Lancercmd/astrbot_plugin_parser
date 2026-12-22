@@ -7,8 +7,12 @@ import pytest
 from data.plugins.astrbot_plugin_parser.core.exception import (
     ContentUnavailableError,
 )
-from data.plugins.astrbot_plugin_parser.core.models import LinkContent
+from data.plugins.astrbot_plugin_parser.core.models import ImageContent, LinkContent
 from data.plugins.astrbot_plugin_parser.core.parsers import FanqieParser
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    body_text,
+    contents_of_type,
+)
 
 
 @pytest.mark.asyncio
@@ -31,8 +35,8 @@ async def test_fanqie_share_resolves_book_metadata(
     assert result.url == book_url
     assert result.title == "Book"
     assert result.author and result.author.name == "Lin"
-    assert result.text == "Synopsis"
-    assert len(result.img_contents) == 1
+    assert body_text(result) == "Synopsis"
+    assert len(contents_of_type(result, ImageContent)) == 1
 
 
 @pytest.mark.asyncio
@@ -68,12 +72,14 @@ async def test_fanqie_book_previews_public_details_and_chapter_links(
     downloader.download.assert_called_once_with(
         "https://p3-reading.fqnovelpic.com/avatar.jpg", default_suffix=".jpg"
     )
-    assert result.text == "已完结 · History / Adventure · 120,000 字 · 42 章\nSynopsis"
-    assert result.contents == [
-        LinkContent("https://fanqienovel.com/reader/10001", "开始阅读"),
-        LinkContent("https://fanqienovel.com/reader/10042", "最新章节：Ending"),
+    assert (
+        body_text(result)
+        == "已完结 · History / Adventure · 120,000 字 · 42 章\nSynopsis"
+    )
+    assert result.contents[1:] == [
+        LinkContent("https://fanqienovel.com/reader/10001", title="开始阅读"),
+        LinkContent("https://fanqienovel.com/reader/10042", title="最新章节：Ending"),
     ]
-    assert result.text in result.send_groups[0].contents[0].text
 
 
 @pytest.mark.asyncio
@@ -99,10 +105,10 @@ async def test_fanqie_reader_preview_uses_only_matching_chapter_metadata(
     result = await parser.parse(*parser.search_url(f"({chapter_url}?from=share)"))
     assert result.url == chapter_url
     assert result.title == "Opening"
-    assert result.text == "《Book》 · 2,000 字"
+    assert body_text(result) == "《Book》 · 2,000 字"
     assert result.timestamp == 1768059102
-    assert result.contents == [
-        LinkContent("https://fanqienovel.com/page/12345", "作品主页")
+    assert result.contents[1:] == [
+        LinkContent("https://fanqienovel.com/page/12345", title="作品主页")
     ]
     assert "Cookie" not in http.get.call_args.kwargs["headers"]
 

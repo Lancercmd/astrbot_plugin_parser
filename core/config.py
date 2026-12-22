@@ -6,7 +6,7 @@ import zoneinfo
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, get_type_hints
+from typing import Any, Literal, get_type_hints
 
 from astrbot.api import logger
 from astrbot.core.config.astrbot_config import AstrBotConfig
@@ -109,26 +109,16 @@ class ParserItem(ConfigNode):
     enable: bool
     use_proxy: bool
     cookies: str | None
-    show_body_text: bool | None
-    show_cover: bool | None
     use_original_image: bool | None
-    mixed_layout: bool | None
-    show_work_content: bool | None
-    text_max_length: int | None
-    video_send_mode: str | None
     video_codec_list: list | None
     video_quality: str | None
     video_codec: str | None
     video_format: str | None
     block_pcdn: bool | None
-    card_text_limit: int | None
     metube_url: str | None
     wait_timeout: int | None
     delete_after_fetch: bool | None
     nsfw: str | None
-    max_page: int | None
-    image_send_mode: str | None
-    send_blue_links: bool | None
 
     @property
     def name(self) -> str:
@@ -184,7 +174,7 @@ class ParserConfig(ConfigNodeContainer):
 
 
 class ParseRules(ConfigNode):
-    """Configure when parsing runs and which media it accepts."""
+    """Configure how chat messages trigger automatic parsing."""
 
     whitelist: list[str]
     blacklist: list[str]
@@ -195,41 +185,41 @@ class ParseRules(ConfigNode):
     search_card_fallback: bool
     debounce_interval: int
 
-    source_max_size: int
-    source_max_minute: int
+
+class CollectionConfig(ConfigNode):
+    """Configure which content to request when parsing or searching."""
+
     max_comments: int
-
-
-class SearchConfig(ConfigNode):
-    """Configure candidate search and selection behavior."""
-
-    result_limit: int
-    cards_per_row: int
-    timeout: int
-    recall_results: bool
+    fetch_comment_replies: bool
+    search_count: int
 
 
 class SendConfig(ConfigNode):
-    """Configure how parsed media is sent to chat."""
+    """Configure chat delivery of parsed media and search candidates."""
 
-    render_card: bool
+    single_media_mode: Literal["media_only", "smart", "full"]
+    card_page_height: int
+    markdown_threshold: int
     forward_threshold: int
-    audio_to_file: bool
+    forward_batch_size: int
     show_download_fail_tip: bool
+    recall_results: bool
 
 
 class NetworkConfig(ConfigNode):
-    """Configure request timeouts, retries, and the proxy address."""
+    """Configure network requests and media download limits."""
 
     common_timeout: int
     download_timeout: int
     download_retry_times: int
+    source_max_size: int
+    source_max_minute: int
     proxy: str
 
 
 class PluginConfig(ConfigNode):
     rules: ParseRules
-    search: SearchConfig
+    collection: CollectionConfig
     send: SendConfig
     network: NetworkConfig
 
@@ -242,8 +232,8 @@ class PluginConfig(ConfigNode):
         self.context = context
         self.admins_id = self.context.get_config().get("admins_id", [])
 
-        self.max_duration = self.rules.source_max_minute * 60
-        self.max_size = self.rules.source_max_size * 1024 * 1024
+        self.max_duration = self.network.source_max_minute * 60
+        self.max_size = self.network.source_max_size * 1024 * 1024
         self.result_ttl = 900
 
         tz = context.get_config().get("timezone")
@@ -259,7 +249,6 @@ class PluginConfig(ConfigNode):
         self.sample_file = self.plugin_dir / "tests" / "parsers" / "cases.toml"
         self.resource_dir = self.plugin_dir / "resources"
         self.logo_dir = self.plugin_dir / "views" / "parser" / "logos"
-        self.video_button_path = self.resource_dir / "media_button.png"
         self.font_path = self.resource_dir / "HYSongYunLangHeiW-1.ttf"
         self.parser = ParserConfig(self.parsers_template)
 

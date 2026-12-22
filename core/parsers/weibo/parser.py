@@ -20,29 +20,32 @@ from ...models import (
     Author,
     Comment,
     Content,
-    GraphicsContent,
+    GalleryContent,
     ImageContent,
+    LivePhotoContent,
     MediaSource,
-    ParseResult,
-    SearchResult,
-    SendGroup,
+    Post,
+    PostReferenceContent,
     StickerContent,
     TextContent,
     VideoContent,
 )
+from ...utils.article import article_contents
 from ...utils.comments import (
     catalog_comment_body,
     comment_media_url,
     fetch_comment_json,
     parse_comment_count,
+    parse_comment_id,
 )
 from ...utils.cookie import CookieJar, parse_cookie_header
+from ...utils.counts import parse_count
 from ...utils.live_photo import live_photo
 from ...utils.url import is_trusted_https_url
 from ...utils.webpage import MOBILE_PAGE_HEADERS, read_page_body
 from ..base import BaseParser, ParseException, Platform, handle
 from .login import WeiboLoginProvider
-from .search import COVER_DOMAINS, MOBILE_URL, WeiboSearch
+from .search import MOBILE_URL, WeiboSearch
 
 WEB_BASE_URL = "https://weibo.com"
 
@@ -93,13 +96,13 @@ class WeiBoParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search the mobile site for public Weibo posts.
 
         Args:
             keyword: Search terms.
             page: One-based page number. Pages after the first require login.
-            count: Maximum number of posts to return.
+            count: Requested batch size. Weibo returns its default page size.
 
         Returns:
             Search candidates that can be opened by the Weibo parser.
@@ -122,24 +125,10 @@ class WeiBoParser(BaseParser):
         return await self._search.search(
             keyword,
             page=page,
-            count=count,
             account_session=self.session if account_cookies else None,
             account_cookies=account_cookies or None,
-        )
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Create a downloadable image for a Weibo search candidate.
-
-        Args:
-            result: Candidate whose preview image should be loaded.
-
-        Returns:
-            The search candidate's preview image, if available.
-        """
-        if not is_trusted_https_url(result.thumbnail, COVER_DOMAINS):
-            return None
-        return ImageContent(
-            self.downloader.download(result.thumbnail, default_suffix=".jpg")
+            platform=self.platform,
+            downloader=self.downloader,
         )
 
     # https://weibo.com/tv/show/1034:5007449447661594?mid=5007452630158934
@@ -180,7 +169,7 @@ class WeiBoParser(BaseParser):
         _id = searched.group("id")
         return await self.parse_article(_id)
 
-    async def parse_article(self, _id: str) -> ParseResult:
+    async def parse_article(self, _id: str) -> Post:
         """Fetch a Weibo article and preserve the order of text and images.
 
         Args:
@@ -232,38 +221,23 @@ class WeiBoParser(BaseParser):
 
         data = msgspec.convert(detail.data, Data)
 
-        soup = BeautifulSoup(data.content, "html.parser")
-        contents: list[Content] = []
-        chat_contents: list[Content] = []
-        text_buffer: list[str] = []
+        def parse_image(node: Tag) -> ImageContent | None:
+            if node.name == "img" and isinstance(src := node.get("src"), str) and src:
+                alt = node.get("alt")
+                return ImageContent(
+                    self.downloader.download(src, default_suffix=".jpg"),
+                    alt=alt if isinstance(alt, str) else "",
+                )
+            return None
 
-        for element in soup.find_all(["p", "img"]):
-            if not isinstance(element, Tag):
-                continue
-
-            if element.name == "p":
-                text = element.get_text(strip=True)
-                # 去除零宽空格
-                text = text.replace("\u200b", "")
-                if text:
-                    text_buffer.append(text)
-            elif element.name == "img":
-                src = element.get("src")
-                if isinstance(src, str):
-                    text = "\n\n".join(text_buffer)
-                    alt = element.get("alt")
-                    graphics = GraphicsContent(
-                        self.downloader.download(src, default_suffix=".jpg"),
-                        text=text,
-                        alt=alt if isinstance(alt, str) else "",
-                    )
-                    contents.append(graphics)
-                    if text:
-                        chat_contents.append(TextContent(text))
-                    chat_contents.append(ImageContent(graphics.source))
-                    if graphics.alt:
-                        chat_contents.append(TextContent(graphics.alt))
-                    text_buffer.clear()
+        contents = article_contents(
+            data.content.replace("\u200b", ""),
+            data.url,
+            (),
+            self.downloader,
+            markdown=True,
+            parse_special=parse_image,
+        )
 
         author = Author(
             data.userinfo.screen_name,
@@ -274,20 +248,13 @@ class WeiBoParser(BaseParser):
             else None,
         )
 
-        end_text = "\n\n".join(text_buffer)
-        if end_text:
-            trailing = TextContent(end_text)
-            contents.append(trailing)
-            chat_contents.append(trailing)
-
-        result = self.result(
+        result = Post(
+            platform=self.platform,
             url=data.url,
             title=data.title or "",
             author=author,
             timestamp=data.create_at_unix,
-            text=end_text,
             contents=contents,
-            send_groups=[SendGroup(contents=chat_contents)],
         )
         await self._add_comments(result, self.ARTICLE_COMMENTS_URL, {"id": _id})
         return result
@@ -363,6 +330,7 @@ class WeiBoParser(BaseParser):
                     cover=self.downloader.download(cover_url, default_suffix=".jpg")
                     if cover_url
                     else None,
+                    description=text,
                     title=title,
                 )
             )
@@ -370,9 +338,13 @@ class WeiBoParser(BaseParser):
         # 时间戳
         timestamp = data.get("real_date")
 
-        result = self.result(
+        if text and not contents:
+            contents.append(TextContent(text))
+        result = Post(
+            platform=self.platform,
+            source_id=fid,
+            url=f"{WEB_BASE_URL}/tv/show/{fid}",
             title=title,
-            text=text,
             author=author,
             contents=contents,
             timestamp=timestamp,
@@ -444,16 +416,19 @@ class WeiBoParser(BaseParser):
             body = await resp.read()
 
         weibo_data = msgspec.json.decode(body, type=WeiboResponse).data
-        pending_text = []
-        status = weibo_data
-        while status is not None:
-            if status.isLongText:
-                pending_text.append(self._extend_status_text(status, headers))
-            status = status.retweeted_status
+        original = None
+        with suppress(msgspec.DecodeError):
+            original = msgspec.json.decode(
+                weibo_data.retweeted_status, type=WeiboData | None
+            )
+        pending_text = [
+            self._extend_status_text(status, headers)
+            for status in (weibo_data, original)
+            if status is not None and status.isLongText
+        ]
 
         needs_details = weibo_data.needs_photo_details or (
-            weibo_data.retweeted_status
-            and weibo_data.retweeted_status.needs_photo_details
+            original is not None and original.needs_photo_details
         )
         if needs_details:
             details, *_ = await gather(
@@ -462,8 +437,21 @@ class WeiBoParser(BaseParser):
         else:
             details = None
             await gather(*pending_text)
-        result = self._with_chat_text(self.build_weibo_data(weibo_data, details))
-        result.comment_count = parse_comment_count(weibo_data.comments_count)
+        result = self.build_weibo_data(weibo_data, details)
+        if original is not None:
+            original_details = None
+            if details is not None:
+                with suppress(msgspec.DecodeError):
+                    candidate = msgspec.json.decode(
+                        details.retweeted_status, type=WeiboStatusDetails | None
+                    )
+                    if candidate is not None and candidate.mblogid == original.bid:
+                        original_details = candidate
+            result.contents.append(
+                PostReferenceContent(
+                    self.build_weibo_data(original, original_details), relation="repost"
+                )
+            )
         if mid := parse_comment_count(weibo_data.id or weibo_id):
             await self._add_comments(
                 result, f"{self.MOBILE_BASE_URL}/comments/hotflow", {"mid": str(mid)}
@@ -471,11 +459,13 @@ class WeiBoParser(BaseParser):
         return result
 
     async def _add_comments(
-        self, result: ParseResult, endpoint: str, params: dict[str, str]
+        self, post: Post, endpoint: str, params: dict[str, str]
     ) -> None:
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         if limit <= 0:
             return
+        if "count" in params:
+            params = {**params, "count": str(min(limit, 20))}
         headers = {**self.headers, "accept": "application/json"}
         if endpoint == f"{self.MOBILE_BASE_URL}/comments/hotflow":
             headers.update(MOBILE_PAGE_HEADERS)
@@ -490,13 +480,13 @@ class WeiBoParser(BaseParser):
         if isinstance(data, dict):
             total = parse_comment_count(data.get("total_number", data.get("total")))
             if total is not None:
-                result.comment_count = total
+                post.comment_count = total
             data = data.get("data", data.get("comments"))
         if isinstance(data, list):
             sticker_sources: dict[str, MediaSource] = {}
-            result.comments = [
+            post.comments = [
                 comment
-                for row in data[:limit]
+                for row in data
                 if (
                     comment := await self._read_comment(
                         row,
@@ -599,7 +589,7 @@ class WeiBoParser(BaseParser):
         parsed_replies = (
             [
                 comment
-                for child in replies[:5]
+                for child in replies
                 if (
                     comment := await self._read_comment(
                         child, sticker_sources, use_sticker_catalog=use_sticker_catalog
@@ -611,16 +601,25 @@ class WeiBoParser(BaseParser):
             else []
         )
         location = row.get("source")
+        target = row.get("reply_comment")
+        target = target if isinstance(target, dict) else {}
+        target_user = target.get("user")
         return Comment(
+            reply_id=parse_comment_id(target.get("idstr") or target.get("id")),
+            reply_name=str(target_user.get("screen_name") or "")
+            if isinstance(target_user, dict)
+            else "",
+            source_id=parse_comment_id(row.get("idstr") or row.get("id")),
             author=str(user.get("screen_name") or ""),
-            text=message,
-            body=parts,
+            contents=(
+                *(parts or ((TextContent(message),) if message else ())),
+                *(ImageContent(source) for source in pictures),
+            ),
             avatar=self.downloader.download(
                 avatars[0], default_suffix=".jpg", backup_urls=avatars[1:]
             )
             if avatars
             else None,
-            pictures=tuple(pictures),
             timestamp=timestamp,
             like_count=parse_comment_count(
                 row.get("like_count", row.get("like_counts"))
@@ -709,7 +708,7 @@ class WeiBoParser(BaseParser):
 
     def build_weibo_data(
         self, data: "WeiboData", details: "WeiboStatusDetails | None" = None
-    ) -> ParseResult:
+    ) -> Post:
         """Build a status with its media in the published order.
 
         Args:
@@ -717,9 +716,9 @@ class WeiBoParser(BaseParser):
             details: Optional photo metadata for the same status.
 
         Returns:
-            The status, with any embedded repost.
+            The status and its own content.
         """
-        contents: list[Content] = []
+        media_items: list[ImageContent | LivePhotoContent | VideoContent] = []
         photo_details = (details.pic_infos if details else None) or data.pic_infos or {}
         mixed = (details.mix_media_info if details else None) or data.mix_media_info
         for item in mixed.items if mixed else ():
@@ -737,9 +736,9 @@ class WeiBoParser(BaseParser):
                 else self._video_content(media)
             )
             if content is not None:
-                contents.append(content)
+                media_items.append(content)
 
-        if not contents:
+        if not media_items:
             photos = data.pics or [
                 photo_details[pid]
                 for pid in (data.pic_ids or photo_details)
@@ -758,11 +757,11 @@ class WeiBoParser(BaseParser):
                     }
                     for media_id in data.mix_media_ids:
                         if media_id == page.url_ori:
-                            contents.append(video)
+                            media_items.append(video)
                         elif (photo := photos_by_id.pop(media_id, None)) and (
                             content := self._photo_content(photo, photo_details)
                         ) is not None:
-                            contents.append(content)
+                            media_items.append(content)
                     photos = [
                         photo
                         for photo in photos
@@ -770,10 +769,10 @@ class WeiBoParser(BaseParser):
                         or photo_id in photos_by_id
                     ]
                 else:
-                    contents.append(video)
+                    media_items.append(video)
             for photo in photos:
                 if (content := self._photo_content(photo, photo_details)) is not None:
-                    contents.append(content)
+                    media_items.append(content)
 
         # 构建作者
         author = Author(
@@ -783,28 +782,58 @@ class WeiBoParser(BaseParser):
             )
             if data.user.profile_image_url
             else None,
+            source_id=str(data.user.id) if data.user.id > 0 else None,
+            profile_url=f"{WEB_BASE_URL}/u/{data.user.id}"
+            if data.user.id > 0
+            else None,
         )
-        repost = None
-        if data.retweeted_status:
-            original = details.retweeted_status if details else None
-            repost = self.build_weibo_data(
-                data.retweeted_status,
-                original
-                if original and original.mblogid == data.retweeted_status.bid
-                else None,
+        body = (
+            BeautifulSoup(data.text, "html.parser")
+            if "<a" in data.text.lower()
+            else None
+        )
+        contents: list[Content]
+        if body is not None and body.select_one("a[href]"):
+            contents = article_contents(
+                body,
+                data.url,
+                self.LIVE_MEDIA_DOMAINS,
+                self.downloader,
+                markdown=True,
+                preserve_links=True,
             )
-
-        return self.result(
+        else:
+            text = data.text_content
+            contents = [TextContent(text)] if text else []
+        if len(media_items) > 1:
+            contents.append(GalleryContent(tuple(media_items)))
+        else:
+            contents.extend(media_items)
+        return Post(
+            platform=self.platform,
             title=data.title or "",
-            text=data.text_content,
             author=author,
             contents=contents,
             timestamp=data.timestamp,
             url=data.url,
-            repost=repost,
+            source_id=str(data.id or data.bid),
+            comment_count=parse_count(data.comments_count),
+            tags=tuple(
+                title
+                for topic in data.topic_struct
+                if isinstance(topic, dict)
+                and isinstance(title := topic.get("topic_title"), str)
+                and title
+            )
+            if isinstance(data.topic_struct, list)
+            else (),
+            like_count=parse_count(data.attitudes_count),
+            share_count=parse_count(data.reposts_count),
         )
 
-    def _photo_content(self, photo: "Pic", details: dict[str, "Pic"]) -> Content | None:
+    def _photo_content(
+        self, photo: "Pic", details: dict[str, "Pic"]
+    ) -> ImageContent | LivePhotoContent | VideoContent | None:
         metadata = details.get(photo.pid or photo.pic_id or "", photo)
         still_url = photo.still_url or metadata.still_url
         preview = (
@@ -819,8 +848,7 @@ class WeiBoParser(BaseParser):
         ):
             return VideoContent(
                 self.downloader.download(video, default_suffix=".mp4"),
-                cover=preview,
-                format="mp4",
+                cover=preview.source if preview else None,
             )
         clip_url = metadata.live_url or photo.live_url
         if clip_url and is_trusted_https_url(clip_url, self.LIVE_MEDIA_DOMAINS):
@@ -840,7 +868,6 @@ class WeiBoParser(BaseParser):
             if cover_url
             else None,
             title=page.title or page.page_title or "",
-            format="mp4",
         )
 
     def _base62_encode(self, number: int) -> str:
@@ -917,7 +944,7 @@ class WeiboStatusDetails(Struct):
     mblogid: str = ""
     pic_infos: dict[str, Pic] | None = None
     mix_media_info: MixMediaInfo | None = None
-    retweeted_status: "WeiboStatusDetails | None" = None
+    retweeted_status: msgspec.Raw = msgspec.Raw(b"null")
 
 
 class Urls(Struct):
@@ -977,6 +1004,9 @@ class WeiboData(Struct):
     status_title: str | None = None
     id: str | int | None = None
     comments_count: int | str | None = None
+    attitudes_count: Any = None
+    reposts_count: Any = None
+    topic_struct: Any = None
     isLongText: bool = False
     pics: list[Pic] | None = None
     pic_infos: dict[str, Pic] | None = None
@@ -984,7 +1014,7 @@ class WeiboData(Struct):
     page_info: PageInfo | None = None
     mix_media_info: MixMediaInfo | None = None
     mix_media_ids: list[str] | None = None
-    retweeted_status: "WeiboData | None" = None  # 转发微博
+    retweeted_status: msgspec.Raw = msgspec.Raw(b"null")
 
     @property
     def title(self) -> str | None:

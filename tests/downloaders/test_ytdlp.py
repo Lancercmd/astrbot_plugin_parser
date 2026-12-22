@@ -34,6 +34,16 @@ async def test_ytdlp_retains_only_complete_media_url(
         "channel_id": "UCsample",
         "url": None if mode == "unavailable" else direct_url,
         "filesize": 123456,
+        "like_count": 0,
+        "view_count": "12000",
+        "tags": ["Travel", "Nature"],
+        "save_count": "123",
+        "repost_count": None,
+        "chapters": [
+            {"title": "Intro", "start_time": 0, "end_time": 12},
+            {"title": "Main", "start_time": 12},
+            {"title": "Invalid", "start_time": float("nan")},
+        ],
     }
     if mode == "merged":
         raw["requested_formats"] = [
@@ -53,6 +63,15 @@ async def test_ytdlp_retains_only_complete_media_url(
 
     assert info.url == (direct_url if mode == "single" else "")
     assert info.size == (123456 if mode == "single" else 0)
+    assert (info.like_count, info.save_count, info.repost_count) == (0, 123, None)
+    assert info.view_count == 12000
+    assert info.tags == ("Travel", "Nature")
+    assert [
+        (chapter.title, chapter.start, chapter.end) for chapter in info.chapters
+    ] == [
+        ("Intro", 0, 12),
+        ("Main", 12, None),
+    ]
     if mode == "single":
         assert refreshed.url == f"{direct_url}?signature=fresh"
 

@@ -1,10 +1,10 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
-from data.plugins.astrbot_plugin_parser.core.models import SearchResult
+from data.plugins.astrbot_plugin_parser.core.models import MediaSource
 from data.plugins.astrbot_plugin_parser.core.parsers.douyin import DouyinParser
 from data.plugins.astrbot_plugin_parser.core.parsers.douyin.abogus import (
     ABogus,
@@ -54,7 +54,12 @@ async def test_search_videos_normalizes_results(
                         "duration": 81300,
                         "cover": {"url_list": ["//p.example/cover.jpg"]},
                     },
-                    "statistics": {"play_count": 12000},
+                    "statistics": {
+                        "play_count": 12000,
+                        "digg_count": 14,
+                        "collect_count": "7",
+                        "share_count": 0,
+                    },
                 }
             },
             {"aweme_info": {"desc": "Missing video id"}},
@@ -72,21 +77,26 @@ async def test_search_videos_normalizes_results(
         config.parser.douyin,
         domain="douyin.com",
     )
-    client = DouyinSearchClient(lambda: http_session, cookiejar, retry_times=1)
+    client = DouyinSearchClient(
+        lambda: http_session,
+        cookiejar,
+        retry_times=1,
+        platform=DouyinParser.platform,
+        cover_source=Mock(side_effect=lambda url: MediaSource(AsyncMock(), url=url)),
+    )
 
     (item,) = await client.search_videos("example", page=2, count=5)
 
-    assert item == SearchResult(
-        platform="douyin",
-        item_id="1234567890123456",
-        title="Example Douyin video",
-        url="https://www.douyin.com/video/1234567890123456",
-        subtitle="Example creator · 1:21 · 1.2万播放",
-        thumbnail="https://p.example/cover.jpg",
-        author="Example creator",
-        duration="1:21",
-        play_count=12000,
-    )
+    assert item.platform == DouyinParser.platform
+    assert item.contents is None
+    assert item.source_id == "1234567890123456"
+    assert item.title == "Example Douyin video"
+    assert item.url == "https://www.douyin.com/video/1234567890123456"
+    assert item.cover.source.url == "https://p.example/cover.jpg"
+    assert item.author.name == "Example creator"
+    assert item.duration == 81
+    assert item.view_count == 12000
+    assert (item.like_count, item.favorite_count, item.share_count) == (14, 7, 0)
     args, kwargs = http_session.get.call_args
     parsed = urlsplit(args[0])
     query = parse_qs(parsed.query)
@@ -120,7 +130,13 @@ async def test_search_clamps_page_size_to_max_page_size(
     )
     http_session.get.side_effect = None
     http_session.get.return_value = response({"status_code": 0, "data": []})
-    client = DouyinSearchClient(lambda: http_session, cookiejar, retry_times=1)
+    client = DouyinSearchClient(
+        lambda: http_session,
+        cookiejar,
+        retry_times=1,
+        platform=DouyinParser.platform,
+        cover_source=Mock(side_effect=lambda url: MediaSource(AsyncMock(), url=url)),
+    )
 
     await client.search_videos("example", page=2, count=18)
 
@@ -146,7 +162,13 @@ async def test_search_reuses_impr_id_as_search_id(
         response({"status_code": 0, "log_pb": {"impr_id": "impr-1"}, "data": []}),
         response({"status_code": 0, "log_pb": {"impr_id": "impr-2"}, "data": []}),
     ]
-    client = DouyinSearchClient(lambda: http_session, cookiejar, retry_times=1)
+    client = DouyinSearchClient(
+        lambda: http_session,
+        cookiejar,
+        retry_times=1,
+        platform=DouyinParser.platform,
+        cover_source=Mock(side_effect=lambda url: MediaSource(AsyncMock(), url=url)),
+    )
 
     await client.search_videos("example", page=1, count=10)
     await client.search_videos("example", page=2, count=10)
@@ -177,7 +199,13 @@ async def test_search_reports_douyin_verification_check(
             "search_nil_info": {"search_nil_type": "verify_check"},
         }
     )
-    client = DouyinSearchClient(lambda: http_session, cookiejar, retry_times=1)
+    client = DouyinSearchClient(
+        lambda: http_session,
+        cookiejar,
+        retry_times=1,
+        platform=DouyinParser.platform,
+        cover_source=Mock(side_effect=lambda url: MediaSource(AsyncMock(), url=url)),
+    )
 
     with pytest.raises(ParseException, match="verification check"):
         await client.search_videos("example")
@@ -194,6 +222,7 @@ async def test_parser_search_uses_requested_count(make_parser, monkeypatch):
     search_videos.assert_awaited_once_with("example", page=2, count=5)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("thumbnail_url", "cookie"),
     [
@@ -201,29 +230,32 @@ async def test_parser_search_uses_requested_count(make_parser, monkeypatch):
         ("https://p.example/cover.jpg", None),
     ],
 )
-def test_search_thumbnail_uses_douyin_parser_headers(
+async def test_search_cover_uses_douyin_parser_headers(
     make_parser, thumbnail_url, cookie
 ):
     parser = make_parser(DouyinParser, cookies="sessionid=test")
-    result = SearchResult(
-        platform="douyin",
-        item_id="1234567890123456",
-        title="Example",
-        url="https://www.douyin.com/video/1234567890123456",
-        thumbnail=thumbnail_url,
+    candidate = parser.search_client._normalize_search_row(
+        {
+            "aweme_info": {
+                "aweme_id": "1234567890123456",
+                "desc": "Example",
+                "video": {"cover": {"url_list": [thumbnail_url]}},
+                "statistics": {"play_count": 0, "digg_count": 20},
+            },
+        }
     )
 
-    media = parser.search_thumbnail(result)
-
-    assert media is not None
+    assert candidate is not None
+    assert candidate.view_count is None
+    assert candidate.cover.source is parser.downloader.download.return_value
     assert len(download_calls(parser.downloader, ".jpg")) == 1
     args, kwargs = download_calls(parser.downloader, ".jpg")[-1]
-    assert args == (result.thumbnail,)
+    assert args == (thumbnail_url,)
     assert kwargs["headers"]["Referer"] == "https://www.douyin.com/"
     assert kwargs["headers"].get("Cookie") == cookie
 
 
-def test_cover_prefers_non_p3_node():
+def test_cover_prefers_non_p3_node(make_parser):
     row = {
         "aweme_info": {
             "aweme_id": "1234567890123456",
@@ -239,13 +271,17 @@ def test_cover_prefers_non_p3_node():
         }
     }
 
-    result = DouyinSearchClient._normalize_search_row(row)
+    parser = make_parser(DouyinParser)
+    result = parser.search_client._normalize_search_row(row)
 
     assert result is not None
-    assert result.thumbnail == "https://p9-pc-sign.douyinpic.com/cover.jpeg"
+    assert (
+        parser.downloader.download.call_args.args[0]
+        == "https://p9-pc-sign.douyinpic.com/cover.jpeg"
+    )
 
 
-def test_cover_keeps_p3_when_it_is_the_only_node():
+def test_cover_keeps_p3_when_it_is_the_only_node(make_parser):
     row = {
         "aweme_info": {
             "aweme_id": "1234567890123456",
@@ -254,7 +290,11 @@ def test_cover_keeps_p3_when_it_is_the_only_node():
         }
     }
 
-    result = DouyinSearchClient._normalize_search_row(row)
+    parser = make_parser(DouyinParser)
+    result = parser.search_client._normalize_search_row(row)
 
     assert result is not None
-    assert result.thumbnail == "https://p3-pc-sign.douyinpic.com/cover.jpeg"
+    assert (
+        parser.downloader.download.call_args.args[0]
+        == "https://p3-pc-sign.douyinpic.com/cover.jpeg"
+    )

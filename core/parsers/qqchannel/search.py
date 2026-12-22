@@ -6,7 +6,8 @@ from collections.abc import Iterator
 from re import fullmatch
 from urllib.parse import parse_qs, urlsplit
 
-from ...models import SearchResult
+from ...downloaders import AiohttpDownloader
+from ...models import Author, ImageContent, Platform, Post
 from ...utils.url import is_trusted_https_url
 from .content import IMAGE_HOST_SUFFIXES
 
@@ -17,12 +18,15 @@ POST_LINK = (
 )
 
 
-def search_posts(rows: list[object], platform: str) -> Iterator[SearchResult]:
+def search_posts(
+    rows: list[object], platform: Platform, downloader: AiohttpDownloader
+) -> Iterator[Post]:
     """Read post candidates from the site's mixed search result list.
 
     Args:
         rows: Search result cards in the platform's ranking order.
         platform: The parser platform identifier.
+        downloader: The parser's downloader for search covers.
 
     Yields:
         Posts with validated canonical URLs, in the order returned by the API.
@@ -80,18 +84,24 @@ def search_posts(rows: list[object], platform: str) -> Iterator[SearchResult]:
                         if is_trusted_https_url(image, IMAGE_HOST_SUFFIXES):
                             thumbnail = image
                             break
-        yield SearchResult(
+        yield Post(
             platform=platform,
-            item_id=feed_id,
+            source_id=feed_id,
+            contents=None,
             title=(
                 title
                 or description
                 or (name.strip() if isinstance(name, str) else "")
                 or "腾讯频道帖子"
-            )[:200],
+            ),
             url=url,
-            subtitle=description[:300] if title and description != title else "",
-            thumbnail=thumbnail,
-            author=author,
-            thumbnail_via_server=bool(thumbnail),
+            summary=description if title and description != title else "",
+            cover=ImageContent(
+                downloader.download(
+                    thumbnail, default_suffix=".jpg", headers={"Referer": url}
+                )
+            )
+            if thumbnail
+            else None,
+            author=Author(author) if author else None,
         )

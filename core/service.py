@@ -5,9 +5,8 @@ import hashlib
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack, aclosing
+from dataclasses import replace
 from functools import partial
-from pathlib import Path
-from stat import S_ISREG
 from typing import cast
 
 from astrbot.api import logger
@@ -16,39 +15,31 @@ from .config import PluginConfig
 from .exception import ParseException, SizeLimitException, UnsupportedLinkError
 from .models import (
     AudioContent,
-    CodeBlockContent,
+    Author,
     Content,
     FileContent,
-    GraphicsContent,
+    GalleryContent,
     ImageContent,
     LinkContent,
     LoginEvent,
     LoginStatus,
-    MathContent,
+    MarkdownContent,
     MediaSource,
     MediaUpdate,
-    ParseResult,
     Platform,
     PollContent,
-    QuoteContent,
-    SearchBatch,
-    SearchResult,
+    Post,
+    PostReferenceContent,
     StickerContent,
-    TableContent,
     TextContent,
     VideoContent,
 )
 from .models.login import LoginCredential
-from .parsers import BaseParser, QQChannelParser
+from .parsers import BaseParser
 from .parsers.base import LoginFlow
-from .renderer import Renderer
 from .utils.debounce import Debouncer
-from .utils.share import (
-    QQChannelCard,
-    QQShareCard,
-    normalize_card_title,
-    search_title_keywords,
-)
+
+type ParseCandidate = tuple[str, Callable[[], Awaitable[Post | None]]]
 
 
 class ParserService:
@@ -56,7 +47,6 @@ class ParserService:
 
     def __init__(self, config: PluginConfig) -> None:
         self._config = config
-        self.renderer = Renderer(config, self._load_card_media)
         self._debouncer = Debouncer(config)
         self._resources: AsyncExitStack | None = None
         self._parser_map: dict[str, BaseParser] = {}
@@ -75,8 +65,7 @@ class ParserService:
         self._media_tasks: set[asyncio.Task[MediaUpdate]] = set()
 
     async def initialize(self) -> None:
-        """Load rendering assets and start the configured parsers."""
-        await asyncio.to_thread(self.renderer.load_resources)
+        """Start the configured parsers."""
         if self._resources is not None:
             return
 
@@ -193,9 +182,7 @@ class ParserService:
                 return keyword, match
         return None
 
-    async def parse_url(
-        self, url: str, *, platform_name: str | None = None
-    ) -> ParseResult:
+    async def parse_url(self, url: str, *, platform_name: str | None = None) -> Post:
         """Parse an explicitly requested link.
 
         Args:
@@ -209,7 +196,7 @@ class ParserService:
             ValueError: No enabled parser matches the link.
         """
         if platform_name is not None:
-            parser = self._parsers.get(platform_name)
+            parser = self.get_parser(platform_name)
             if parser is None:
                 raise UnsupportedLinkError(f"Parser is disabled: {platform_name}")
             try:
@@ -224,18 +211,85 @@ class ParserService:
         keyword, match = matched
         return await self._parser_map[keyword].parse(keyword, match)
 
+    async def parse_search_result(self, candidate: Post) -> Post:
+        """Parse a selected post and fill in metadata from its search result.
+
+        Args:
+            candidate: The post selected from the platform search.
+
+        Returns:
+            The parsed post with any missing metadata filled from the candidate.
+
+        Raises:
+            UnsupportedLinkError: The candidate has no parseable link.
+        """
+        if not candidate.url:
+            raise UnsupportedLinkError("Search result has no URL")
+        post = await self.parse_url(
+            candidate.url, platform_name=candidate.platform.name
+        )
+        author = post.author or candidate.author
+        if post.author is not None and candidate.author is not None:
+            detail_author, search_author = post.author, candidate.author
+            same_author = (
+                detail_author.source_id == search_author.source_id
+                if detail_author.source_id and search_author.source_id
+                else not (detail_author.name and search_author.name)
+                or detail_author.name == search_author.name
+            )
+            if same_author:
+                author = Author(
+                    name=detail_author.name or search_author.name,
+                    avatar=detail_author.avatar or search_author.avatar,
+                    description=detail_author.description or search_author.description,
+                    source_id=detail_author.source_id or search_author.source_id,
+                    profile_url=detail_author.profile_url or search_author.profile_url,
+                )
+        return replace(
+            post,
+            source_id=post.source_id or candidate.source_id,
+            title=post.title or candidate.title,
+            author=author,
+            url=post.url or candidate.url,
+            timestamp=post.timestamp
+            if post.timestamp is not None
+            else candidate.timestamp,
+            updated_at=post.updated_at
+            if post.updated_at is not None
+            else candidate.updated_at,
+            tags=post.tags or candidate.tags,
+            contents=post.contents if post.contents is not None else candidate.contents,
+            cover=post.cover or candidate.cover,
+            summary=post.summary or candidate.summary,
+            duration=post.duration if post.duration is not None else candidate.duration,
+            view_count=post.view_count
+            if post.view_count is not None
+            else candidate.view_count,
+            comment_count=post.comment_count
+            if post.comment_count is not None
+            else candidate.comment_count,
+            like_count=post.like_count
+            if post.like_count is not None
+            else candidate.like_count,
+            favorite_count=post.favorite_count
+            if post.favorite_count is not None
+            else candidate.favorite_count,
+            share_count=post.share_count
+            if post.share_count is not None
+            else candidate.share_count,
+            extra=candidate.extra | post.extra,
+        )
+
     async def load_media(
         self,
-        result: ParseResult | None = None,
         *,
-        sources: Iterable[MediaSource] | None = None,
+        sources: Iterable[MediaSource],
         timeout: float | None = None,
     ) -> AsyncGenerator[MediaUpdate, None]:
         """Load selected media and report each outcome as soon as it is ready.
 
         Args:
-            result: Parsed metadata with the default sources to load.
-            sources: Explicit sources to load, which can also be passed on their own.
+            sources: Media sources selected by the caller.
             timeout: Optional time limit per source, in seconds, after it starts.
 
         Yields:
@@ -246,19 +300,18 @@ class ParserService:
             try:
                 async with self._media_slots, asyncio.timeout(timeout):
                     path = await source.get_path()
-                    info = path.stat()
-                    if not S_ISREG(info.st_mode):
-                        raise FileNotFoundError(path)
-                    if info.st_size > self._config.max_size:
+                    if (
+                        source.size_bytes is not None
+                        and source.size_bytes > self._config.max_size
+                    ):
                         raise SizeLimitException
             except Exception as error:
                 return MediaUpdate(source, error=error)
-            return MediaUpdate(source, path=path, size_bytes=info.st_size)
+            return MediaUpdate(
+                source, path=path, size_bytes=source.size_bytes, format=source.format
+            )
 
-        if sources is None:
-            sources = result.iter_media_sources() if result is not None else ()
-        origins = dict.fromkeys(source.origin for source in sources)
-        tasks = [asyncio.create_task(load(source)) for source in origins]
+        tasks = [asyncio.create_task(load(source)) for source in dict.fromkeys(sources)]
         self._media_tasks.update(tasks)
         try:
             for completed in asyncio.as_completed(tasks):
@@ -270,29 +323,15 @@ class ParserService:
             await asyncio.gather(*tasks, return_exceptions=True)
             self._media_tasks.difference_update(tasks)
 
-    async def _load_card_media(
-        self, result: ParseResult, source: MediaSource
-    ) -> Path | None:
-        """Resolve optional media for a card through the shared loading service.
+    def _post_fingerprint(self, post: Post, *, include_reference: bool = True) -> str:
+        """Compute the post fingerprint used for message deduplication.
 
         Args:
-            result: Parsed result containing the source.
-            source: Media to load.
+            post: Parsed post to fingerprint.
+            include_reference: Whether to incorporate directly referenced posts.
 
         Returns:
-            The local path, or None if the media could not be loaded.
-        """
-        async with aclosing(self.load_media(result, sources=(source,))) as updates:
-            return (await anext(updates)).path
-
-    def _get_resource_id(self, result: ParseResult) -> str:
-        """Compute the resource fingerprint used for message deduplication.
-
-        Args:
-            result: Parsed content to fingerprint.
-
-        Returns:
-            A digest of the fields used to identify duplicate results.
+            A digest of the fields used to identify duplicate posts.
         """
         digest = hashlib.blake2b(digest_size=8)
 
@@ -305,38 +344,45 @@ class ParserService:
             add(len(contents))
             for content in contents:
                 add(type(content).__name__)
-                if isinstance(content, (AudioContent, VideoContent)):
+                if isinstance(content, GalleryContent):
+                    add_contents(content.items)
+                elif isinstance(content, PostReferenceContent):
+                    add(content.relation)
+                    add(
+                        self._post_fingerprint(
+                            content.post,
+                            include_reference=include_reference and content.is_embedded,
+                        )
+                    )
+                elif isinstance(content, (AudioContent, VideoContent)):
                     add(content.duration)
                 elif isinstance(content, FileContent):
-                    add(content.name)
-                elif isinstance(content, GraphicsContent):
-                    add(content.text)
+                    add(content.source.filename)
+                    add(content.description)
+                elif isinstance(content, ImageContent):
+                    add(content.description)
                     add(content.alt)
-                elif isinstance(content, (TextContent, CodeBlockContent)):
+                elif isinstance(content, (TextContent, MarkdownContent)):
                     add(content.text)
-                elif isinstance(
-                    content, (LinkContent, MathContent, PollContent, QuoteContent)
-                ):
+                elif isinstance(content, (LinkContent, PollContent)):
                     add(content.plain_text)
-                elif isinstance(content, TableContent):
-                    add(content.headers)
-                    add(content.rows)
                 elif isinstance(content, StickerContent):
-                    add(content.fallback_text)
+                    add(content.alt)
 
-        add(result.platform.name)
-        add(result.url)
-        add(result.timestamp)
-        if result.author:
-            add(result.author.name)
+        add(post.platform.name)
+        add(post.url)
+        add(post.timestamp)
+        if post.author:
+            add(post.author.name)
 
-        add_contents(result.contents)
-        add(len(result.send_groups))
-        for group in result.send_groups:
-            add_contents(group.contents)
-
-        if result.repost:
-            add(self._get_resource_id(result.repost))
+        contents = post.contents or ()
+        if not include_reference:
+            contents = [
+                item
+                for item in contents
+                if not isinstance(item, PostReferenceContent) or item.is_embedded
+            ]
+        add_contents(contents)
 
         return digest.hexdigest()
 
@@ -346,40 +392,35 @@ class ParserService:
         session_id: str,
         *,
         before_parse: Callable[[], Awaitable[bool]] | None = None,
-        channel_card: QQChannelCard | None = None,
-        search_card: QQShareCard | None = None,
-        send_result: Callable[[ParseResult], Awaitable[bool]] | None = None,
-    ) -> ParseResult | None:
-        """Parse the first supported link and optionally deliver the result.
+        preferred: ParseCandidate | None = None,
+        fallback: ParseCandidate | None = None,
+        send_post: Callable[[Post], Awaitable[bool]] | None = None,
+    ) -> Post | None:
+        """Parse the first supported link and optionally deliver the post.
 
         Args:
             text: Text extracted from the message.
             session_id: Unified message origin used for deduplication.
-            before_parse: Optional arbitration callback run after a link matches.
-            channel_card: Public QQ Channel fields associated with the selected message.
-            search_card: Title-only QQ share card resolved through a platform search.
-            send_result: Delivery callback. When supplied, deduplication is recorded
+            before_parse: Optional arbitration callback run after selecting a parse.
+            preferred: Deduplication key and parse callback given priority over text.
+            fallback: Deduplication key and parse callback used if text has no match.
+                The key is also recorded when this callback finds no distinct post.
+            send_post: Delivery callback. When supplied, deduplication is recorded
                 only if the callback confirms delivery. Otherwise, parsing is sufficient.
 
         Returns:
-            The parsed result on success, or None when skipped or delivery failed.
+            The parsed post on success, or None when skipped or delivery failed.
         """
-        channel = self._parsers.get("qqchannel") if channel_card else None
-        search_fallback = False
-        if channel_card and isinstance(channel, QQChannelParser):
-            link = channel_card.url
-            parse = partial(channel.parse_card, channel_card)
+        used_fallback = False
+        if preferred is not None:
+            link, parse = preferred
         elif text and (matched := self._match_text(text)):
             keyword, match = matched
             link = match.group(0)
             parse = partial(self._parser_map[keyword].parse, keyword, match)
-        elif search_card is not None and self._search_card_fallback_enabled():
-            link = (
-                f"search:{search_card.platform}:"
-                f"{normalize_card_title(search_card.title)}"
-            )
-            search_fallback = True
-            parse = partial(self.parse_search_card, search_card)
+        elif fallback is not None:
+            link, parse = fallback
+            used_fallback = True
         else:
             return None
         if before_parse is not None and not await before_parse():
@@ -390,98 +431,36 @@ class ParserService:
             if not link_claimed:
                 logger.warning(f"[parser] Skipping duplicate link: {link}")
                 return None
-            result = await parse()
-            if result is None:
-                if search_fallback:
-                    # Cool down title cards even when the search found nothing,
-                    # so repeated identical cards do not re-query the platform.
+            post = await parse()
+            if post is None:
+                if used_fallback:
                     self._debouncer.record(session_id, link_key)
                 return None
-            resource_id = self._get_resource_id(result)
-            resource_key = f"res:{resource_id}"
-            with self._debouncer.claim(session_id, resource_key) as resource_claimed:
-                if not resource_claimed:
+            fingerprint = self._post_fingerprint(post)
+            post_key = f"res:{fingerprint}"
+            with self._debouncer.claim(session_id, post_key) as post_claimed:
+                if not post_claimed:
                     logger.warning(
-                        f"[parser] Skipping duplicate resource: {resource_id}"
+                        f"[parser] Skipping duplicate resource: {fingerprint}"
                     )
-                    if search_fallback:
-                        # The resource already exists; cool down this title card too
-                        # so repeated copies do not search and parse it again.
+                    if used_fallback:
                         self._debouncer.record(session_id, link_key)
                     return None
-                if send_result is not None and not await send_result(result):
+                if send_post is not None and not await send_post(post):
                     return None
-                self._debouncer.record(session_id, link_key, resource_key)
-        return result
+                self._debouncer.record(session_id, link_key, post_key)
+        return post
 
-    def _search_card_fallback_enabled(self) -> bool:
-        """Return whether title-only share cards may trigger a platform search."""
-        value = getattr(self._config.rules, "search_card_fallback", None)
-        return value is None or bool(value)
-
-    async def parse_search_card(self, card: QQShareCard) -> ParseResult | None:
-        """Resolve a title-only share card through a platform title search.
-
-        This mirrors the last-resort degradation used when a share card carries no
-        URL: search the platform by its title, and only accept a result whose title
-        matches the card title exactly.
+    def get_parser(self, platform_name: str) -> BaseParser | None:
+        """Find an enabled parser by platform identifier.
 
         Args:
-            card: Platform and title detected from the share card.
+            platform_name: Exact parser identifier.
 
         Returns:
-            The parsed result, or None when the platform cannot search or no result
-            matches the card title exactly.
+            The active parser instance, if available.
         """
-        parser = self._parsers.get(card.platform)
-        if parser is None or not parser.supports_search:
-            return None
-        target = normalize_card_title(card.title)
-        if not target:
-            return None
-        for keyword in search_title_keywords(card.title):
-            try:
-                results = await parser.search(
-                    keyword, count=self._config.search.result_limit
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[parser] Share card title search failed for %s (%r): %s",
-                    card.platform,
-                    keyword,
-                    exc,
-                )
-                continue
-            matches = [
-                result
-                for result in results
-                if normalize_card_title(result.title) == target
-            ]
-            if not matches:
-                continue
-            for result in matches:
-                try:
-                    parsed = await self.parse_url(
-                        result.url, platform_name=card.platform
-                    )
-                except Exception as exc:
-                    # Try the next exact-title candidate if this one cannot be parsed.
-                    logger.warning(
-                        "[parser] Share card candidate parse failed for %s: %s",
-                        result.url,
-                        exc,
-                    )
-                    continue
-                if parsed is not None:
-                    return parsed
-            # Exact candidates existed for this keyword; recall is fine, stop.
-            return None
-        logger.info(
-            "[parser] No exact title match for %s share card: %s",
-            card.platform,
-            card.title,
-        )
-        return None
+        return self._parsers.get(platform_name)
 
     def enabled_platforms(self) -> list[Platform]:
         """Return the platforms loaded by the service."""
@@ -495,52 +474,46 @@ class ParserService:
             if parser.supports_search
         ]
 
-    async def search_batch(
+    async def search_with_fallback(
         self,
         keyword: str,
         *,
         platform_name: str = "",
         page: int = 1,
         count: int = 10,
-    ) -> SearchBatch:
+    ) -> list[Post]:
         """Search one platform or fall back through searchable platforms in order.
 
         Args:
             keyword: Search phrase.
             platform_name: Optional exclusive platform identifier.
             page: One-based result page.
-            count: Maximum number of results from a platform.
+            count: Requested batch size for each platform.
 
         Returns:
-            Results, the matching platform, and platforms attempted in order.
+            The first non-empty list of posts, or an empty list if none match.
 
         Raises:
             UnsupportedLinkError: The requested platform is disabled or cannot search.
         """
         platforms = self.searchable_platforms()
         if platform_name:
-            platform = next(
-                (item for item in platforms if item.name == platform_name), None
-            )
-            if platform is None:
+            platforms = [item for item in platforms if item.name == platform_name]
+            if not platforms:
                 raise UnsupportedLinkError(
                     f"Search is unavailable for platform: {platform_name}"
                 )
-            platforms = [platform]
 
-        attempted_platforms = []
         for platform in platforms:
-            attempted_platforms.append(platform.name)
             try:
                 results = await self.search(
                     platform.name, keyword, page=page, count=count
                 )
-            except Exception as exc:
-                logger.warning("Platform search failed for %s: %s", platform.name, exc)
+            except Exception:
                 continue
             if results:
-                return SearchBatch(results, platform.name, attempted_platforms)
-        return SearchBatch(attempted_platforms=attempted_platforms)
+                return results
+        return []
 
     async def search(
         self,
@@ -549,59 +522,24 @@ class ParserService:
         *,
         page: int = 1,
         count: int = 10,
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search items with an enabled platform parser.
 
         Args:
             platform_name: Exact parser identifier.
             keyword: Search phrase.
             page: One-based result page.
-            count: Maximum number of results.
+            count: Requested batch size.
 
         Raises:
             UnsupportedLinkError: The parser is disabled or does not search.
         """
-        parser = self._parsers.get(platform_name)
+        parser = self.get_parser(platform_name)
         if parser is None or not parser.supports_search:
             raise UnsupportedLinkError(
                 f"Search is unavailable for platform: {platform_name}"
             )
-        results = await parser.search(keyword, page=page, count=count)
-        return results[:count]
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Create a parser-managed thumbnail component for a search result.
-
-        Args:
-            result: Search result whose thumbnail should be loaded.
-
-        Returns:
-            An image media component, or None when its parser has no thumbnail.
-        """
-        parser = self._parsers.get(result.platform)
-        if parser is None:
-            return None
-        return parser.search_thumbnail(result)
-
-    async def load_search_thumbnail(
-        self, result: SearchResult, *, timeout: float
-    ) -> MediaUpdate | None:
-        """Load an optional search cover through the shared media queue.
-
-        Args:
-            result: Previously returned search candidate.
-            timeout: Seconds allowed to load the image after acquiring a media slot.
-
-        Returns:
-            The cover load outcome, or None if the parser provides no cover.
-        """
-        source = self.search_thumbnail(result)
-        if source is None:
-            return None
-        async with aclosing(
-            self.load_media(sources=(source,), timeout=timeout)
-        ) as updates:
-            return await anext(updates)
+        return await parser.search(keyword, page=page, count=count)
 
     def find_login_platforms(self, query: str = "") -> list[Platform]:
         """Find enabled platforms with a login flow, preferring exact matches.

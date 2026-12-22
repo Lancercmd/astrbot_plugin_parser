@@ -6,11 +6,15 @@ import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
     ImageContent,
     LinkContent,
+    LivePhotoContent,
     PollContent,
     PollOption,
+    PostReferenceContent,
     TextContent,
+    VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.x import XParser
 from data.plugins.astrbot_plugin_parser.core.public_api import MediaParserImpl
@@ -18,7 +22,9 @@ from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
     Case,
+    body_text,
     case_params,
+    contents_of_type,
     download_calls,
 )
 
@@ -58,10 +64,14 @@ async def test_status_preserves_link_and_poll_in_the_shared_service(
         )
     ]
     result = await parser.parse(*parser.search_url(url))
-    link_content, poll = result.contents
-    assert link_content == LinkContent(link, "Details")
+    post_body, link_content, poll = result.contents
+    assert isinstance(post_body, TextContent)
+    assert link_content == LinkContent(link, title="Details")
     assert isinstance(poll, PollContent) and poll.closed
-    assert poll.options == (PollOption("Friday", 9), PollOption("Saturday", 3))
+    assert poll.options == (
+        PollOption("Friday", votes=9),
+        PollOption("Saturday", votes=3),
+    )
     assert poll.total_votes == 12 and poll.total_voters is None
 
     service = ParserService(parser.cfg)
@@ -79,7 +89,21 @@ async def test_status_preserves_link_and_poll_in_the_shared_service(
         }
     )
     output = await MediaParserImpl(service).parse(url, platform=parser.platform.name)
-    assert output["contents"] == [{"kind": "text", "text": "投票\nFriday\nSaturday"}]
+    assert output["contents"] == [
+        {"kind": "text", "text": "Choose a date"},
+        {
+            "kind": "poll",
+            "text": "投票\nFriday\nSaturday",
+            "options": [
+                {"text": "Friday", "votes": None},
+                {"text": "Saturday", "votes": None},
+            ],
+            "total_votes": None,
+            "total_voters": None,
+            "closed": False,
+            "close_at": None,
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -136,9 +160,9 @@ async def test_status_selects_highest_bitrate_trusted_mp4(
     assert http.get.call_args.args == (f"https://api.fxtwitter.com/2/status/{post_id}",)
     assert result.url == url
     assert (result.platform.name, result.platform.display_name) == ("x", "X")
-    assert result.text == "Example status"
+    assert body_text(result) == "Example status"
     assert not result.title
-    assert result.video_contents[0].duration == 8.5
+    assert contents_of_type(result, VideoContent)[0].duration == 8.5
     assert download_calls(downloader, ".jpg")[-1].args == (cover,)
     assert download_calls(downloader, ".mp4")[-1].args == (video,)
 
@@ -155,6 +179,9 @@ async def test_status_handles_text_and_quoted_media(
         "type": "status",
         "id": url.rsplit("/", 1)[-1],
         "text": "Main & text",
+        "likes": 0,
+        "bookmarks": 3,
+        "retweets": 21,
         "created_timestamp": 1142974214,
         "author": {"name": "Author", "screen_name": "author", "avatar_url": avatar},
         "media": {},
@@ -165,15 +192,33 @@ async def test_status_handles_text_and_quoted_media(
             "id": "42",
             "url": "https://x.com/original/status/42",
             "text": "Original text",
+            "likes": 32,
             "author": {"screen_name": "original"},
             "created_at": "Thu Dec 07 18:09:33 +0000 2023",
+            "quote": {
+                "type": "status",
+                "id": "43",
+                "media": {
+                    "all": [
+                        {
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/inner.jpg",
+                        }
+                    ]
+                },
+            },
             "media": {
                 "all": [
                     {
                         "type": "photo",
                         "url": "https://pbs.twimg.com/media/quoted.jpg",
                         "altText": "Quoted image",
-                    }
+                    },
+                    {
+                        "type": "photo",
+                        "url": "https://pbs.twimg.com/media/second.jpg",
+                        "altText": "Second image",
+                    },
                 ]
             },
         }
@@ -181,24 +226,35 @@ async def test_status_handles_text_and_quoted_media(
 
     result = await parser.parse(*parser.search_url(url))
 
-    assert result.text == "Main & text"
+    assert body_text(result) == "Main & text"
+    assert (result.like_count, result.favorite_count, result.share_count) == (0, 3, 21)
     assert result.timestamp == 1142974214
     assert result.author and result.author.name == "Author" and result.author.avatar
     assert download_calls(downloader, ".jpg")[0].args == (avatar,)
     if quoted:
-        assert result.repost and result.repost.text == "Original text"
-        assert result.repost.url == "https://x.com/original/status/42"
-        assert result.repost.timestamp == 1701972573
-        assert result.repost.author and result.repost.author.name == "original"
-        main_text, quote_text, image = result.send_groups[0].contents
-        assert isinstance(main_text, TextContent) and "Main & text" in main_text.text
+        assert isinstance(reference := result.contents[-1], PostReferenceContent)
+        original = reference.post
+        assert body_text(original) == "Original text"
+        assert original.like_count == 32
+        assert original.share_count is None
+        assert original.url == "https://x.com/original/status/42"
+        assert original.timestamp == 1701972573
+        assert original.author and original.author.name == "original"
+        quote_text, album = original.contents
         assert (
-            isinstance(quote_text, TextContent) and "Original text" in quote_text.text
+            isinstance(quote_text, TextContent) and quote_text.text == "Original text"
         )
-        assert isinstance(image, ImageContent) and image.alt == "Quoted image"
-        assert image is result.repost.contents[0]
+        assert isinstance(album, GalleryContent)
+        assert [
+            image.alt for image in album.items if isinstance(image, ImageContent)
+        ] == ["Quoted image", "Second image"]
+        assert [request.args[0] for request in download_calls(downloader, ".jpg")] == [
+            avatar,
+            "https://pbs.twimg.com/media/quoted.jpg",
+            "https://pbs.twimg.com/media/second.jpg",
+        ]
     else:
-        assert not result.contents and result.repost is None
+        assert len(result.contents) == 1 and list(result.iter_referenced_posts()) == []
 
 
 @pytest.mark.asyncio
@@ -222,9 +278,9 @@ async def test_gif_uses_direct_mp4_when_formats_are_missing(
 
     result = await parser.parse(*parser.search_url(url))
 
-    (clip,) = result.video_contents
-    assert clip.animated and clip.format == "mp4"
-    assert not result.live_photo_contents
+    (clip,) = contents_of_type(result, VideoContent)
+    assert clip.animated and clip.source.format is None
+    assert not contents_of_type(result, LivePhotoContent)
     assert download_calls(downloader, ".mp4")[-1].args == (gif,)
 
     service = ParserService(parser.cfg)
@@ -255,11 +311,11 @@ async def test_status_reports_upstream_errors(
 
 
 @pytest.mark.asyncio
-async def test_status_adds_ranked_direct_replies_up_to_the_limit(
+async def test_status_keeps_all_ranked_direct_replies_from_first_response(
     make_parser, http, response, body_response
 ):
     parser = make_parser(XParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     url = CASES["x"]["text"].url
     post = {"type": "status", "id": "20", "text": "Main post", "replies": 4}
     http.get.side_effect = [response({"code": 200, "status": post})]
@@ -281,7 +337,8 @@ async def test_status_adds_ranked_direct_replies_up_to_the_limit(
 
     result = await parser.parse(*parser.search_url(url))
 
-    (comment,) = result.comments
+    comment, second = result.comments
+    assert second.text == "Another reply"
     assert (comment.author, comment.text) == ("alice", "First reply")
     assert (comment.like_count, comment.reply_count, comment.timestamp) == (
         12,
@@ -289,7 +346,6 @@ async def test_status_adds_ranked_direct_replies_up_to_the_limit(
         1142974215,
     )
     assert result.comment_count == 4
-    assert "First reply" in result.comments_text
 
 
 @pytest.mark.asyncio
@@ -298,7 +354,7 @@ async def test_status_survives_unavailable_or_disabled_comments(
     make_parser, http, response, limit
 ):
     parser = make_parser(XParser)
-    parser.cfg.rules.max_comments = limit
+    parser.cfg.collection.max_comments = limit
     url = CASES["x"]["text"].url
     post = {"type": "status", "id": "20", "text": "Main post", "replies": 4}
     http.get.side_effect = [response({"code": 200, "status": post})]
@@ -306,7 +362,7 @@ async def test_status_survives_unavailable_or_disabled_comments(
 
     result = await parser.parse(*parser.search_url(url))
 
-    assert result.text == "Main post"
+    assert body_text(result) == "Main post"
     assert not result.comments
     if limit:
         http.request.assert_called_once()

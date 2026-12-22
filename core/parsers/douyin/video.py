@@ -1,11 +1,50 @@
+from collections.abc import Iterator
 from random import choice
-from typing import Any
+from re import fullmatch
+from typing import Any, TypedDict
 from urllib.parse import parse_qs, urlparse
 
 from msgspec import Struct, field
 
+from ...utils.counts import parse_count
 from ...utils.url import is_trusted_https_url
 from ..base import ParseException
+
+
+class WorkCounts(TypedDict):
+    view_count: int | None
+    like_count: int | None
+    favorite_count: int | None
+    share_count: int | None
+
+
+def work_counts(*sources: object) -> WorkCounts:
+    """Read the counts shared by Douyin work responses.
+
+    Args:
+        sources: Statistics objects in order of preference.
+
+    Returns:
+        The first reported value for each count. Public responses can return
+        zero for undisclosed play counts, so use the first positive play count.
+    """
+
+    def reported(key: str) -> Iterator[int]:
+        return (
+            value
+            for source in sources
+            if isinstance(source, dict)
+            and (value := parse_count(source.get(key))) is not None
+        )
+
+    return {
+        "view_count": next(
+            (count for count in reported("play_count") if count > 0), None
+        ),
+        "like_count": next(reported("digg_count"), None),
+        "favorite_count": next(reported("collect_count"), None),
+        "share_count": next(reported("share_count"), None),
+    }
 
 
 class Avatar(Struct):
@@ -16,6 +55,8 @@ class Author(Struct):
     nickname: str
     avatar_thumb: Avatar | None = None
     avatar_medium: Avatar | None = None
+    uid: Any = None
+    sec_uid: Any = None
 
     @property
     def avatar_url(self) -> str | None:
@@ -23,6 +64,45 @@ class Author(Struct):
             if avatar and avatar.url_list:
                 return choice(avatar.url_list)
         return None
+
+
+def author_identity(uid: object, sec_uid: object) -> tuple[str | None, str | None]:
+    """Read the account ID and public profile address.
+
+    Args:
+        uid: The account identifier from the source.
+        sec_uid: The public profile identifier from the source.
+
+    Returns:
+        The stable account ID and profile URL, when available.
+    """
+    user_id = parse_count(uid)
+    profile = (
+        f"https://www.douyin.com/user/{sec_uid}"
+        if isinstance(sec_uid, str) and fullmatch(r"[A-Za-z0-9_-]+", sec_uid)
+        else None
+    )
+    return str(user_id) if user_id else None, profile
+
+
+def work_tags(text_extra: object) -> tuple[str, ...]:
+    """Read named hashtags in source order.
+
+    Args:
+        text_extra: The text entity list from the work payload.
+
+    Returns:
+        Names of the hashtags supplied by the platform.
+    """
+    if not isinstance(text_extra, list):
+        return ()
+    return tuple(
+        name
+        for row in text_extra
+        if isinstance(row, dict)
+        and isinstance(name := row.get("hashtag_name"), str)
+        and name
+    )
 
 
 class PlayAddr(Struct):
@@ -102,6 +182,8 @@ class VideoData(Struct):
     aweme_id: str | None = None
     music: Music | None = None
     image_album_music_info: AlbumMusic | None = None
+    statistics: Any = None
+    text_extra: Any = None
 
     @property
     def music_urls(self) -> tuple[str, ...]:

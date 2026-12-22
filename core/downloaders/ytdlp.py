@@ -7,10 +7,13 @@ from contextlib import suppress
 from gc import collect
 from io import StringIO
 from pathlib import Path
+from re import fullmatch
+from sys import float_info
 from tempfile import TemporaryDirectory
 from threading import Event
 from traceback import clear_frames
 from typing import Any
+from urllib.parse import urlsplit
 
 import yt_dlp
 from msgspec import Struct, convert
@@ -27,8 +30,12 @@ from ..exception import (
     SizeLimitException,
     ZeroSizeException,
 )
+from ..models import SubtitleTrack, VideoChapter
+from ..utils.counts import parse_count
 from ..utils.media_files import generate_file_name
 from ..utils.transcode import write_mp4_with_aac_lc
+from ..utils.url import is_trusted_https_url
+from .aiohttp import AiohttpDownloader
 from .base import BaseDownloader
 from .common import defer_media, download_candidates
 
@@ -55,10 +62,103 @@ class YtDlpVideoInfo(Struct):
     url: str = ""
     size: int = 0
     webpage_url: str | None = None
+    view_count: int | None = None
+    comment_count: int | None = None
+    tags: tuple[str, ...] = ()
+    like_count: int | None = None
+    save_count: int | None = None
+    repost_count: int | None = None
+    chapters: tuple[VideoChapter, ...] = ()
+    subtitles: dict[str, Any] = {}
+    automatic_captions: dict[str, Any] = {}
 
     @property
     def author_name(self) -> str:
         return f"{self.channel}@{self.uploader}"
+
+
+def read_video_chapters(raw: object) -> tuple[VideoChapter, ...]:
+    """Normalize chapters in the extractor's original order.
+
+    Args:
+        raw: yt-dlp chapter list.
+
+    Returns:
+        Chapters with valid start times, in seconds.
+    """
+    if not isinstance(raw, list):
+        return ()
+    chapters = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        start, end = entry.get("start_time"), entry.get("end_time")
+        if type(start) not in (int, float) or not 0 <= start <= float_info.max:
+            continue
+        title = entry.get("title")
+        chapters.append(
+            VideoChapter(
+                title if isinstance(title, str) else "",
+                float(start),
+                float(end)
+                if type(end) in (int, float) and start <= end <= float_info.max
+                else None,
+            )
+        )
+    return tuple(chapters)
+
+
+def read_subtitle_tracks(
+    subtitles: object,
+    automatic_captions: object,
+    downloader: AiohttpDownloader,
+    *,
+    hosts: tuple[str, ...],
+) -> tuple[SubtitleTrack, ...]:
+    """Build deferred subtitle sources from existing extractor metadata.
+
+    Args:
+        subtitles: Manual renditions keyed by language.
+        automatic_captions: Automatic renditions keyed by language.
+        downloader: Owner of the deferred track requests.
+        hosts: Approved subtitle hosts.
+
+    Returns:
+        The available renditions in extractor order within each group.
+    """
+    tracks = []
+    for automatic, group in ((False, subtitles), (True, automatic_captions)):
+        if not isinstance(group, dict):
+            continue
+        for language, renditions in group.items():
+            if (
+                not isinstance(language, str)
+                or not language
+                or not isinstance(renditions, list)
+            ):
+                continue
+            for rendition in renditions:
+                if not isinstance(rendition, dict):
+                    continue
+                url, fmt, name = (rendition.get(key) for key in ("url", "ext", "name"))
+                if not (
+                    isinstance(url, str)
+                    and is_trusted_https_url(url, hosts)
+                    and urlsplit(url).hostname in hosts
+                    and isinstance(fmt, str)
+                    and fullmatch(r"[A-Za-z0-9]+", fmt)
+                ):
+                    continue
+                tracks.append(
+                    SubtitleTrack(
+                        language,
+                        fmt,
+                        downloader.download(url, default_suffix=f".{fmt}"),
+                        automatic,
+                        name if isinstance(name, str) else "",
+                    )
+                )
+    return tuple(tracks)
 
 
 class YtDlpDownloader(BaseDownloader):
@@ -147,7 +247,30 @@ class YtDlpDownloader(BaseDownloader):
             filesize = raw.get("filesize")
             if isinstance(filesize, int) and filesize > 0:
                 size = filesize
-        info = convert({**raw, "url": media_url, "size": size}, YtDlpVideoInfo)
+        tags = raw.get("tags")
+        info = convert(
+            {
+                **raw,
+                "url": media_url,
+                "size": size,
+                "view_count": parse_count(raw.get("view_count")),
+                "comment_count": parse_count(raw.get("comment_count")),
+                "tags": tuple(tag for tag in tags if isinstance(tag, str) and tag)
+                if isinstance(tags, (list, tuple))
+                else (),
+                "like_count": parse_count(raw.get("like_count")),
+                "save_count": parse_count(raw.get("save_count")),
+                "repost_count": parse_count(raw.get("repost_count")),
+                "chapters": read_video_chapters(raw.get("chapters")),
+                "subtitles": raw["subtitles"]
+                if isinstance(raw.get("subtitles"), dict)
+                else {},
+                "automatic_captions": raw["automatic_captions"]
+                if isinstance(raw.get("automatic_captions"), dict)
+                else {},
+            },
+            YtDlpVideoInfo,
+        )
         self.info_cache[url, format, node] = info
         if len(self.info_cache) > 20:
             self.info_cache.popitem(last=False)

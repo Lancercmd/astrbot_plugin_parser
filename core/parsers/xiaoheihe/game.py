@@ -308,56 +308,30 @@ def extract_game_images(game: dict[str, Any], html_text: str) -> list[str]:
 
 
 def extract_game_videos(
-    game: dict[str, Any], html_text: str, *, video_send_mode: str | None
+    game: dict[str, Any], html_text: str
 ) -> list[tuple[str, str | None]]:
-    """Select game videos from the page state and HTML.
+    """Collect game videos from the page state and HTML in source order.
 
     Args:
         game: The game entry from the page state.
         html_text: Raw game page HTML for locating additional videos.
-        video_send_mode: Whether to select the first video, all videos, or none.
 
     Returns:
-        Selected video URLs with their optional cover URLs.
+        Distinct video URLs with their optional cover URLs.
     """
-    mode = str(video_send_mode or "first").lower()
-    if mode == "none":
-        return []
-
-    results: list[tuple[str, str | None]] = []
-    seen: set[str] = set()
     video_cover = str(game.get("video_thumb") or "").strip() or None
-
-    def add(url: str | None):
-        if not url:
-            return False
-        value = str(url).strip()
-        if not value or value in seen:
-            return False
-        seen.add(value)
-        results.append((value, video_cover))
-        return True
-
-    first_only = mode != "all"
-
-    if add(game.get("video_url")) and first_only:
-        return results
-
-    matched_m3u8 = re.findall(
+    primary = str(game.get("video_url") or "").strip()
+    playlists = re.findall(
         r'https?://[^"\'\s<>]+\.m3u8(?:\?[^"\'\s<>]*)?', html_text, re.I
     )
-    for item in matched_m3u8:
-        if add(item) and first_only:
-            return results
-
-    matched_mp4 = re.findall(
+    files = re.findall(
         r'https?://[^"\'\s<>]+\.(?:mp4|mov)(?:\?[^"\'\s<>]*)?', html_text, re.I
     )
-    for item in matched_mp4:
-        if add(item) and first_only:
-            return results
-
-    return results
+    return [
+        (url, video_cover)
+        for url in dict.fromkeys([primary, *playlists, *files])
+        if url
+    ]
 
 
 def _extract_company_text(items: Any) -> str:

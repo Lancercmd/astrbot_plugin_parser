@@ -3,7 +3,7 @@ from asyncio import Lock
 from dataclasses import dataclass
 from math import isfinite
 from time import monotonic
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 from urllib.parse import urlparse
 
 import msgspec
@@ -20,11 +20,12 @@ from ...models import (
     Author,
     Comment,
     Content,
+    GalleryContent,
     ImageContent,
     LivePhotoContent,
+    LiveRoomContent,
     MediaSource,
-    SearchResult,
-    SendGroup,
+    Post,
     StickerContent,
     TextContent,
     VideoContent,
@@ -34,10 +35,11 @@ from ...utils.comments import (
     comment_media_url,
     fetch_comment_json,
     parse_comment_count,
+    parse_comment_id,
     split_comment_body,
 )
 from ...utils.cookie import CookieJar
-from ...utils.live_photo import combine_live_photos, live_photo
+from ...utils.live_photo import live_photo
 from ...utils.media_files import generate_file_name
 from ...utils.url import is_trusted_https_url
 from ...utils.webpage import fetch_public_page, read_page_body
@@ -45,10 +47,14 @@ from ..base import BaseParser, ParseException, Platform, handle
 from .live import find_live_room
 from .login import DouyinLoginProvider
 from .search import DouyinSearchClient
-from .video import RouterData, VideoData, WorkDetail
-
-if TYPE_CHECKING:
-    from ...models import ParseResult
+from .video import (
+    RouterData,
+    VideoData,
+    WorkDetail,
+    author_identity,
+    work_counts,
+    work_tags,
+)
 
 
 @dataclass(slots=True)
@@ -99,13 +105,15 @@ class DouyinParser(BaseParser):
         login = QRLogin(config, DouyinLoginProvider)
         self.login_flow = login.run
         self.check_login = login.check
+        self.downloader = AiohttpDownloader(config, proxy=self.proxy)
+        self._resources.push_async_callback(self.downloader.close)
         self.search_client = DouyinSearchClient(
             lambda: self.session,
             self.cookiejar,
             retry_times=config.network.download_retry_times,
+            platform=self.platform,
+            cover_source=self._search_cover_source,
         )
-        self.downloader = AiohttpDownloader(config, proxy=self.proxy)
-        self._resources.push_async_callback(self.downloader.close)
         self.sticker_downloader = AiohttpDownloader(
             config,
             proxy=self.proxy,
@@ -119,29 +127,23 @@ class DouyinParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search Douyin videos and return normalized parser results.
 
         Args:
             keyword: Text to search for.
             page: One-based result page.
-            count: Maximum number of results.
+            count: Requested page size.
 
         Returns:
             Search results that can be parsed by their video URLs.
         """
         return await self.search_client.search_videos(keyword, page=page, count=count)
 
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        if not result.thumbnail:
-            return None
-        headers = self._sync_headers_for_url(result.thumbnail)
+    def _search_cover_source(self, url: str) -> MediaSource:
+        headers = self._sync_headers_for_url(url)
         headers["Referer"] = "https://www.douyin.com/"
-        return ImageContent(
-            self.downloader.download(
-                result.thumbnail, default_suffix=".jpg", headers=headers
-            )
-        )
+        return self.downloader.download(url, default_suffix=".jpg", headers=headers)
 
     def _sync_headers_for_url(
         self, url: str, *, base_headers: dict[str, str] | None = None
@@ -188,7 +190,7 @@ class DouyinParser(BaseParser):
         "webcast.amemv.com/douyin/webcast/reflow/",
         r"(?<![\w.@/-])(?:https?://)?webcast\.amemv\.com/douyin/webcast/reflow/\d{1,24}(?![\w])(?:\?[^\s<>\"'，。！？]*)?",
     )
-    async def _parse_live(self, searched: re.Match[str]) -> "ParseResult":
+    async def _parse_live(self, searched: re.Match[str]) -> "Post":
         """Read a room's public title, status, host, and cover.
 
         Args:
@@ -262,22 +264,36 @@ class DouyinParser(BaseParser):
             if isinstance(urls, list)
             else ""
         )
-        status = {"0": "未开播", "2": "直播中", "4": "已结束"}.get(
-            str(room.get("status")), "未知"
+        status = {"0": "offline", "2": "live", "4": "ended"}.get(
+            str(room.get("status")), "unknown"
         )
         stats = room.get("room_view_stats")
-        viewers = stats.get("display_value") if isinstance(stats, dict) else None
-        viewers = viewers or room.get("userCount") or room.get("user_count_str")
-        return self.result(
+        display_value = stats.get("display_value") if isinstance(stats, dict) else None
+        viewer_count = None
+        viewer_label = ""
+        for value in (room.get("userCount"), display_value, room.get("user_count_str")):
+            if (count := parse_comment_count(value)) is not None:
+                viewer_count = count
+                break
+            if isinstance(value, str) and value.strip() and not viewer_label:
+                viewer_label = value.strip()
+        return Post(
+            platform=self.platform,
             url=url,
             title=str(room.get("title") or "抖音直播间"),
             author=Author(str(nickname)) if nickname else None,
-            text=f"直播状态 {status}" + (f"\n观看人数 {viewers}" if viewers else ""),
             contents=[
-                ImageContent(self.downloader.download(image, default_suffix=".jpg"))
-            ]
-            if image
-            else [],
+                LiveRoomContent(
+                    status=status,
+                    viewer_count=viewer_count,
+                    viewer_label=viewer_label if viewer_count is None else "",
+                    cover=ImageContent(
+                        self.downloader.download(image, default_suffix=".jpg")
+                    )
+                    if image
+                    else None,
+                )
+            ],
         )
 
     # https://v.douyin.com/_2ljF4AmKL8
@@ -392,7 +408,7 @@ class DouyinParser(BaseParser):
         self,
         url: str,
         headers: dict[str, str] | None = None,
-    ) -> "ParseResult":
+    ) -> "Post":
         """Resolve a short link, update cookies, and parse the destination"""
         logger.debug(f"[抖音] 短链重定向请求: {url}")
         async with self.session.get(
@@ -417,9 +433,7 @@ class DouyinParser(BaseParser):
         keyword, searched = self.search_url(redirect_url)
         return await self.parse(keyword, searched)
 
-    async def parse_video(
-        self, url: str, *, work_id: str | None = None
-    ) -> "ParseResult":
+    async def parse_video(self, url: str, *, work_id: str | None = None) -> "Post":
         """Parse a share page and use the work detail to resolve media.
 
         Args:
@@ -462,13 +476,16 @@ class DouyinParser(BaseParser):
             f"[抖音] 解析成功 - 作者: {video_data.author.nickname}, 描述: {video_data.desc[:50]}..."
         )
         contents: list[Content] = []
-        send_groups: list[SendGroup] = []
         work_id = work_id or video_data.aweme_id
         detail = None
+        gallery_detail = None
 
         if video_data.images:
-            gallery = await self._gallery_with_clips(work_id, video_data)
-            contents, send_groups = self._build_gallery(gallery, self.ios_headers)
+            gallery_data, gallery_detail = await self._gallery_with_clips(
+                work_id, video_data
+            )
+            if gallery := self._build_gallery(gallery_data, self.ios_headers):
+                contents.append(gallery)
         elif work_id:
             detail = await self._fetch_work_detail(work_id)
 
@@ -477,6 +494,9 @@ class DouyinParser(BaseParser):
 
         # 构建作者
         avatar_url = video_data.author.avatar_url
+        author_id, profile_url = author_identity(
+            video_data.author.uid, video_data.author.sec_uid
+        )
         author = Author(
             video_data.author.nickname,
             avatar=self.downloader.download(
@@ -484,19 +504,28 @@ class DouyinParser(BaseParser):
             )
             if avatar_url
             else None,
+            source_id=author_id,
+            profile_url=profile_url,
         )
 
-        comments, comment_count = await self._fetch_comments(
-            work_id, is_note="/note/" in urlparse(url).path
-        )
-        return self.result(
+        is_note = "/note/" in urlparse(url).path
+        comments, comment_count = await self._fetch_comments(work_id, is_note=is_note)
+        work_detail = detail or gallery_detail
+        kind = "note" if is_note else "video"
+        return Post(
+            platform=self.platform,
+            source_id=work_id,
+            url=f"https://www.douyin.com/{kind}/{work_id}" if work_id else url,
             title=video_data.desc,
             author=author,
             contents=contents,
-            send_groups=send_groups,
             timestamp=video_data.create_time,
+            tags=work_tags(video_data.text_extra),
             comments=comments,
             comment_count=comment_count,
+            **work_counts(
+                work_detail.statistics if work_detail else None, video_data.statistics
+            ),
         )
 
     async def _build_video(
@@ -504,7 +533,6 @@ class DouyinParser(BaseParser):
     ) -> VideoContent | None:
         headers = self._build_media_headers(referer)
         urls: tuple[str, ...] = ()
-        size = 0
         resolution_limit = self.video_resolution_limit
         detail_video = detail.video if detail else None
         if detail_video:
@@ -549,7 +577,6 @@ class DouyinParser(BaseParser):
                 else:
                     urls = (probed.url,)
                     headers = probed.headers
-                    size = probed.size
 
         if not urls:
             return None
@@ -576,7 +603,6 @@ class DouyinParser(BaseParser):
             if cover_url
             else None,
             duration=metadata.duration if metadata else 0,
-            size=size,
         )
 
     @staticmethod
@@ -663,12 +689,13 @@ class DouyinParser(BaseParser):
             slides_data = msgspec.json.decode(
                 response_text, type=SlidesInfo
             ).aweme_details[0]
-        contents, send_groups = self._build_gallery(
-            await self._gallery_with_clips(video_id, slides_data),
-            self.android_headers,
-        )
+        gallery_data, detail = await self._gallery_with_clips(video_id, slides_data)
+        gallery = self._build_gallery(gallery_data, self.android_headers)
 
         avatar_url = slides_data.author.avatar_url
+        author_id, profile_url = author_identity(
+            slides_data.author.uid, slides_data.author.sec_uid
+        )
         author = Author(
             slides_data.author.nickname,
             avatar=self.downloader.download(
@@ -676,23 +703,31 @@ class DouyinParser(BaseParser):
             )
             if avatar_url
             else None,
+            source_id=author_id,
+            profile_url=profile_url,
         )
 
         comments, comment_count = await self._fetch_comments(video_id, is_note=True)
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=video_id,
+            url=f"https://www.douyin.com/note/{video_id}",
             title=slides_data.desc,
             author=author,
-            contents=contents,
-            send_groups=send_groups,
+            contents=[gallery] if gallery is not None else [],
             timestamp=slides_data.create_time,
+            tags=work_tags(slides_data.text_extra),
             comments=comments,
             comment_count=comment_count,
+            **work_counts(
+                detail.statistics if detail else None, slides_data.statistics
+            ),
         )
 
     async def _fetch_comments(
         self, work_id: str | None, *, is_note: bool
     ) -> tuple[list[Comment], int | None]:
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         if limit <= 0 or not work_id or not work_id.isdecimal():
             return [], None
         kind = "note" if is_note else "video"
@@ -714,7 +749,7 @@ class DouyinParser(BaseParser):
         media_headers = self._build_media_headers(referer)
         comments = []
         sticker_sources: dict[str, MediaSource] = {}
-        for row in rows[:limit]:
+        for row in rows:
             match row:
                 case {"text": str(text), "user": dict(user)}:
                     pass
@@ -790,7 +825,7 @@ class DouyinParser(BaseParser):
                         sticker_sources[primary] = source
                     stickers = {
                         self.IMAGE_STICKER_TOKEN: StickerContent(
-                            source, self.IMAGE_STICKER_TOKEN, layout="block"
+                            source, self.IMAGE_STICKER_TOKEN, block=True
                         )
                     }
                     body = tuple(
@@ -815,10 +850,12 @@ class DouyinParser(BaseParser):
                     )
             comments.append(
                 Comment(
+                    source_id=parse_comment_id(row.get("cid")),
                     author=str(user.get("nickname") or ""),
-                    text=text,
-                    body=body,
-                    pictures=tuple(pictures),
+                    contents=(
+                        *(body or ((TextContent(text),) if text else ())),
+                        *(ImageContent(source) for source in pictures),
+                    ),
                     avatar=self.downloader.download(
                         avatar, default_suffix=".jpg", headers=media_headers
                     )
@@ -889,10 +926,10 @@ class DouyinParser(BaseParser):
 
     async def _gallery_with_clips(
         self, work_id: str | None, gallery: VideoData
-    ) -> VideoData:
-        """Fill in gallery clips and music omitted by the share response."""
+    ) -> tuple[VideoData, VideoData | None]:
+        """Fill in missing gallery media and return any fetched detail."""
         if not work_id or not gallery.images:
-            return gallery
+            return gallery, None
         if any(image.clip_urls for image in gallery.images) and (
             gallery.music_urls
             or (
@@ -900,10 +937,10 @@ class DouyinParser(BaseParser):
                 and (gallery.music.mute_share or gallery.music.is_restricted)
             )
         ):
-            return gallery
+            return gallery, None
 
         if not (detail := await self._fetch_work_detail(work_id)):
-            return gallery
+            return gallery, None
 
         videos = {
             entry.uri: entry.video
@@ -915,7 +952,7 @@ class DouyinParser(BaseParser):
             music and (music.mute_share or music.is_restricted)
         ):
             music = detail.music or music
-        return msgspec.structs.replace(
+        gallery = msgspec.structs.replace(
             gallery,
             images=[
                 msgspec.structs.replace(image, video=videos[image.uri])
@@ -927,29 +964,24 @@ class DouyinParser(BaseParser):
             image_album_music_info=gallery.image_album_music_info
             or detail.image_album_music_info,
         )
+        return gallery, detail
 
     def _build_gallery(
         self, gallery: VideoData, headers: dict[str, str]
-    ) -> tuple[list[Content], list[SendGroup]]:
-        """Build gallery items in page order and retain their chat attachments.
+    ) -> GalleryContent | None:
+        """Build the ordered gallery and its optional soundtrack and video.
 
         Args:
             gallery: Gallery entries and music from the page or slides API.
             headers: Headers to use for media downloads.
 
         Returns:
-            The ordered gallery and its optional chat send group.
+            The gallery, or None when it has no usable items.
         """
-        contents: list[Content] = []
-        stills: list[ImageContent] = []
-        clips: list[LivePhotoContent] = []
-        clip_urls: list[tuple[str, ...]] = []
-        images = gallery.images or []
+        items: list[ImageContent | LivePhotoContent] = []
         audio = None
-        music_offset_ms = 0.0
-        if (music_urls := gallery.music_urls) and any(
-            image.clip_urls for image in images
-        ):
+        music_start = 0.0
+        if music_urls := gallery.music_urls:
             audio = self.downloader.download(
                 music_urls[0],
                 default_suffix=".mp3",
@@ -961,9 +993,8 @@ class DouyinParser(BaseParser):
                 and isfinite(info.begin_time)
                 and info.begin_time > 0
             ):
-                music_offset_ms = info.begin_time
-        music_start = music_offset_ms / 1000
-        for image in images:
+                music_start = info.begin_time / 1000
+        for image in gallery.images or ():
             preview = None
             if image.url_list:
                 width, height = image.width, image.height
@@ -981,40 +1012,23 @@ class DouyinParser(BaseParser):
                     alt=image.alt or "",
                 )
             if image.video and (urls := image.clip_urls):
+                duration_ms = max(0, image.video.duration)
                 clip = live_photo(
                     self.downloader,
                     urls[0],
                     preview,
                     headers=headers,
                     backup_urls=urls[1:],
-                    background_audio=audio,
-                    background_start=music_offset_ms / 1000,
+                    duration=duration_ms / 1000,
                 )
-                music_offset_ms += max(0, image.video.duration)
-                clip_urls.append(urls)
-                clips.append(clip)
-                contents.append(clip)
+                items.append(clip)
             elif preview is not None:
-                stills.append(preview)
-                contents.append(preview)
+                items.append(preview)
 
-        groups = [SendGroup(contents=[*stills, *clips])] if clips else []
-        if audio is not None and len(clips) > 1:
-            groups[0].combined_video = combine_live_photos(
-                [
-                    self.downloader.download(
-                        urls[0],
-                        default_suffix=".mp4",
-                        headers=headers,
-                        backup_urls=urls[1:],
-                    )
-                    for urls in clip_urls
-                ],
-                cache_dir=self.cfg.temp_dir,
-                cover=next(
-                    (clip.preview for clip in clips if clip.preview is not None), None
-                ),
-                background_audio=audio,
-                background_start=music_start,
-            )
-        return contents, groups
+        if not items:
+            return None
+        return GalleryContent(
+            tuple(items),
+            background_audio=audio,
+            background_start=music_start,
+        )

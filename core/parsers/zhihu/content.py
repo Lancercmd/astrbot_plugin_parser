@@ -94,7 +94,7 @@ def extract_content(
         [
             block.value
             for block in body_blocks
-            if isinstance(block, BodyBlock) and block.kind in {"text", "quote"}
+            if isinstance(block, BodyBlock) and block.kind in {"text", "markdown"}
         ]
     )
     return Body(body_text, body_blocks)
@@ -220,50 +220,29 @@ def _append_ordered_body_node(
         _append_text_block(text_blocks, _node_text(node))
         return
 
-    if name == "blockquote":
-        if quote := _format_blockquote_text(_node_text(node, keep_newlines=True)):
+    if name in {"blockquote", "ul", "ol", "li", "pre", "hr"} and not _has_media_child(
+        node
+    ):
+        match name:
+            case "blockquote":
+                markdown = _format_blockquote_text(_node_text(node, keep_newlines=True))
+            case "ul" | "ol":
+                markdown = _format_list_text(
+                    _collect_list_items(node), ordered=name == "ol"
+                )
+            case "li":
+                markdown = _format_list_text(
+                    [_node_text(node, keep_newlines=True)], ordered=False
+                )
+            case "pre":
+                markdown = _format_code_block(
+                    _extract_code_block(node), _extract_code_language(node)
+                )
+            case _:
+                markdown = "---"
+        if markdown:
             _flush_body_text_blocks(body_blocks, text_blocks)
-            body_blocks.append(BodyBlock("quote", quote))
-        return
-
-    if name in {"ul", "ol"}:
-        _append_text_block(
-            text_blocks,
-            _format_list_text(
-                _collect_list_items(node),
-                ordered=name == "ol",
-            ),
-        )
-        return
-
-    if name == "li":
-        item_text = _node_text(node, keep_newlines=True)
-        if item_text:
-            _append_text_block(
-                text_blocks,
-                _format_list_text([item_text], ordered=False),
-            )
-        return
-
-    if name == "pre":
-        _append_text_block(
-            text_blocks,
-            _format_code_block(
-                _extract_code_block(node),
-                _extract_code_language(node),
-            ),
-        )
-        return
-
-    if name == "code":
-        parent = node.parent
-        if isinstance(parent, Tag) and (parent.name or "").lower() == "pre":
-            return
-        _append_text_block(text_blocks, _node_text(node))
-        return
-
-    if name == "hr":
-        _append_text_block(text_blocks, "---")
+            body_blocks.append(BodyBlock("markdown", markdown))
         return
 
     block_tags = {
@@ -420,9 +399,6 @@ def _append_text_block(text_blocks: list[str], text: str) -> None:
     value = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not value:
         return
-    if value.startswith("```"):
-        text_blocks.append(value)
-        return
     text_blocks.append(normalize_text(value, keep_newlines=True))
 
 
@@ -431,15 +407,7 @@ def _compact_text_blocks(text_blocks: list[str]) -> str:
 
     def is_special(block: str) -> bool:
         stripped = block.lstrip()
-        return (
-            not stripped
-            or stripped.startswith("```")
-            or stripped.startswith(">")
-            or stripped.startswith("- ")
-            or stripped == "---"
-            or bool(re.match(r"^\d+\.\s", stripped))
-            or "\n" in stripped
-        )
+        return "\n" in stripped
 
     for block in text_blocks:
         value = block.strip()
@@ -537,7 +505,7 @@ def _extract_code_language(pre_tag: Tag) -> str | None:
                 return value.strip()
         for item in _iter_attr_strings(tag.get("class")):
             matched = re.search(
-                r"(?:lang|language)[-_]?([A-Za-z0-9_+#.-]+)",
+                r"(?:language|lang)[-_]?([A-Za-z0-9_+#.-]+)",
                 item,
                 re.I,
             )
@@ -832,7 +800,7 @@ def html_to_text(html_text: str) -> str:
             [
                 block.value
                 for block in blocks
-                if isinstance(block, BodyBlock) and block.kind in {"text", "quote"}
+                if isinstance(block, BodyBlock) and block.kind in {"text", "markdown"}
             ]
         )
     )

@@ -5,10 +5,12 @@ import json
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ContentUnavailableError
+from data.plugins.astrbot_plugin_parser.core.models import VideoContent
 from data.plugins.astrbot_plugin_parser.core.parsers import WeishiParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
     case_params,
+    contents_of_type,
     download_calls,
 )
 
@@ -49,7 +51,7 @@ async def test_share_loads_the_requested_video(
     assert result.url == SHARE_PAGE
     assert result.title == "Example video"
     assert result.author and result.author.name == "Author"
-    assert result.video_contents[0].duration == 10.5
+    assert contents_of_type(result, VideoContent)[0].duration == 10.5
     assert download_calls(downloader, ".mp4")[-1].args == (f"https://{video}",)
     assert download_calls(downloader, ".jpg")[-1].args == (f"https://{cover}",)
     assert http.get.call_args.args == (SHARE_PAGE,)
@@ -64,7 +66,7 @@ async def test_share_loads_optional_public_comments(
     make_parser, http, body_response, downloader, comments_available
 ):
     parser = make_parser(WeishiParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     feed = {
         "id": FEED_ID,
         "feedDesc": "Example video",
@@ -95,9 +97,10 @@ async def test_share_loads_optional_public_comments(
     result = await parser.parse(*parser.search_url(SHARE_PAGE))
 
     assert result.title == "Example video"
-    assert result.video_contents
+    assert contents_of_type(result, VideoContent)
     if comments_available:
-        (comment,) = result.comments
+        comment, second = result.comments
+        assert second.text == "Next comment"
         assert (comment.author, comment.text) == ("Reader", "First comment")
         assert (comment.timestamp, comment.like_count, comment.reply_count) == (
             1760000000,

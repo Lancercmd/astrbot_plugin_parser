@@ -1,9 +1,12 @@
 """解析结果中的内容组件"""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from .media import MediaSource
+
+if TYPE_CHECKING:
+    from .post import Post
 
 
 class Content:
@@ -12,91 +15,40 @@ class Content:
     __slots__ = ()
 
 
-@dataclass(frozen=True, slots=True)
-class MathContent(Content):
-    """A LaTeX expression with its presentation mode."""
+class MediaContent(Content):
+    """持有媒体来源的内容组件"""
 
-    latex: str
-    display: bool = False
+    __slots__ = ()
 
-    @property
-    def plain_text(self) -> str:
-        """Return LaTeX with delimiters for plain-text clients."""
-        if self.display:
-            return rf"\[{self.latex}\]"
-        return rf"\({self.latex}\)"
+    source: MediaSource
+    """组件的媒体来源"""
 
 
-@dataclass(repr=False, slots=True, eq=False)
+@dataclass(repr=False, slots=True, eq=False, kw_only=True)
 class TextContent(Content):
     """文本内容"""
 
-    text: str
+    text: str = field(kw_only=False)
     """正文"""
-    export_filename: str | None = field(default=None, kw_only=True)
-    """Optional filename for a UTF-8 text export."""
-    inline_parts: tuple[str | MathContent, ...] = field(default=(), kw_only=True)
-    """Ordered text and formulas when the text contains inline math."""
+    markdown: str = ""
+    """Optional Markdown rendition of the same text."""
 
     def __repr__(self) -> str:
         return f"TextContent(text={self.text})"
 
 
-@dataclass(frozen=True, slots=True)
-class CodeBlockContent(Content):
-    """Preformatted code with an optional language identifier."""
+@dataclass(slots=True, eq=False)
+class MarkdownContent(Content):
+    """A section of Markdown in the article's reading order."""
 
     text: str
-    language: str = ""
 
 
-@dataclass(frozen=True, slots=True)
-class TableContent(Content):
-    """An article table with one header row and columns in source order."""
-
-    headers: tuple[str, ...]
-    rows: tuple[tuple[str, ...], ...] = ()
-
-    @property
-    def plain_text(self) -> str:
-        """Return a delimited text preview for chat clients."""
-        return "\n".join(
-            " │ ".join(" ".join(cell.split()) for cell in row)
-            for row in (self.headers, *self.rows)
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class StickerContent(Content):
-    """A sticker displayed inline or on its own line."""
-
-    source: MediaSource
-    """贴图的媒体来源"""
-    fallback_text: str
-    """贴图无法显示时使用的文字"""
-    layout: Literal["inline", "block"] = "inline"
-
-
-@dataclass(slots=True)
-class QuoteContent(Content):
-    """引用块"""
-
-    text: str
-    """引用正文"""
-
-    @property
-    def plain_text(self) -> str:
-        """Return the quotation with plain-text quote markers."""
-        return "\n".join(
-            f"> {line}" if line else ">" for line in self.text.splitlines()
-        )
-
-
-@dataclass(slots=True)
+@dataclass(slots=True, kw_only=True)
 class LinkContent(Content):
     """嵌入链接及其元数据"""
 
-    url: str
+    url: str = field(kw_only=False)
     """链接地址"""
     title: str = ""
     """链接标题"""
@@ -107,27 +59,173 @@ class LinkContent(Content):
 
     @property
     def plain_text(self) -> str:
-        """Return the link information for text-only output."""
+        """由标题、摘要和地址组成的链接文本"""
         return "\n".join(
             part for part in (self.title, self.description, self.url) if part
         )
 
 
+@dataclass(slots=True, kw_only=True)
+class ImageContent(MediaContent):
+    """图片及其元数据"""
+
+    source: MediaSource = field(kw_only=False)
+    """图片的媒体来源"""
+    dimensions: tuple[int, int] | None = None
+    """图片的宽和高，单位为像素"""
+    description: str = ""
+    """随图片展示的说明文字"""
+    alt: str = ""
+    """图片的替代文本"""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StickerContent(MediaContent):
+    """行内或独立成行的贴图"""
+
+    source: MediaSource = field(kw_only=False)
+    """贴图的媒体来源"""
+    alt: str = field(kw_only=False)
+    """贴图的替代文本"""
+    block: bool = False
+    """是否独立成行显示"""
+
+
+@dataclass(slots=True, kw_only=True)
+class LivePhotoContent(MediaContent):
+    """实况照片及其预览图"""
+
+    source: MediaSource = field(kw_only=False)
+    """实况照片中视频片段的媒体来源"""
+    preview: ImageContent | None = None
+    """实况照片的静态预览图"""
+    duration: float = 0.0
+    """视频片段时长，单位为秒，未知时为 0"""
+
+
+@dataclass(slots=True, kw_only=True)
+class AudioContent(MediaContent):
+    """音频及其元数据"""
+
+    source: MediaSource = field(kw_only=False)
+    """音频的媒体来源"""
+    duration: float = 0.0
+    """音频时长，单位为秒，未知时为 0"""
+    title: str = ""
+    """音频标题"""
+    description: str = ""
+    """随音频展示的说明文字"""
+    cover: MediaSource | None = None
+    """音频封面的媒体来源"""
+    transcript: str = ""
+    """音频的文字转录"""
+
+
 @dataclass(frozen=True, slots=True)
+class VideoChapter:
+    """A chapter on a video's timeline, with times in seconds."""
+
+    title: str
+    start: float
+    end: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SubtitleTrack:
+    """A subtitle rendition available as a deferred media source."""
+
+    language: str
+    format: str
+    source: MediaSource
+    automatic: bool = False
+    name: str = ""
+
+
+@dataclass(slots=True, kw_only=True)
+class VideoContent(MediaContent):
+    """视频及其元数据"""
+
+    source: MediaSource = field(kw_only=False)
+    """视频的媒体来源"""
+    cover: MediaSource | None = None
+    """视频封面的媒体来源"""
+    duration: float = 0.0
+    """视频时长，单位为秒，未知时为 0"""
+    title: str = ""
+    """视频标题，如分集标题"""
+    dimensions: tuple[int, int] | None = None
+    """视频画面的宽和高，单位为像素"""
+    animated: bool = False
+    """是否为动图，发送失败时可回退到静态封面"""
+    description: str = ""
+    """作者提供的视频简介"""
+    ai_summary: str = ""
+    """平台为当前视频或分集生成的 AI 总结"""
+    view_count: int | None = None
+    """平台报告的该视频的观看量"""
+    chapters: tuple[VideoChapter, ...] = ()
+    subtitle_tracks: tuple[SubtitleTrack, ...] = ()
+    description_markdown: str = ""
+    """Optional Markdown rendition of the video description."""
+
+
+@dataclass(slots=True, kw_only=True)
+class GalleryContent(Content):
+    """An ordered collection of still images, live photos, and videos."""
+
+    items: tuple[ImageContent | LivePhotoContent | VideoContent, ...] = field(
+        kw_only=False
+    )
+    background_audio: MediaSource | None = None
+    background_start: float = 0.0
+    """Playback offset into the shared soundtrack in seconds."""
+
+
+@dataclass(slots=True, kw_only=True)
+class FileContent(MediaContent):
+    """可下载的文件附件"""
+
+    source: MediaSource = field(kw_only=False)
+    """附件的媒体来源"""
+    description: str = ""
+    """随附件展示的说明文字"""
+
+
+@dataclass(slots=True, kw_only=True)
+class LiveRoomContent(Content):
+    """直播间的状态和预览"""
+
+    status: Literal["live", "offline", "ended", "unknown"] = "unknown"
+    """直播状态"""
+    viewer_count: int | None = None
+    """平台返回的精确观看人数"""
+    viewer_label: str = ""
+    """平台显示的简写观看人数"""
+    categories: tuple[str, ...] = ()
+    """按平台顺序排列的直播分区"""
+    tags: tuple[str, ...] = ()
+    """按平台顺序排列的直播标签"""
+    cover: ImageContent | None = None
+    """直播间封面"""
+    keyframe: ImageContent | None = None
+    """直播画面的预览图"""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PollOption:
     """投票选项"""
 
-    text: str
+    text: str = field(kw_only=False)
     """选项文字"""
     votes: int | None = None
     """选项票数，未知时为空"""
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, kw_only=True)
 class PollContent(Content):
     """投票及其选项"""
 
-    options: tuple[PollOption, ...]
+    options: tuple[PollOption, ...] = field(kw_only=False)
     """按展示顺序排列的投票选项"""
     total_votes: int | None = None
     """总票数，未知时为空"""
@@ -140,10 +238,10 @@ class PollContent(Content):
 
     @property
     def plain_text(self) -> str:
-        """Return the choices and published results in display order."""
+        """按展示顺序排列的选项和投票结果"""
         lines = ["投票已结束" if self.closed else "投票"]
         lines.extend(
-            f"{option.text}  {option.votes:,}票"
+            f"{option.text} {option.votes:,}票"
             if option.votes is not None
             else option.text
             for option in self.options
@@ -157,107 +255,14 @@ class PollContent(Content):
         return "\n".join(lines)
 
 
-@dataclass(slots=True)
-class ImageContent(Content, MediaSource):
-    """图片及其元数据"""
+@dataclass(slots=True, kw_only=True)
+class PostReferenceContent(Content):
+    """A quoted, reposted, or embedded work in content order."""
 
-    source: MediaSource
-    """图片的媒体来源"""
-    dimensions: tuple[int, int] | None = None
-    """图片的宽和高，单位为像素"""
-    alt: str = ""
-    """图片的替代文本"""
-    size: int = 0
-    """图片大小，单位为字节，未知时为 0"""
-    format: str = ""
-    """加载后的图片格式，小写且不带点，未知时为空"""
+    post: "Post" = field(kw_only=False)
+    relation: Literal["repost", "quote", "embed"]
 
-
-@dataclass(slots=True)
-class AudioContent(Content, MediaSource):
-    """音频及其元数据"""
-
-    source: MediaSource
-    """音频的媒体来源"""
-    duration: float = 0.0
-    """音频时长，单位为秒，未知时为 0"""
-    title: str = ""
-    """音频标题，如曲名"""
-    artists: str = ""
-    """艺人名称，多位艺人以逗号分隔"""
-    album: str = ""
-    """所属专辑的名称"""
-    cover: MediaSource | None = None
-    """音频封面的媒体来源"""
-    transcript: str = ""
-    """音频的文字转录"""
-    size: int = 0
-    """音频大小，单位为字节，未知时为 0"""
-    format: str = ""
-    """加载后的音频格式，小写且不带点，未知时为空"""
-
-
-@dataclass(slots=True)
-class VideoContent(Content, MediaSource):
-    """视频及其元数据"""
-
-    source: MediaSource
-    """视频的媒体来源"""
-    cover: MediaSource | None = None
-    """视频封面的媒体来源"""
-    duration: float = 0.0
-    """视频时长，单位为秒，未知时为 0"""
-    title: str = ""
-    """视频标题，如分集标题"""
-    dimensions: tuple[int, int] | None = None
-    """视频画面的宽和高，单位为像素"""
-    size: int = 0
-    """视频大小，单位为字节，未知时为 0"""
-    format: str = ""
-    """加载后的视频格式，小写且不带点，未知时为空"""
-    animated: bool = False
-    """是否为动图，发送失败时可回退到静态封面"""
-
-
-@dataclass(slots=True)
-class FileContent(Content, MediaSource):
-    """可下载的文件附件"""
-
-    source: MediaSource
-    """附件的媒体来源"""
-    name: str = ""
-    """用于展示或保存的文件名"""
-    size: int = 0
-    """文件大小，单位为字节，未知时为 0"""
-
-
-@dataclass(slots=True)
-class LivePhotoContent(Content, MediaSource):
-    """实况照片及其预览图"""
-
-    source: MediaSource
-    """实况照片中视频片段的媒体来源"""
-    preview: ImageContent | None = None
-    """实况照片的静态预览图"""
-    size: int = 0
-    """视频片段大小，单位为字节，未知时为 0"""
-    format: str = ""
-    """加载后的视频片段格式，小写且不带点，未知时为空"""
-
-
-@dataclass(slots=True)
-class GraphicsContent(Content, MediaSource):
-    """由图片和配文组成的图文内容"""
-
-    source: MediaSource
-    """配图的媒体来源"""
-    text: str = ""
-    """随图片一起展示的文字"""
-    alt: str = ""
-    """图片的替代文本"""
-    dimensions: tuple[int, int] | None = None
-    """图片的宽和高，单位为像素"""
-    size: int = 0
-    """图片大小，单位为字节，未知时为 0"""
-    format: str = ""
-    """加载后的配图格式，小写且不带点，未知时为空"""
+    @property
+    def is_embedded(self) -> bool:
+        """Whether the reference represents part of the work's own content."""
+        return self.relation == "embed"

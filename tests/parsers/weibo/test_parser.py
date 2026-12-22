@@ -8,9 +8,11 @@ import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ContentUnavailableError
 from data.plugins.astrbot_plugin_parser.core.models import (
-    GraphicsContent,
+    GalleryContent,
     ImageContent,
     LivePhotoContent,
+    MarkdownContent,
+    PostReferenceContent,
     StickerContent,
     TextContent,
     VideoContent,
@@ -19,7 +21,9 @@ from data.plugins.astrbot_plugin_parser.core.parsers.weibo import WeiBoParser
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
     Case,
+    body_text,
     case_params,
+    contents_of_type,
     download_calls,
 )
 
@@ -69,10 +73,12 @@ async def test_status_keeps_stills_and_merges_live_metadata_by_photo_id(
 
     result = await parser.parse(*parser.search_url(url))
 
-    still, item = result.contents
+    (gallery,) = result.contents
+    assert isinstance(gallery, GalleryContent)
+    still, item = gallery.items
     assert isinstance(still, ImageContent)
     if mode != "static-fallback":
-        assert isinstance(item, LivePhotoContent) and item.url == clip
+        assert isinstance(item, LivePhotoContent) and item.source.url == clip
         assert isinstance(item.preview, ImageContent)
     else:
         assert isinstance(item, ImageContent)
@@ -87,7 +93,7 @@ async def test_status_comments_use_live_photo_still_and_keep_embedded_reply(
     make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(WeiBoParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     url = CASES["weibo"]["status"].url
     still = "https://wx1.sinaimg.cn/large/comment.jpg"
     clip = "https://livephoto.us.sinaimg.cn/comment.mov"
@@ -146,7 +152,7 @@ async def test_status_comments_use_live_photo_still_and_keep_embedded_reply(
                                     }
                                 ],
                             },
-                            {"text": "Truncated"},
+                            {"text": "Another returned comment"},
                         ],
                     }
                 }
@@ -155,21 +161,24 @@ async def test_status_comments_use_live_photo_still_and_keep_embedded_reply(
     ]
     result = await parser.parse(*parser.search_url(url))
     assert result.comment_count == 3
-    (comment,) = result.comments
+    comment, second = result.comments
+    assert second.text == "Another returned comment"
     assert (comment.author, comment.text) == ("Reader", "Hello[smile][smile][unknown]")
     assert comment.location == "江苏"
     assert comment.author_liked
     assert comment.reply_count == 19
-    before, sticker, after = comment.body
+    before, sticker, after, picture = comment.contents
     assert isinstance(before, TextContent) and before.text == "Hello[smile]"
-    assert isinstance(sticker, StickerContent) and sticker.fallback_text == "[smile]"
+    assert isinstance(sticker, StickerContent) and sticker.alt == "[smile]"
     assert isinstance(after, TextContent) and after.text == "[unknown]"
+    assert isinstance(picture, ImageContent)
+    assert picture.source is downloader.download.return_value
     (reply,) = comment.replies
     assert reply.text == "Reply[smile]"
     assert reply.location == "广东"
     assert not reply.author_liked
-    assert isinstance(reply.body[1], StickerContent)
-    assert reply.body[1].source is sticker.source
+    assert isinstance(reply.contents[1], StickerContent)
+    assert reply.contents[1].source is sticker.source
     assert [call.args[0] for call in download_calls(downloader, ".png")] == [
         sticker_url
     ]
@@ -195,6 +204,8 @@ async def test_status_retains_original_post_and_full_size_image(
                     "user": {"id": 7, "screen_name": "Alice", "profile_image_url": ""},
                     "bid": post_id,
                     "text": "First line<br />Second <b>line</b>",
+                    "attitudes_count": 3,
+                    "reposts_count": "0",
                     "created_at": "Thu Oct 02 14:39:33 +0800 2025",
                     "retweeted_status": {
                         "user": {
@@ -203,7 +214,10 @@ async def test_status_retains_original_post_and_full_size_image(
                             "profile_image_url": "",
                         },
                         "bid": "xyz456",
-                        "text": "Original post",
+                        "text": 'Original post <a href="https://example.invalid/read">Details</a>',
+                        "attitudes_count": "14",
+                        "reposts_count": 6,
+                        "comments_count": 19,
                         "created_at": "Thu Oct 02 14:39:33 +0800 2025",
                         "pics": [
                             {
@@ -223,11 +237,18 @@ async def test_status_retains_original_post_and_full_size_image(
     requested_id = parse_qs(urlsplit(http.get.call_args.kwargs["url"]).query)["id"][0]
     assert requested_id == post_id
     assert result.url == f"https://weibo.com/7/{post_id}"
-    assert result.text == "First line\nSecond line"
+    assert body_text(result) == "First line\nSecond line"
+    assert (result.like_count, result.share_count) == (3, 0)
     assert result.author and result.author.name == "Alice"
-    assert result.repost and result.repost.text == "Original post"
-    assert result.repost.url == "https://weibo.com/8/xyz456"
-    assert len(result.repost.img_contents) == 1
+    assert isinstance(reference := result.contents[-1], PostReferenceContent)
+    assert (
+        body_text(reference.post)
+        == "Original post [Details](https://example.invalid/read)"
+    )
+    assert reference.post.comment_count == 19
+    assert (reference.post.like_count, reference.post.share_count) == (14, 6)
+    assert reference.post.url == "https://weibo.com/8/xyz456"
+    assert len(contents_of_type(reference.post, ImageContent)) == 1
     assert download_calls(downloader, ".jpg")[-1].args == (photo,)
 
 
@@ -280,15 +301,16 @@ async def test_long_mixed_status_preserves_media_order_without_duplicates(
 
     result = await parser.parse(*parser.search_url(case.url))
 
-    assert result.text == "Full\ntext"
-    assert list(map(type, result.contents)) == [
+    assert body_text(result) == "Full\ntext"
+    summary, gallery = result.contents
+    assert isinstance(gallery, GalleryContent)
+    assert list(map(type, gallery.items)) == [
         ImageContent,
         VideoContent,
         ImageContent,
     ]
-    summary, *sent = result.send_groups[0].contents
-    assert isinstance(summary, TextContent) and result.text in summary.text
-    assert sent == result.contents
+    assert isinstance(summary, TextContent)
+    assert summary.text == "Full\ntext"
     assert [call.args[0] for call in download_calls(downloader, ".jpg")] == [
         first,
         cover,
@@ -322,6 +344,13 @@ async def test_repost_keeps_summary_if_long_text_is_unavailable(
                         "text": "Original preview",
                         "id": 123,
                         "isLongText": True,
+                        "retweeted_status": {
+                            **data,
+                            "bid": "second-level",
+                            "id": 456,
+                            "text": "Do not expand",
+                            "isLongText": True,
+                        },
                     },
                 },
             },
@@ -330,7 +359,10 @@ async def test_repost_keeps_summary_if_long_text_is_unavailable(
         body_response('{"ok":0,"data":null}'),
     ]
     result = await parser.parse(*parser.search_url(url))
-    assert result.repost and result.repost.text == "Original preview"
+    assert isinstance(reference := result.contents[-1], PostReferenceContent)
+    assert body_text(reference.post) == "Original preview"
+    assert list(reference.post.iter_referenced_posts()) == []
+    assert http.get.call_count == 2
     assert http.get.call_args.kwargs["params"] == {"id": 123}
 
 
@@ -339,9 +371,10 @@ async def test_repost_keeps_summary_if_long_text_is_unavailable(
     "use_quality_list", [True, False], ids=["highest-quality", "stream-fallback"]
 )
 async def test_fid_video_selects_stream_and_cover(
-    use_quality_list, make_parser, http, response, downloader
+    use_quality_list, make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(WeiBoParser)
+    parser.cfg.collection.max_comments = 1
     cover = "https://cdn.example/cover.jpg"
     high_quality = "https://cdn.example/video-1080p.mp4"
     fallback = "https://cdn.example/video.mp4"
@@ -368,14 +401,19 @@ async def test_fid_video_selects_stream_and_cover(
     ]
     case = CASES["weibo"]["video"]
     fid = parse_qs(urlsplit(case.url).query)["fid"][0]
+    http.request.side_effect = [
+        body_response(
+            json.dumps({"data": [{"text": "First comment"}, {"text": "Also returned"}]})
+        )
+    ]
 
     result = await parser.parse(*parser.search_url(case.url))
 
     assert result.title == "Sample video"
-    assert result.text == "Video description"
+    assert contents_of_type(result, VideoContent)[0].description == "Video description"
     assert result.author and result.author.name == "Alice"
     assert result.timestamp == 1700000000
-    assert len(result.video_contents) == 1
+    assert len(contents_of_type(result, VideoContent)) == 1
     assert http.post.call_args.args == (
         f"https://h5.video.weibo.com/api/component?page=/show/{fid}",
     )
@@ -383,6 +421,12 @@ async def test_fid_video_selects_stream_and_cover(
         high_quality if use_quality_list else fallback,
     )
     assert download_calls(downloader, ".jpg")[-1].args == (cover,)
+    http.request.assert_called_once()
+    assert http.request.call_args.kwargs["params"]["count"] == "1"
+    assert [comment.text for comment in result.comments] == [
+        "First comment",
+        "Also returned",
+    ]
 
 
 @pytest.mark.asyncio
@@ -391,7 +435,7 @@ async def test_article_preserves_media_order_and_resolves_plain_comment_stickers
     case: Case, make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(WeiBoParser)
-    parser.cfg.rules.max_comments = 3
+    parser.cfg.collection.max_comments = 3
     parts = urlsplit(case.url)
     article_id = parse_qs(parts.query).get(
         "id", [parts.path.rstrip("/").rsplit("/", 1)[-1]]
@@ -410,7 +454,7 @@ async def test_article_preserves_media_order_and_resolves_plain_comment_stickers
                     "url": canonical_url,
                     "title": "Sample article",
                     "content": (
-                        f'<p>First paragraph</p><img src="{first}">'
+                        f'<blockquote>First paragraph</blockquote><img src="{first}">'
                         f'<p>Second paragraph</p><img src="{second}" alt="Caption">'
                         "<p>Closing paragraph</p>"
                     ),
@@ -455,53 +499,31 @@ async def test_article_preserves_media_order_and_resolves_plain_comment_stickers
 
     assert result.url == canonical_url
     assert result.title == "Sample article"
-    assert result.text == "Closing paragraph"
+    assert body_text(result) == "> First paragraph\nSecond paragraph\nClosing paragraph"
     assert result.author and result.author.name == "Alice"
     assert result.timestamp == 1700000000
-    first_block, second_block, trailing = result.contents
-    assert isinstance(first_block, GraphicsContent)
-    assert isinstance(second_block, GraphicsContent)
-    assert isinstance(trailing, TextContent)
-    assert [item.text for item in result.contents] == [
-        "First paragraph",
-        "Second paragraph",
-        "Closing paragraph",
-    ]
-    (group,) = result.send_groups
-    assert [type(item) for item in group.contents] == [
-        TextContent,
-        ImageContent,
-        TextContent,
-        ImageContent,
-        TextContent,
-        TextContent,
-    ]
-    lead, first_image, middle, second_image, caption, ending = group.contents
-    assert first_image.origin is first_block.origin
-    assert second_image.origin is second_block.origin
-    assert [lead.text, middle.text, caption.text, ending.text] == [
-        "First paragraph",
-        "Second paragraph",
-        "Caption",
-        "Closing paragraph",
-    ]
+    lead, first_image, middle, second_image, trailing = result.contents
+    assert isinstance(lead, MarkdownContent) and lead.text == "> First paragraph"
+    assert isinstance(first_image, ImageContent) and first_image.alt == ""
+    assert isinstance(middle, MarkdownContent) and middle.text == "Second paragraph"
+    assert isinstance(second_image, ImageContent) and second_image.alt == "Caption"
+    assert second_image.description == ""
+    assert (
+        isinstance(trailing, MarkdownContent) and trailing.text == "Closing paragraph"
+    )
     article_request, catalog_request = http.get.call_args_list
     assert article_request.kwargs["params"] == {"id": article_id}
     assert catalog_request.args == ("https://api.weibo.com/2/emotions.json",)
     assert result.comment_count == 2
     comment, repeated_comment = result.comments
     assert comment.text == "[泪][泪][未知][doge][doge]"
-    first_tears, second_tears, unknown, first_doge, second_doge = comment.body
-    assert (
-        isinstance(first_tears, StickerContent) and first_tears.fallback_text == "[泪]"
-    )
+    first_tears, second_tears, unknown, first_doge, second_doge = comment.contents
+    assert isinstance(first_tears, StickerContent) and first_tears.alt == "[泪]"
     assert second_tears is first_tears
     assert isinstance(unknown, TextContent) and unknown.text == "[未知]"
-    assert (
-        isinstance(first_doge, StickerContent) and first_doge.fallback_text == "[doge]"
-    )
+    assert isinstance(first_doge, StickerContent) and first_doge.alt == "[doge]"
     assert second_doge is first_doge
-    (repeated_tears,) = repeated_comment.body
+    (repeated_tears,) = repeated_comment.contents
     assert isinstance(repeated_tears, StickerContent)
     assert repeated_tears.source is first_tears.source
     assert sorted(

@@ -14,12 +14,11 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     UnsupportedLinkError,
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
-    ImageContent,
     MediaSource,
-    ParseResult,
     Platform,
-    SendGroup,
+    Post,
 )
+from data.plugins.astrbot_plugin_parser.core.models import media as media_model
 from data.plugins.astrbot_plugin_parser.core.parsers import BaseParser
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 
@@ -39,7 +38,7 @@ async def test_parse_message_deduplicates_links_and_aliases_per_session(
     parser = Mock(
         spec=BaseParser,
         platform=platform,
-        parse=AsyncMock(side_effect=lambda *args: ParseResult(platform, url=canonical)),
+        parse=AsyncMock(side_effect=lambda *args: Post(platform, url=canonical)),
     )
     monkeypatch.setattr(
         BaseParser,
@@ -53,7 +52,6 @@ async def test_parse_message_deduplicates_links_and_aliases_per_session(
         ],
     )
     parser.login_flow = None
-    monkeypatch.setattr(service.renderer, "load_resources", Mock())
     await service.initialize()
     try:
         before_parse = AsyncMock(side_effect=[False, True])
@@ -129,13 +127,10 @@ async def test_closing_media_updates_cancels_unfinished_loads_and_allows_retry(
     slow = MediaSource(slow_loader)
     fast_loader = AsyncMock(side_effect=load_fast)
     fast = MediaSource(fast_loader)
-    result = ParseResult(
-        Platform("bilibili", "Bilibili"),
-        contents=[ImageContent(fast), ImageContent(slow)],
-        send_groups=[SendGroup(contents=[ImageContent(fast)])],
-    )
-
-    async with asyncio.timeout(2), aclosing(service.load_media(result)) as updates:
+    async with (
+        asyncio.timeout(2),
+        aclosing(service.load_media(sources=(fast, fast, slow))) as updates,
+    ):
         first = await anext(updates)
         assert first.source is fast
         assert first.path == fast_path
@@ -146,8 +141,44 @@ async def test_closing_media_updates_cancels_unfinished_loads_and_allows_retry(
     assert not service._media_tasks
     fast_loader.assert_awaited_once()
 
-    [retried] = [update async for update in service.load_media(result, sources=[slow])]
+    [retried] = [update async for update in service.load_media(sources=(slow,))]
     assert retried.source is slow
     assert retried.path == slow_path
     assert retried.error is None
     assert slow_loader.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_shared_media_metadata_is_reused_and_refreshed_after_redownload(
+    make_parser_config, tmp_path: Path, monkeypatch
+):
+    service = ParserService(make_parser_config("bilibili"))
+    path = tmp_path / "cached.mp4"
+    png = b"\x89PNG\r\n\x1a\n"
+    gif = b"GIF89a" + b"\0" * 10
+
+    async def load() -> Path:
+        path.write_bytes(png if loader.await_count == 1 else gif)
+        return path
+
+    loader = AsyncMock(side_effect=load)
+    source = MediaSource(loader, filename="Preview.jpg")
+    detect = Mock(wraps=media_model.detect_file_suffix)
+    monkeypatch.setattr(media_model, "detect_file_suffix", detect)
+
+    assert source.size_bytes is None and source.format is None
+    (update,) = [item async for item in service.load_media(sources=(source, source))]
+    assert update.source is source and update.path == path
+    assert update.format == source.format == "png"
+    assert update.size_bytes == source.size_bytes == len(png)
+    assert source.download_filename == "Preview.png"
+    assert await asyncio.gather(source.get_path(), source.get_path()) == [path, path]
+    loader.assert_awaited_once()
+    detect.assert_called_once_with(path)
+
+    path.unlink()
+    assert await source.get_path() == path
+    assert source.format == "gif"
+    assert source.size_bytes == len(gif)
+    assert source.download_filename == "Preview.gif"
+    assert loader.await_count == detect.call_count == 2
