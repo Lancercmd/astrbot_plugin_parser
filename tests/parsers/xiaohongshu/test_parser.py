@@ -23,6 +23,9 @@ from data.plugins.astrbot_plugin_parser.core.parsers.xiaohongshu import (
 )
 from data.plugins.astrbot_plugin_parser.core.public_api import serialize_post
 from data.plugins.astrbot_plugin_parser.core.renderer import PostCardRenderer
+from data.plugins.astrbot_plugin_parser.core.parsers.xiaohongshu.parser import (
+    NoteImage,
+)
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.core.web_controller import (
     ParseJob,
@@ -341,7 +344,7 @@ async def test_live_photo_pairs_clip_and_still_in_gallery(
     )
     assert download_calls(downloader, ".jpg") == [
         call(
-            "https://ci.xiaohongshu.com/sample-file-id?imageView2/2/w/2160/format/jpg",
+            "https://ci.xiaohongshu.com/sample-file-id",
             backup_urls=(photo,),
             default_suffix=".jpg",
         ),
@@ -537,3 +540,24 @@ async def test_note_raises_parse_error_when_both_pages_lack_content(
     ]
     assert not download_calls(downloader, ".jpg")
     assert not download_calls(downloader, ".mp4")
+
+
+def test_still_url_prefers_file_id_source_url_over_page_url():
+    image = NoteImage(
+        fileId="spectrum/1040g0k0sample",
+        urlDefault=(
+            "https://sns-webpic-qc.xhscdn.com/20261214/sign/"
+            "spectrum/1040g0k0sample!nd_dft_wlteh_jpg_3"
+        ),
+    )
+    assert image.still_url == "https://ci.xiaohongshu.com/spectrum/1040g0k0sample"
+
+
+def test_still_url_falls_back_to_page_url_when_file_id_unusable():
+    image = NoteImage(urlDefault="https://sns-webpic-qc.xhscdn.com/x!nd_dft_wlteh_jpg_3")
+    assert image.still_url == "https://sns-webpic-qc.xhscdn.com/x!nd_dft_wlteh_jpg_3"
+
+    guarded = NoteImage(
+        fileId="not a valid id", urlDefault="https://cdn.example/fallback.jpg"
+    )
+    assert guarded.still_url == "https://cdn.example/fallback.jpg"

@@ -182,3 +182,118 @@ async def test_shared_media_metadata_is_reused_and_refreshed_after_redownload(
     assert source.size_bytes == len(gif)
     assert source.download_filename == "Preview.gif"
     assert loader.await_count == detect.call_count == 2
+
+
+def _stub_service(
+    monkeypatch,
+    make_parser_config,
+    *,
+    canonical: str | None,
+    parse: AsyncMock,
+):
+    """Build a parser service around one stub platform parser."""
+    config = make_parser_config("bilibili")
+    config.rules.debounce_interval = 60
+    config.rules.parse_cache_ttl = 300
+    config.parser = ParserConfig([{"__template_key": "bilibili", "enable": True}])
+    service = ParserService(config)
+    platform = Platform("bilibili", "Bilibili")
+    pattern = re.compile(r"https://example\.invalid/\w+")
+    parser = Mock(
+        spec=BaseParser,
+        platform=platform,
+        parse=parse,
+        canonical_key=lambda keyword, match: canonical,
+    )
+    monkeypatch.setattr(
+        BaseParser,
+        "get_all_subclass",
+        lambda: [
+            Mock(
+                return_value=parser,
+                platform=platform,
+                _key_patterns=[("example.invalid/", pattern)],
+            )
+        ],
+    )
+    parser.login_flow = None
+    return service, parser
+
+
+@pytest.mark.asyncio
+async def test_concurrent_duplicate_notes_share_one_parse_and_one_delivery(
+    make_parser_config, monkeypatch
+):
+    async def slow_parse(*args):
+        await asyncio.sleep(0.05)
+        return Post(Platform("bilibili", "Bilibili"), url="https://example.invalid/note")
+
+    service, parser = _stub_service(
+        monkeypatch,
+        make_parser_config,
+        canonical="bilibili:bv:TEST1234567:",
+        parse=AsyncMock(side_effect=slow_parse),
+    )
+    await service.initialize()
+    try:
+        send = AsyncMock(return_value=True)
+        first, second = await asyncio.gather(
+            service.parse_message(
+                "https://example.invalid/aaa", "room", send_post=send
+            ),
+            service.parse_message(
+                "https://example.invalid/bbb", "room", send_post=send
+            ),
+        )
+        parser.parse.assert_awaited_once()
+        assert send.await_count == 1
+        assert (first is None) != (second is None)
+    finally:
+        await service.terminate()
+
+
+@pytest.mark.asyncio
+async def test_repeated_notes_reuse_cached_parse_across_sessions(
+    make_parser_config, monkeypatch
+):
+    result = Post(Platform("bilibili", "Bilibili"), url="https://example.invalid/note")
+    service, parser = _stub_service(
+        monkeypatch,
+        make_parser_config,
+        canonical="bilibili:bv:TEST1234567:",
+        parse=AsyncMock(return_value=result),
+    )
+    await service.initialize()
+    try:
+        send = AsyncMock(return_value=True)
+        first = await service.parse_message(
+            "https://example.invalid/aaa", "room1", send_post=send
+        )
+        second = await service.parse_message(
+            "https://example.invalid/bbb", "room2", send_post=send
+        )
+        assert first is not None and second is not None
+        parser.parse.assert_awaited_once()
+        assert send.await_count == 2
+    finally:
+        await service.terminate()
+
+
+@pytest.mark.asyncio
+async def test_failed_parse_is_not_cached(make_parser_config, monkeypatch):
+    good = Post(Platform("bilibili", "Bilibili"), url="https://example.invalid/note")
+    service, parser = _stub_service(
+        monkeypatch,
+        make_parser_config,
+        canonical="bilibili:bv:TEST1234567:",
+        parse=AsyncMock(side_effect=[ParseException("boom"), good]),
+    )
+    await service.initialize()
+    try:
+        with pytest.raises(ParseException):
+            await service.parse_message("https://example.invalid/aaa", "room")
+        again = await service.parse_message("https://example.invalid/bbb", "room")
+        assert again is not None
+        assert parser.parse.await_count == 2
+    finally:
+        await service.terminate()

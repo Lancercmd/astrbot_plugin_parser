@@ -1,3 +1,12 @@
+## Fork 变更（基于上游 v2.4.2）
+
+> 本仓库为 [Zhalstar/astrbot_plugin_parser](https://github.com/Zhalstar/astrbot_plugin_parser) 的维护 fork（origin: `Lancercmd/astrbot_plugin_parser`）。以下为相对上游独有的改动，不随上游发布。
+
+- **小红书**：图片改走 fileId 原图直链，绕开水印转档，输出无水印原图。
+- **解析缓存与并发**：同一笔记的并发解析按平台实体归一合并为一次，结果限时复用（新增 `core/utils/parse_cache.py`）；转码加源文件锁（`core/utils/transcode.py`）。
+- **多 Bot 仲裁加固**（`core/utils/arbiter.py` 重写）：查询失败/空列表保守判负、单参与者窗口后复查、递补反馈两段轮询，避免双 Bot 同时解析同一链接。
+- **元数据**：`metadata.yaml` 的 `repo` 指向本 fork，避免被上游更新提示覆盖；附带相关单元测试（`test_service_parse_and_load`、`tests/utils/*`）。
+
 ## 未发布
 
 - X 帖子正文使用 Markdown，保留原有格式。可见网址在原位置显示为行内链接，避免随图片或信息卡重复发送。

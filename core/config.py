@@ -186,6 +186,7 @@ class ParseRules(ConfigNode):
     enable_reply_parse: bool
     search_card_fallback: bool
     debounce_interval: int
+    parse_cache_ttl: int
 
 
 class CollectionConfig(ConfigNode):

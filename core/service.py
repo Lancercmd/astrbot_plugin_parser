@@ -40,6 +40,7 @@ from .parsers.base import LoginFlow
 from .utils.debounce import Debouncer
 
 type ParseCandidate = tuple[str, Callable[[], Awaitable[Post | None]]]
+from .utils.parse_cache import ParseCache
 
 
 class ParserService:
@@ -48,6 +49,9 @@ class ParserService:
     def __init__(self, config: PluginConfig) -> None:
         self._config = config
         self._debouncer = Debouncer(config)
+        self._parse_cache: ParseCache[ParseResult] = ParseCache(
+            ttl=getattr(config.rules, "parse_cache_ttl", 300)
+        )
         self._resources: AsyncExitStack | None = None
         self._parser_map: dict[str, BaseParser] = {}
         self._key_patterns: list[tuple[str, re.Pattern[str]]] = []
@@ -413,12 +417,17 @@ class ParserService:
             The parsed post on success, or None when skipped or delivery failed.
         """
         used_fallback = False
+        canonical: str | None = None
         if preferred is not None:
             link, parse = preferred
         elif text and (matched := self._match_text(text)):
             keyword, match = matched
             link = match.group(0)
-            parse = partial(self._parser_map[keyword].parse, keyword, match)
+            parser = self._parser_map[keyword]
+            parse = partial(parser.parse, keyword, match)
+            candidate = parser.canonical_key(keyword, match)
+            if isinstance(candidate, str) and candidate:
+                canonical = candidate
         elif fallback is not None:
             link, parse = fallback
             used_fallback = True
@@ -428,11 +437,12 @@ class ParserService:
             return None
 
         link_key = f"link:{link}"
+        cache_key = f"canon:{canonical}" if canonical else link_key
         with self._debouncer.claim(session_id, link_key) as link_claimed:
             if not link_claimed:
                 logger.warning(f"[parser] Skipping duplicate link: {link}")
                 return None
-            post = await parse()
+            post = await self._parse_cache.resolve(cache_key, parse)
             if post is None:
                 if used_fallback:
                     self._debouncer.record(session_id, link_key)

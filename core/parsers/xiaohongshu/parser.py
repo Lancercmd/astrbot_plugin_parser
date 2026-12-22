@@ -221,6 +221,12 @@ class XiaohongshuParser(BaseParser):
         url = f"https://{searched.group(0)}"
         return await self.parse_with_redirect(url, self.ios_headers)
 
+    def canonical_key(self, keyword: str, searched: re.Match[str]) -> str | None:
+        """Share parses of one note across its different share links."""
+        if note_id := searched.groupdict().get("note_id"):
+            return f"xiaohongshu:note:{note_id}"
+        return None
+
     # https://www.xiaohongshu.com/discovery/item/68e8e3fa00000000030342ec?app_platform=android&ignoreEngage=true&app_version=9.6.0&share_from_user_hidden=true&xsec_source=app_share&type=normal&xsec_token=CBW9rwIV2qhcCD-JsQAOSHd2tTW9jXAtzqlgVXp6c52Sw%3D&author_share=1&xhsshare=QQ&shareRedId=ODs3RUk5ND42NzUyOTgwNjY3OTo8S0tK&apptime=1761372823&share_id=3b61945239ac403db86bea84a4f15124&share_channel=qq
     @handle(
         "xiaohongshu.com",
@@ -730,9 +736,15 @@ class NoteImage(Struct):
 
     @property
     def original_url(self) -> str:
-        """Return the direct image URL when a valid file ID is available."""
+        """Return the untouched original when a valid file ID is available.
+
+        The page's default URL uses the ``wlteh`` CDN spec, which burns the
+        author watermark into images of notes that enable it. The source-site
+        URL serves the original bytes without that template and also survives
+        expiring signatures.
+        """
         if self.fileId and re.fullmatch(r"[A-Za-z0-9_/-]+", self.fileId):
-            return f"https://ci.xiaohongshu.com/{self.fileId}?imageView2/2/w/2160/format/jpg"
+            return f"https://ci.xiaohongshu.com/{self.fileId}"
         return ""
 
     @property

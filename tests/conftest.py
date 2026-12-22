@@ -46,7 +46,7 @@ def make_parser_config(tmp_path: Path, plugin_dir: Path) -> Callable[..., Plugin
                 source_max_minute=1,
                 proxy="",
             ),
-            rules=SimpleNamespace(debounce_interval=0),
+            rules=SimpleNamespace(debounce_interval=0, parse_cache_ttl=0),
             collection=SimpleNamespace(
                 max_comments=0, fetch_comment_replies=True, search_count=10
             ),
