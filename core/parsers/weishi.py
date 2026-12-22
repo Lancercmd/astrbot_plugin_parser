@@ -10,7 +10,7 @@ from bs4 import BeautifulSoup
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
 from ..exception import ContentUnavailableError
-from ..models import Author, Comment, ParseResult, Platform, VideoContent
+from ..models import Author, Comment, Platform, Post, TextContent, VideoContent
 from ..utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import MOBILE_PAGE_HEADERS, fetch_public_page
@@ -41,7 +41,7 @@ class WeishiParser(BaseParser):
         rf"|isee\.weishi\.qq\.com/ws/app-pages/share/index\.html\?(?P<query>{SHARE_FIELDS}))"
         r"(?=$|[\s?#<>\])，。！？])",
     )
-    async def _parse_share(self, searched: Match[str]) -> ParseResult:
+    async def _parse_share(self, searched: Match[str]) -> Post:
         """Resolve a share link and load playback metadata from its landing page.
 
         Args:
@@ -121,7 +121,9 @@ class WeishiParser(BaseParser):
         canonical = f"https://isee.weishi.qq.com{self.SHARE_PATH}?id={feed_id}"
         headers = MOBILE_PAGE_HEADERS | {"Referer": canonical}
         video = feed.get("video") or {}
-        result = self.result(
+        result = Post(
+            platform=self.platform,
+            source_id=feed_id,
             url=canonical,
             title=title,
             author=Author(
@@ -148,7 +150,6 @@ class WeishiParser(BaseParser):
                     else None,
                     title=title,
                     duration=(video.get("duration") or 0) / 1000,
-                    format="mp4",
                 )
             ],
         )
@@ -156,10 +157,9 @@ class WeishiParser(BaseParser):
         return result
 
     async def _add_comments(
-        self, result: ParseResult, feed_id: str, headers: dict[str, str]
+        self, post: Post, feed_id: str, headers: dict[str, str]
     ) -> None:
-        limit = self.cfg.rules.max_comments or 0
-        if limit <= 0 or result.comment_count == 0:
+        if self.cfg.collection.max_comments <= 0 or post.comment_count == 0:
             return
 
         payload = await fetch_comment_json(
@@ -184,7 +184,7 @@ class WeishiParser(BaseParser):
 
         total = parse_comment_count(body.get("total_comment_num"))
         if total is not None:
-            result.comment_count = total
+            post.comment_count = total
         rows = body.get("comments")
         if not isinstance(rows, list):
             return
@@ -199,10 +199,10 @@ class WeishiParser(BaseParser):
             poster = poster if isinstance(poster, dict) else {}
             name = poster.get("nick")
             avatar = comment_media_url(poster.get("avatar"), self.AVATAR_HOSTS)
-            result.comments.append(
+            post.comments.append(
                 Comment(
                     author=name if isinstance(name, str) else "",
-                    text=text,
+                    contents=(TextContent(text),) if text else (),
                     timestamp=parse_comment_count(row.get("createtime")),
                     like_count=parse_comment_count(row.get("dingNum")),
                     reply_count=parse_comment_count(row.get("replyNum")),
@@ -213,5 +213,3 @@ class WeishiParser(BaseParser):
                     else None,
                 )
             )
-            if len(result.comments) >= limit:
-                break

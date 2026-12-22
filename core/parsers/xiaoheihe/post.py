@@ -3,33 +3,41 @@
 import html
 import json
 import re
-from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from bs4.element import Tag
+
+from ...downloaders import AiohttpDownloader
+from ...models import (
+    Content,
+    ImageContent,
+    LivePhotoContent,
+    MarkdownContent,
+    TextContent,
+)
+from ...utils.article import article_contents
+from ...utils.live_photo import live_photo
 from ...utils.url import is_trusted_https_url
 from .constants import POST_IMAGE_HOSTS
 
 
-@dataclass(slots=True)
-class BodySegment:
-    """A text or image block with an optional live clip."""
-
-    kind: str
-    value: str
-    clip_url: str = ""
-
-
-def parse_body_segments(
-    raw_text: object, *, use_original_image: bool = True
-) -> list[BodySegment]:
-    """Parse the post body into ordered text and image segments.
+def parse_body_contents(
+    raw_text: object,
+    url: str,
+    downloader: AiohttpDownloader,
+    *,
+    use_original_image: bool = True,
+) -> list[Content]:
+    """Extract a post's Markdown and media in source order.
 
     Args:
-        raw_text: Body blocks or their string representation.
+        raw_text: The platform's ordered blocks or a plain-text fallback.
+        url: Canonical post URL.
+        downloader: Downloader for the post's image CDN.
         use_original_image: Whether to remove image resizing parameters.
 
     Returns:
-        Text and image segments in the order they appear in the post.
+        The body components in their original order.
     """
     if isinstance(raw_text, str):
         try:
@@ -37,81 +45,67 @@ def parse_body_segments(
         except json.JSONDecodeError:
             blocks = None
         if not isinstance(blocks, list):
-            cleaned = clean_text(raw_text)
-            return [BodySegment("text", cleaned)] if cleaned else []
+            text = clean_text(raw_text)
+            return [TextContent(text)] if text else []
     elif isinstance(raw_text, list):
         blocks = raw_text
     else:
         return []
 
-    segments: list[BodySegment] = []
+    contents: list[Content] = []
     seen_images: set[str] = set()
 
-    def push_text(value: str) -> None:
-        value = value.strip()
-        if not value:
-            return
-        if segments and segments[-1].kind == "text":
-            segments[-1].value += "\n\n" + value
-        else:
-            segments.append(BodySegment("text", value))
+    def read_image(
+        source: str, clip_url: str = ""
+    ) -> ImageContent | LivePhotoContent | None:
+        image_url = _normalize_image_url(source.strip(), use_original_image)
+        if not image_url:
+            return None
+        key = _image_dedup_key(image_url)
+        if key in seen_images:
+            return None
+        seen_images.add(key)
+        preview = ImageContent(downloader.download(image_url, default_suffix=".jpg"))
+        if is_image_url(clip_url):
+            return live_photo(downloader, clip_url, preview)
+        return preview
 
-    def push_image(url: str, clip_url: str = "") -> None:
-        dedup_key = _image_dedup_key(url)
-        if url and dedup_key and dedup_key not in seen_images:
-            seen_images.add(dedup_key)
-            segments.append(BodySegment("image", url, clip_url))
+    def parse_image(node: Tag) -> ImageContent | LivePhotoContent | None:
+        if node.name == "img":
+            source = node.get("data-original") or node.get("src")
+            if isinstance(source, str):
+                return read_image(source)
+        return None
 
     for block in blocks:
         if not isinstance(block, dict):
             continue
-
-        block_type = str(block.get("type") or "")
-        if block_type == "img":
+        if block.get("type") == "img":
             clip_url = html.unescape(str(block.get("live_url") or "").strip())
-            push_image(
-                _normalize_image_url(
-                    str(block.get("url") or "").strip(), use_original_image
-                ),
-                clip_url if is_image_url(clip_url) else "",
-            )
+            if image := read_image(str(block.get("url") or ""), clip_url):
+                contents.append(image)
             continue
 
-        html_text = str(block.get("text") or "")
-        if html_text:
-            for kind, value in _parse_html_block_segments(
-                html_text, use_original_image
+        text = block.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if block.get("type") == "text":
+            if plain_text := clean_text(text):
+                contents.append(TextContent(plain_text))
+            continue
+
+        for item in article_contents(
+            text, url, (), downloader, markdown=True, parse_special=parse_image
+        ):
+            if (
+                isinstance(item, MarkdownContent)
+                and contents
+                and isinstance(previous := contents[-1], MarkdownContent)
             ):
-                if kind == "text":
-                    push_text(value)
-                else:
-                    push_image(value)
-
-    return segments
-
-
-def _parse_html_block_segments(
-    html_block: str, use_original_image: bool
-) -> list[tuple[str, str]]:
-    segments: list[tuple[str, str]] = []
-    for part in re.split(r"(<img\b[^>]*>)", html_block, flags=re.I):
-        if not part:
-            continue
-        if re.fullmatch(r"<img\b[^>]*>", part, flags=re.I):
-            matched = re.search(
-                r"data-original=\"([^\"]+)\"|src=\"([^\"]+)\"", part, re.I
-            )
-            if matched:
-                url = _normalize_image_url(
-                    matched.group(1) or matched.group(2) or "", use_original_image
-                )
-                if url:
-                    segments.append(("image", url))
-        else:
-            text = _html_block_to_text(part)
-            if text:
-                segments.append(("text", text))
-    return segments
+                previous.text += "\n\n" + item.text
+            else:
+                contents.append(item)
+    return contents
 
 
 def is_image_url(url: str) -> bool:
@@ -149,17 +143,6 @@ def _image_dedup_key(url: str) -> str:
     base = url.split("?", 1)[0]
     base = base.replace("imgheybox1.max-c.com", "imgheybox.max-c.com")
     return base
-
-
-def _html_block_to_text(html_block: str) -> str:
-    fragment = html.unescape(html_block)
-    fragment = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
-    fragment = re.sub(r"</p>\s*<p[^>]*>", "\n", fragment, flags=re.I)
-    fragment = re.sub(r"<img\b[^>]*>", "", fragment, flags=re.I)
-    fragment = re.sub(r"<[^>]+>", "", fragment)
-    lines = [clean_text(line) for line in fragment.splitlines()]
-    lines = [line for line in lines if line]
-    return "\n\n".join(lines).strip()
 
 
 def clean_text(text: str) -> str:

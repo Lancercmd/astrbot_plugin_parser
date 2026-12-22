@@ -9,13 +9,11 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     ParseException,
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
-    CodeBlockContent,
     ImageContent,
-    TableContent,
-    TextContent,
+    MarkdownContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import CSDNParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, body_text
 
 
 @pytest.mark.asyncio
@@ -32,11 +30,11 @@ async def test_keep_code_and_inline_image_order(make_parser, http, body_response
     result = await parser.parse(*parser.search_url(url))
 
     assert result.title == "Article"
-    assert result.text == "  code\n    indented\nAfter"
+    assert body_text(result) == "```\n  code\n    indented\n```\nAfter"
     assert [type(item) for item in result.contents] == [
-        CodeBlockContent,
+        MarkdownContent,
         ImageContent,
-        TextContent,
+        MarkdownContent,
     ]
     http.request.assert_not_called()
 
@@ -59,12 +57,12 @@ async def test_csdn_preserves_prism_code_language_and_layout(
     ]
     result = await parser.parse(*parser.search_url(CASES["csdn"]["code"].url))
 
-    before, code, after = result.contents
-    assert before.text == "Run sample()."
-    assert code == CodeBlockContent('if a < b:\n    print("&")\n\nsample()\n', "python")
-    assert after.text == "After"
-    assert result.text == f"{before.text}\n{code.text}\n{after.text}"
-    assert result.send_groups[0].contents[1:] == [before, code, after]
+    (body,) = result.contents
+    assert isinstance(body, MarkdownContent)
+    assert body.text == (
+        'Run `sample()`.\n\n```python\nif a < b:\n    print("&")\n\nsample()\n'
+        "```\n\nAfter"
+    )
 
 
 @pytest.mark.asyncio
@@ -81,17 +79,14 @@ async def test_preserve_table_columns_and_order(make_parser, http, body_response
     ]
     result = await parser.parse(*parser.search_url(CASES["csdn"]["code"].url))
 
-    before, table, code, after = result.contents
-    assert (before.text, after.text) == ("Before", "After")
-    assert code == CodeBlockContent("sample()")
-    assert table == TableContent(
-        ("Option", "Notes"), (("A | B", "x<y\nNext"), ("Default", ""))
+    (body,) = result.contents
+    assert isinstance(body, MarkdownContent)
+    assert body.text == (
+        "Before\n\n| Option | Notes |\n| --- | --- |\n"
+        r"| A \| B | **x**\<y Next |"
+        "\n| Default |  |\n\n"
+        "```\nsample()\n```\n\nAfter"
     )
-    assert (
-        result.text
-        == "Before\nOption │ Notes\nA | B │ x<y Next\nDefault │ \nsample()\nAfter"
-    )
-    assert result.send_groups[0].contents[1:] == [before, table, code, after]
 
 
 @pytest.mark.asyncio
@@ -138,11 +133,12 @@ async def test_csdn_search_returns_selectable_articles(
 
     assert parser.supports_search
     results = await parser.search("  Python asyncio  ", page=2, count=2)
-    assert [(item.item_id, item.url) for item in results] == [
+    assert [(item.source_id, item.url) for item in results] == [
         ("12345", first),
         ("23456", second),
+        ("34567", "https://blog.csdn.net/bob/article/details/34567"),
     ]
-    assert (results[0].title, results[0].subtitle, results[0].author) == (
+    assert (results[0].title, results[0].summary, results[0].author.name) == (
         "Python & asyncio",
         "Learn asyncio",
         "Ada",
@@ -156,7 +152,7 @@ async def test_csdn_search_returns_selectable_articles(
         "ps": ["2"],
     }
     selected = await parser.parse(*parser.search_url(results[0].url))
-    assert (selected.url, selected.title, selected.text) == (
+    assert (selected.url, selected.title, body_text(selected)) == (
         first,
         "Python & asyncio",
         "Article body",
@@ -184,7 +180,7 @@ async def test_csdn_reads_optional_public_comments(
     make_parser, http, body_response, downloader, status
 ):
     parser = make_parser(CSDNParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     url = "https://blog.csdn.net/ada/article/details/12345"
     avatar_url = "https://profile-avatar.csdnimg.cn/ada.jpg"
     http.get.side_effect = [
@@ -219,7 +215,7 @@ async def test_csdn_reads_optional_public_comments(
 
     result = await parser.parse(*parser.search_url(url))
 
-    assert result.text == "Body"
+    assert body_text(result) == "Body"
     http.request.assert_called_once_with(
         "POST",
         "https://blog.csdn.net/phoenix/web/v1/comment/list/12345",
@@ -229,7 +225,8 @@ async def test_csdn_reads_optional_public_comments(
     )
     if status == 200:
         assert result.comment_count == 12
-        (comment,) = result.comments
+        comment, second = result.comments
+        assert second.text == "Beyond the configured limit"
         assert (comment.author, comment.text, comment.like_count) == (
             "Ada",
             "Thanks & good luck!",
@@ -237,7 +234,6 @@ async def test_csdn_reads_optional_public_comments(
         )
         assert comment.avatar is downloader.download.return_value
         downloader.download.assert_called_once_with(avatar_url, default_suffix=".jpg")
-        assert "Ada（5 赞）：Thanks & good luck!" in result.comments_text
     else:
         assert result.comments == []
         assert result.comment_count is None

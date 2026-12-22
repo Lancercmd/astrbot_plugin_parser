@@ -21,8 +21,8 @@ from ..models import (
     Comment,
     ImageContent,
     MediaSource,
-    ParseResult,
-    SearchResult,
+    Post,
+    TextContent,
 )
 from ..utils.comments import comment_media_url, parse_comment_count
 from ..utils.cookie import CookieJar
@@ -121,13 +121,13 @@ class NGAParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Find matching titles in the first pages of a board.
 
         Args:
             keyword: Search phrase, optionally prefixed by a board as fid:<id>.
             page: One-based page of matching results.
-            count: Maximum number of results to return.
+            count: Number of matches to seek before stopping board requests.
 
         Returns:
             Matching thread links in board order.
@@ -151,7 +151,7 @@ class NGAParser(BaseParser):
             await self._fetch_page(board)
 
         keyword = keyword.casefold()
-        offset = (page - 1) * count
+        result_page = 1
         seen = set()
         results = []
         for board_page in range(1, self.SEARCH_BOARD_PAGES + 1):
@@ -175,22 +175,28 @@ class NGAParser(BaseParser):
                     continue
                 seen.add(tid)
                 results.append(
-                    SearchResult(
-                        platform=self.platform.name,
-                        item_id=tid,
+                    Post(
+                        platform=self.platform,
+                        contents=None,
+                        source_id=tid,
                         title=title,
                         url=self.nga_url(tid),
-                        author=unescape(str(row.get("author") or "")),
+                        author=Author(author)
+                        if (author := unescape(str(row.get("author") or "")))
+                        else None,
                     )
                 )
-                if len(results) == offset + count:
-                    return results[offset:]
-        return results[offset:]
+            if len(results) >= count:
+                if result_page == page:
+                    return results
+                result_page += 1
+                results.clear()
+        return results if result_page == page else []
 
     @handle("ngabbs.com", r"tid=(?P<tid>\d+)")
     @handle("nga.178.com", r"tid=(?P<tid>\d+)")
     @handle("bbs.nga.cn", r"tid=(?P<tid>\d+)")
-    async def _parse(self, searched: re.Match[str]) -> ParseResult:
+    async def _parse(self, searched: re.Match[str]) -> Post:
         tid = searched.group("tid")
         url = self.nga_url(tid)
         html = await self._fetch_page(URL(url))
@@ -206,6 +212,7 @@ class NGAParser(BaseParser):
 
         # 提取作者 - 先从 postauthor0 标签提取 uid，再从 JavaScript 中查找用户名
         author = None
+        uid = None
         author_tag = soup.find(id="postauthor0")
         if author_tag and isinstance(author_tag, Tag):
             # 从 href 属性中提取 uid: href="nuke.php?func=ucp&uid=24278093"
@@ -226,7 +233,17 @@ class NGAParser(BaseParser):
                     except (json.JSONDecodeError, KeyError):
                         # JSON 解析失败或数据结构不符合预期,保持 author 为 None
                         pass
-        author = Author(author) if author else None
+        author = (
+            Author(
+                author,
+                source_id=uid,
+                profile_url=f"{self.BASE_URL}/nuke.php?func=ucp&uid={uid}"
+                if uid
+                else None,
+            )
+            if author
+            else None
+        )
         # 提取时间 - 从第一个帖子的 postdate0
         timestamp = None
         time_tag = soup.find(id="postdate0")
@@ -239,7 +256,7 @@ class NGAParser(BaseParser):
         contents = []
         if content_tag and isinstance(content_tag, Tag):
             text = content_tag.get_text("\n", strip=True)
-            # 清理 BBCode 标签并限制长度
+            # Collect images before cleaning the BBCode.
             img_urls: list[str] = re.findall(r"\[img\](.*?)\[/img\]", text)
             normalized_urls = []
             for u in img_urls:
@@ -257,19 +274,22 @@ class NGAParser(BaseParser):
             )
             text = self.clean_nga_text(text)
 
+        if text:
+            contents.insert(0, TextContent(text))
+
         comments = []
         comment_count = None
-        limit = self.cfg.rules.max_comments or 0
-        if limit > 0:
+        if self.cfg.collection.max_comments > 0:
             page = URL(searched.string).query.get("page", "1")
             if not re.fullmatch(r"[1-9][0-9]*", page):
                 page = "1"
             comments, comment_count = await self._comments(
-                URL(url).update_query(page=page, __output=8), limit
+                URL(url).update_query(page=page, __output=8)
             )
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=tid,
             title=title,
-            text=text,
             url=url,
             author=author,
             contents=contents,
@@ -278,7 +298,7 @@ class NGAParser(BaseParser):
             comment_count=comment_count,
         )
 
-    async def _comments(self, url: URL, limit: int) -> tuple[list[Comment], int | None]:
+    async def _comments(self, url: URL) -> tuple[list[Comment], int | None]:
         try:
             data = await self._fetch_data(url)
         except ParseException:
@@ -299,15 +319,11 @@ class NGAParser(BaseParser):
             for child in self._rows(row.get("comment")):
                 if reply := self._comment(child, users, avatars):
                     replies.append(reply)
-                    if len(replies) == limit:
-                        break
             if str(row.get("lou")) == "0":
                 comments.extend(replies)
             elif comment := self._comment(row, users, avatars, replies=tuple(replies)):
                 comments.append(comment)
-            if len(comments) >= limit:
-                break
-        return comments[:limit], count
+        return comments, count
 
     def _comment(
         self,
@@ -345,11 +361,13 @@ class NGAParser(BaseParser):
             author=unescape(
                 str(name or (f"UID {uid}" if uid.isdecimal() else "匿名用户"))
             ),
-            text=text,
+            contents=(
+                *((TextContent(text),) if text else ()),
+                *(ImageContent(source) for source in pictures),
+            ),
             timestamp=parse_comment_count(row.get("postdatetimestamp")),
             like_count=parse_comment_count(row.get("score")),
             avatar=avatar,
-            pictures=tuple(pictures),
             replies=replies,
         )
 
@@ -371,7 +389,7 @@ class NGAParser(BaseParser):
         return await self.avatar_downloader.download(url, default_suffix=".jpg")
 
     @staticmethod
-    def clean_nga_text(text: str, max_length: int = 500) -> str:
+    def clean_nga_text(text: str) -> str:
         rules: list[tuple[str, str, int]] = [
             # 移除图片标签（完整和不完整的）
             (r"\[img\][^\[\]]*\[/img\]", "", 0),
@@ -397,10 +415,4 @@ class NGAParser(BaseParser):
             pattern, replacement, flags = rule[0], rule[1], rule[2]
             text = re.sub(pattern, replacement, text, flags=flags)
 
-        text = text.strip()
-
-        # 限制文本长度
-        if len(text) > max_length:
-            text = text[:max_length] + "..."
-
-        return text
+        return text.strip()

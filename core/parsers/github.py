@@ -9,7 +9,8 @@ from bs4 import BeautifulSoup
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
 from ..exception import ContentUnavailableError, ParseException
-from ..models import ImageContent, ParseResult, Platform, SearchResult, SendGroup
+from ..models import Author, ImageContent, Platform, Post
+from ..utils.counts import parse_count
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import fetch_public_page
 from .base import BaseParser, handle
@@ -31,13 +32,13 @@ class GitHubParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search public repositories using GitHub's anonymous REST API.
 
         Args:
             keyword: Search terms and optional GitHub repository qualifiers.
             page: One-based result page.
-            count: Maximum number of results to return, capped at 100.
+            count: Requested page size, capped at 100.
 
         Returns:
             Repository results in GitHub's best-match order.
@@ -76,7 +77,7 @@ class GitHubParser(BaseParser):
             raise ParseException("GitHub 仓库搜索返回了无效结果")
 
         results = []
-        for row in rows[:count]:
+        for row in rows:
             if not isinstance(row, dict):
                 continue
             repo_id, url = row.get("id"), row.get("html_url")
@@ -86,19 +87,21 @@ class GitHubParser(BaseParser):
                 continue
             description = row.get("description")
             results.append(
-                SearchResult(
-                    platform=self.platform.name,
-                    item_id=str(repo_id),
+                Post(
+                    platform=self.platform,
+                    contents=None,
+                    source_id=str(repo_id),
                     title=f"{repo_match['owner']}/{repo_match['repo']}",
                     url=url,
-                    subtitle=description if isinstance(description, str) else "",
-                    author=repo_match["owner"],
+                    summary=description if isinstance(description, str) else "",
+                    favorite_count=parse_count(row.get("stargazers_count")),
+                    author=Author(author) if (author := repo_match["owner"]) else None,
                 )
             )
         return results
 
     @handle("github.com/", REPOSITORY_PATTERN)
-    async def _parse_repository(self, searched: Match[str]) -> ParseResult:
+    async def _parse_repository(self, searched: Match[str]) -> Post:
         owner, repo = searched.group("owner", "repo")
         if owner.casefold() in {
             "orgs",
@@ -126,10 +129,10 @@ class GitHubParser(BaseParser):
                 preview = ImageContent(
                     self.downloader.download(image_url, default_suffix=".jpg")
                 )
-                return self.result(
+                return Post(
+                    platform=self.platform,
                     url=final_url,
                     title=f"{repo_match['owner']}/{repo_match['repo']}",
                     contents=[preview],
-                    send_groups=[SendGroup(contents=[preview], render_card=False)],
                 )
         raise ContentUnavailableError("GitHub 未返回仓库预览卡片")

@@ -16,10 +16,11 @@ from aiohttp import ClientSession
 from astrbot.api import logger
 
 from ...exception import ParseException
-from ...models import SearchResult
-from ...utils.comments import fetch_comment_json
+from ...models import Author, ImageContent, MediaSource, Platform, Post
+from ...utils.comments import fetch_comment_json, parse_comment_count
 from ...utils.cookie import CookieJar
 from .abogus import ABogus
+from .video import author_identity, work_counts, work_tags
 
 
 class DouyinSearchClient:
@@ -91,9 +92,14 @@ class DouyinSearchClient:
         session_provider: Callable[[], ClientSession],
         cookiejar: CookieJar,
         retry_times: int,
+        *,
+        platform: Platform,
+        cover_source: Callable[[str], MediaSource],
     ) -> None:
         self._session_provider = session_provider
         self.cookiejar = cookiejar
+        self.platform = platform
+        self._cover_source = cover_source
         self.retry_times = max(1, retry_times)
         self._abogus = ABogus(self.USER_AGENT)
         self._cached_ms_token: str = ""
@@ -107,17 +113,19 @@ class DouyinSearchClient:
 
     async def search_videos(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search Douyin videos and normalize the result items.
 
         Args:
             keyword: Text to search for.
             page: One-based result page.
-            count: Maximum number of results to return.
+            count: Requested page size, capped at the supported size.
 
         Returns:
             Normalized Douyin video search results.
         """
+        if count < 1:
+            return []
         cookie = self.cookiejar.get_cookie_header_for_url(self.SEARCH_API)
         if not cookie:
             logger.warning("Douyin search requires a configured Douyin cookie")
@@ -141,7 +149,7 @@ class DouyinSearchClient:
         if uifid:
             headers["uifid"] = uifid
 
-        page_size = max(1, min(count, self.MAX_PAGE_SIZE))
+        page_size = min(count, self.MAX_PAGE_SIZE)
         params: dict[str, str | int] = {
             "device_platform": "webapp",
             "aid": "6383",
@@ -218,7 +226,7 @@ class DouyinSearchClient:
                         self._remember_search_id(keyword, impr_id)
                     return [
                         result
-                        for row in rows[:count]
+                        for row in rows
                         if isinstance(row, dict)
                         and (result := self._normalize_search_row(row)) is not None
                     ]
@@ -386,8 +394,7 @@ class DouyinSearchClient:
                 return value.removeprefix("verify_")
         return ""
 
-    @classmethod
-    def _normalize_search_row(cls, row: dict[str, Any]) -> SearchResult | None:
+    def _normalize_search_row(self, row: dict[str, Any]) -> Post | None:
         aweme = row.get("aweme_info")
         if not isinstance(aweme, dict):
             return None
@@ -398,15 +405,12 @@ class DouyinSearchClient:
 
         author_data = aweme.get("author") or {}
         video_data = aweme.get("video") or {}
-        stats = aweme.get("statistics") or {}
+        stats = aweme.get("statistics")
         author = str(author_data.get("nickname") or "").strip()
-        duration = cls._format_duration(video_data.get("duration"))
-        play_count = cls._safe_int(stats.get("play_count") or stats.get("digg_count"))
-        subtitle = " · ".join(
-            value
-            for value in (author, duration, cls._format_count(play_count))
-            if value
+        author_id, profile_url = author_identity(
+            author_data.get("uid"), author_data.get("sec_uid")
         )
+        duration_ms = parse_comment_count(video_data.get("duration"))
 
         cover = ""
         for key in ("cover", "origin_cover", "dynamic_cover"):
@@ -429,40 +433,17 @@ class DouyinSearchClient:
         if cover.startswith("//"):
             cover = "https:" + cover
 
-        return SearchResult(
-            platform="douyin",
-            item_id=video_id,
+        return Post(
+            platform=self.platform,
+            contents=None,
+            source_id=video_id,
             title=str(aweme.get("desc") or "").strip(),
             url=f"https://www.douyin.com/video/{video_id}",
-            subtitle=subtitle,
-            thumbnail=cover,
-            author=author,
-            duration=duration,
-            play_count=play_count,
+            cover=ImageContent(self._cover_source(cover)) if cover else None,
+            author=Author(author, source_id=author_id, profile_url=profile_url)
+            if author
+            else None,
+            duration=duration_ms // 1000 if duration_ms is not None else None,
+            tags=work_tags(aweme.get("text_extra")),
+            **work_counts(stats),
         )
-
-    @staticmethod
-    def _safe_int(value: Any) -> int:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return 0
-
-    @classmethod
-    def _format_duration(cls, value: Any) -> str:
-        seconds = max(0, cls._safe_int(value) // 1000)
-        minutes, remainder = divmod(seconds, 60)
-        hours, minutes = divmod(minutes, 60)
-        if hours:
-            return f"{hours}:{minutes:02d}:{remainder:02d}"
-        return f"{minutes}:{remainder:02d}"
-
-    @staticmethod
-    def _format_count(count: int) -> str:
-        if count <= 0:
-            return ""
-        if count >= 10000:
-            return f"{count / 10000:.1f}万播放"
-        if count >= 1000:
-            return f"{count / 1000:.1f}k播放"
-        return f"{count}播放"

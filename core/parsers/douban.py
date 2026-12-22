@@ -21,15 +21,21 @@ from ..exception import (
 from ..models import (
     Author,
     Comment,
+    Content,
+    GalleryContent,
     ImageContent,
-    ParseResult,
     Platform,
-    SearchResult,
-    SendGroup,
+    Post,
     TextContent,
 )
 from ..utils.article import article_contents
-from ..utils.comments import comment_media_url, fetch_comment_json, parse_comment_count
+from ..utils.comments import (
+    comment_media_url,
+    fetch_comment_json,
+    parse_comment_count,
+    parse_comment_id,
+)
+from ..utils.counts import parse_rating_value
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import MOBILE_PAGE_HEADERS, fetch_public_page, read_page_body
 from .base import BaseParser, handle
@@ -51,13 +57,13 @@ class DoubanParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search anonymous movie and book suggestions.
 
         Args:
             keyword: Subject title to search for.
-            page: One-based page within the finite suggestion list.
-            count: Maximum number of results to return.
+            page: Only the first page is available from the suggestion endpoints.
+            count: Requested batch size. The endpoints return fixed lists.
 
         Returns:
             Deduplicated movie and book suggestions in alternating order.
@@ -68,10 +74,10 @@ class DoubanParser(BaseParser):
             TimeoutError: Both endpoints fail and the first failure is a timeout.
         """
         keyword = keyword.strip()
-        if not keyword or count < 1:
+        if not keyword or page != 1 or count < 1:
             return []
 
-        batches: list[list[SearchResult]] = []
+        batches: list[list[Post]] = []
         failures: list[Exception] = []
         for kind, label, cover_key, author_key in (
             ("movie", "电影", "img", "sub_title"),
@@ -99,11 +105,13 @@ class DoubanParser(BaseParser):
                 batches.append([])
                 continue
 
-            results: dict[str, SearchResult] = {}
+            results: dict[str, Post] = {}
             for row in rows:
                 match row:
                     case {"id": str(subject_id), "title": str(title)} if (
-                        fullmatch(r"[1-9][0-9]{0,18}", subject_id) and title.strip()
+                        subject_id not in results
+                        and fullmatch(r"[1-9][0-9]{0,18}", subject_id)
+                        and title.strip()
                     ):
                         pass
                     case _:
@@ -114,53 +122,36 @@ class DoubanParser(BaseParser):
                 )
                 author = row.get(author_key)
                 cover = row.get(cover_key)
-                results.setdefault(
-                    subject_id,
-                    SearchResult(
-                        platform=self.platform.name,
-                        item_id=f"{kind}:{subject_id}",
-                        title=title.strip(),
-                        url=f"https://{host}/subject/{subject_id}/",
-                        subtitle=subtitle,
-                        author=author if isinstance(author, str) else "",
-                        thumbnail=cover
-                        if isinstance(cover, str)
-                        and is_trusted_https_url(cover, self.IMAGE_DOMAINS)
-                        else "",
-                        thumbnail_via_server=True,
-                    ),
+                url = f"https://{host}/subject/{subject_id}/"
+                results[subject_id] = Post(
+                    platform=self.platform,
+                    contents=None,
+                    source_id=f"{kind}:{subject_id}",
+                    title=title.strip(),
+                    url=url,
+                    summary=subtitle,
+                    author=Author(author.strip())
+                    if isinstance(author, str) and author.strip()
+                    else None,
+                    cover=ImageContent(
+                        self.downloader.download(
+                            cover, default_suffix=".jpg", headers={"Referer": url}
+                        )
+                    )
+                    if isinstance(cover, str)
+                    and is_trusted_https_url(cover, self.IMAGE_DOMAINS)
+                    else None,
                 )
             batches.append(list(results.values()))
 
         if len(failures) == len(batches):
             raise failures[0]
-        combined = [
+        return [
             result
             for pair in zip_longest(*batches)
             for result in pair
             if result is not None
         ]
-        start = (max(1, page) - 1) * count
-        return combined[start : start + count]
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Create a deferred cover download with Douban's subject referer.
-
-        Args:
-            result: Search candidate whose cover should be loaded.
-
-        Returns:
-            The cover image, or None when its URL is outside Douban's image hosts.
-        """
-        if not is_trusted_https_url(result.thumbnail, self.IMAGE_DOMAINS):
-            return None
-        return ImageContent(
-            self.downloader.download(
-                result.thumbnail,
-                default_suffix=".jpg",
-                headers={"Referer": result.url},
-            )
-        )
 
     @handle(
         "douban.com/",
@@ -168,7 +159,7 @@ class DoubanParser(BaseParser):
         r"m\.douban\.com/(?P<mobile>movie|book)/)subject/([1-9]\d{0,18})/?"
         r"(?=$|[\s?#<>\])，。！？])",
     )
-    async def _parse_subject(self, searched: Match[str]) -> ParseResult:
+    async def _parse_subject(self, searched: Match[str]) -> Post:
         """Fetch a public movie or book subject and read its visible fields.
 
         Args:
@@ -234,44 +225,62 @@ class DoubanParser(BaseParser):
                 " ".join(node.get_text(" ", strip=True).split())
                 for node in mobile_info.select(".sub-original-title, .sub-meta")
             )
+        rating_metrics: dict[str, float | int] = {}
         if rating:
             score = rating.get("content") or rating.get_text(strip=True)
             if isinstance(score, str) and score not in {"", "0", "0.0"}:
                 details.append(f"豆瓣评分 {score}")
+                if (value := parse_rating_value(score)) is not None:
+                    rating_metrics["value"] = value
+        if maximum := page.select_one('[itemprop="bestRating"]'):
+            if (
+                scale := parse_rating_value(
+                    maximum.get("content") or maximum.get_text(strip=True)
+                )
+            ) is not None and scale > 0:
+                rating_metrics["scale"] = scale
+        if votes := page.select_one('[itemprop="ratingCount"], [property="v:votes"]'):
+            if (
+                count := parse_comment_count(
+                    votes.get("content") or votes.get_text(strip=True)
+                )
+            ) is not None:
+                rating_metrics["vote_count"] = count
         if synopsis:
             details.extend(("", synopsis.get_text("\n", strip=True)))
         elif (
             meta := page.select_one('meta[property="og:description"]')
         ) and isinstance(value := meta.get("content"), str):
             details.append(value)
-        result = self.result(
+        contents: list[Content] = []
+        if description := "\n".join(details):
+            contents.append(TextContent(description))
+        cover_image = None
+        if is_trusted_https_url(image, self.IMAGE_DOMAINS):
+            cover_image = ImageContent(
+                self.downloader.download(
+                    image, default_suffix=".jpg", headers={"Referer": url}
+                )
+            )
+            contents.append(cover_image)
+        return Post(
+            platform=self.platform,
             url=url,
             title=title.get_text(" ", strip=True),
             author=Author(author.get_text(strip=True)) if author else None,
-            text="\n".join(details),
-            contents=[
-                ImageContent(
-                    self.downloader.download(
-                        image, default_suffix=".jpg", headers={"Referer": url}
-                    )
-                )
-            ]
-            if is_trusted_https_url(image, self.IMAGE_DOMAINS)
-            else [],
+            cover=cover_image,
+            contents=contents,
+            extra={"platform_metrics": {"rating": rating_metrics}}
+            if rating_metrics
+            else {},
         )
-        if result.contents and not self.cfg.send.render_card:
-            summary = "\n".join(part for part in (result.header, result.text) if part)
-            result.send_groups = [
-                SendGroup(contents=[TextContent(summary), *result.contents])
-            ]
-        return result
 
     @handle(
         "douban.com/group/topic/",
         rf"(?<![\w.@/-])https?://(?:(?:www|m)\.)?douban\.com{TOPIC_PATH}"
         r"(?=$|[\s?#<>\])，。！？])",
     )
-    async def _parse_topic(self, searched: Match[str]) -> ParseResult:
+    async def _parse_topic(self, searched: Match[str]) -> Post:
         """Read the opening post and preserve the order of text and images."""
         topic_id = searched["id"]
         url = f"https://www.douban.com/group/topic/{topic_id}/"
@@ -310,17 +319,21 @@ class DoubanParser(BaseParser):
             url,
             self.IMAGE_DOMAINS,
             self.downloader,
+            markdown=True,
         )
         photos = topic.get("photos")
         if topic.get("image_layout") == "horizontal" and isinstance(photos, list):
-            seen = {item.url for item in contents if isinstance(item, ImageContent)}
+            images: list[ImageContent] = []
+            seen = {
+                item.source.url for item in contents if isinstance(item, ImageContent)
+            }
             for photo in photos:
                 match photo:
                     case {"image": {"large": {"url": str(image)}}} if (
                         image not in seen
                         and is_trusted_https_url(image, self.IMAGE_DOMAINS)
                     ):
-                        contents.append(
+                        images.append(
                             ImageContent(
                                 self.downloader.download(
                                     image, default_suffix=".jpg", headers=headers
@@ -328,6 +341,8 @@ class DoubanParser(BaseParser):
                             )
                         )
                         seen.add(image)
+            if images:
+                contents.append(GalleryContent(tuple(images)))
 
         author = None
         match topic.get("author"):
@@ -353,7 +368,7 @@ class DoubanParser(BaseParser):
 
         comments = []
         total = parse_comment_count(topic.get("comments_count"))
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         if limit > 0:
             response = await fetch_comment_json(
                 self.session,
@@ -413,9 +428,12 @@ class DoubanParser(BaseParser):
                     ref_author = ref.get("author") if isinstance(ref, dict) else None
                     comments.append(
                         Comment(
+                            source_id=parse_comment_id(row.get("id")),
                             author=str(user.get("name") or ""),
-                            text=text.strip(),
-                            pictures=tuple(pictures),
+                            contents=(
+                                *((TextContent(text.strip()),) if text.strip() else ()),
+                                *(ImageContent(source) for source in pictures),
+                            ),
                             avatar=self.downloader.download(
                                 avatar_url, default_suffix=".jpg", headers=headers
                             )
@@ -424,29 +442,21 @@ class DoubanParser(BaseParser):
                             timestamp=created_at,
                             like_count=parse_comment_count(row.get("vote_count")),
                             location=str(row.get("ip_location") or ""),
-                            reply_to=str(ref_author.get("name") or "")
+                            reply_id=parse_comment_id(ref.get("id"))
+                            if isinstance(ref, dict)
+                            else None,
+                            reply_name=str(ref_author.get("name") or "")
                             if isinstance(ref_author, dict)
                             else "",
                         )
                     )
-                    if len(comments) >= limit:
-                        break
-                if len(comments) >= limit:
-                    break
-        result = self.result(
+        return Post(
+            platform=self.platform,
             url=url,
             title=title,
             author=author,
             timestamp=timestamp,
-            text="\n".join(
-                item.text for item in contents if isinstance(item, TextContent)
-            ),
             contents=contents,
             comments=comments,
             comment_count=total,
         )
-        if not self.cfg.send.render_card:
-            result.send_groups = [
-                SendGroup(contents=[TextContent(result.header or title), *contents])
-            ]
-        return result

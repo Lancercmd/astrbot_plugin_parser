@@ -16,11 +16,12 @@ from ..exception import ContentUnavailableError
 from ..models import (
     Author,
     Comment,
+    Content,
+    GalleryContent,
     ImageContent,
     MediaSource,
-    ParseResult,
     Platform,
-    SearchResult,
+    Post,
     TextContent,
     VideoContent,
 )
@@ -31,6 +32,7 @@ from ..utils.comments import (
     fetch_comment_json,
     parse_comment_count,
 )
+from ..utils.counts import parse_count
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import MOBILE_PAGE_HEADERS, read_page_body
 from .base import BaseParser, handle
@@ -79,13 +81,13 @@ class MiyousheParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search public posts across Miyoushe game sections.
 
         Args:
             keyword: Text to search for.
             page: One-based result page.
-            count: Maximum number of results to return.
+            count: Requested page size, capped at 50.
 
         Returns:
             Search results with URLs handled by the post parser.
@@ -122,7 +124,7 @@ class MiyousheParser(BaseParser):
             case _:
                 raise ContentUnavailableError("米游社搜索暂不可用")
 
-        results: dict[str, SearchResult] = {}
+        results: dict[str, Post] = {}
         for row in rows:
             match row:
                 case {
@@ -159,35 +161,23 @@ class MiyousheParser(BaseParser):
                 if isinstance(nickname := user.get("nickname"), str):
                     author = nickname.strip()
 
-            results[post_id] = SearchResult(
-                platform=self.platform.name,
-                item_id=post_id,
+            url = f"https://www.miyoushe.com/{slug}/article/{post_id}"
+            results[post_id] = Post(
+                platform=self.platform,
+                contents=None,
+                source_id=post_id,
                 title=title,
-                url=f"https://www.miyoushe.com/{slug}/article/{post_id}",
-                author=author,
-                thumbnail=thumbnail,
-                thumbnail_via_server=bool(thumbnail),
+                url=url,
+                author=Author(author) if author else None,
+                cover=ImageContent(
+                    self.downloader.download(
+                        thumbnail, default_suffix=".jpg", headers={"Referer": url}
+                    )
+                )
+                if thumbnail
+                else None,
             )
-            if len(results) >= count:
-                break
         return list(results.values())
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Build a deferred download for a trusted Miyoushe search cover.
-
-        Args:
-            result: Search result whose cover should be loaded.
-
-        Returns:
-            The deferred cover image when available.
-        """
-        if not is_trusted_https_url(result.thumbnail, self.MEDIA_DOMAINS):
-            return None
-        return ImageContent(
-            self.downloader.download(
-                result.thumbnail, default_suffix=".jpg", headers={"Referer": result.url}
-            )
-        )
 
     @handle(
         "miyoushe.com/",
@@ -196,7 +186,7 @@ class MiyousheParser(BaseParser):
         r"article/(?P<id>[1-9][0-9]{0,19})/?"
         r"(?=$|[\s?#<>\])，。！？])",
     )
-    async def _parse_post(self, searched: Match[str]) -> ParseResult:
+    async def _parse_post(self, searched: Match[str]) -> Post:
         """Fetch the public post and build deferred image and video sources.
 
         Args:
@@ -232,25 +222,29 @@ class MiyousheParser(BaseParser):
                 raise ContentUnavailableError("米游社帖子不存在或暂不可访问")
 
         body = post.get("content") or ""
+        is_gallery = False
         # Gallery posts use a JSON description, while articles use HTML.
         if body.lstrip().startswith("{"):
             with suppress(ValueError, RecursionError):
                 if isinstance(parsed_body := json.loads(body), dict):
+                    is_gallery = True
                     body = parsed_body.get("describe") or ""
+        contents: list[Content]
         if body.lstrip().startswith("<"):
             article = BeautifulSoup(body, "html.parser")
             for overlay in article.select(".ql-image > .ql-image-mask"):
                 overlay.decompose()
             contents = article_contents(
-                article, url, self.MEDIA_DOMAINS, self.downloader
+                article, url, self.MEDIA_DOMAINS, self.downloader, markdown=True
             )
         else:
             contents = [TextContent(body.strip())] if body.strip() else []
-        seen = {item.url for item in contents if isinstance(item, ImageContent)}
+        seen = {item.source.url for item in contents if isinstance(item, ImageContent)}
         images = post.get("images") or [post.get("cover") or ""]
+        pictures: list[ImageContent] = []
         for image in images:
             if image not in seen and is_trusted_https_url(image, self.MEDIA_DOMAINS):
-                contents.append(
+                pictures.append(
                     ImageContent(
                         self.downloader.download(
                             image, default_suffix=".jpg", headers=headers
@@ -258,6 +252,10 @@ class MiyousheParser(BaseParser):
                     )
                 )
                 seen.add(image)
+        if is_gallery and pictures:
+            contents.append(GalleryContent(tuple(pictures)))
+        else:
+            contents.extend(pictures)
 
         title = post.get("subject") or ""
         for video in detail.get("vod_list") or []:
@@ -287,7 +285,6 @@ class MiyousheParser(BaseParser):
                     else None,
                     title=title,
                     duration=(video.get("duration") or 0) / 1000,
-                    format="mp4",
                 )
             )
 
@@ -305,12 +302,10 @@ class MiyousheParser(BaseParser):
             )
         comments = []
         stat = detail.get("stat")
-        total = (
-            parse_comment_count(stat.get("reply_num"))
-            if isinstance(stat, dict)
-            else None
-        )
-        limit = self.cfg.rules.max_comments or 0
+        if not isinstance(stat, dict):
+            stat = {}
+        total = parse_comment_count(stat.get("reply_num"))
+        limit = self.cfg.collection.max_comments
         if limit > 0:
             response = await fetch_comment_json(
                 self.session,
@@ -327,7 +322,7 @@ class MiyousheParser(BaseParser):
                     sticker_sources: dict[str, MediaSource] = {}
                     comments = [
                         comment
-                        for row in rows[:limit]
+                        for row in rows
                         if (
                             comment := await self._read_comment(
                                 row, headers, sticker_sources, include_replies=True
@@ -335,17 +330,19 @@ class MiyousheParser(BaseParser):
                         )
                         is not None
                     ]
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=post_id,
             title=title,
-            text="\n".join(
-                item.text for item in contents if isinstance(item, TextContent)
-            ),
             url=url,
             author=author,
             timestamp=post.get("created_at") or None,
             contents=contents,
             comments=comments,
             comment_count=total,
+            like_count=parse_count(stat.get("like_num")),
+            favorite_count=parse_count(stat.get("bookmark_num")),
+            share_count=parse_count(stat.get("forward_num")),
         )
 
     async def _read_comment(
@@ -395,7 +392,7 @@ class MiyousheParser(BaseParser):
         parsed_replies = (
             [
                 result
-                for child in replies[:5]
+                for child in replies
                 if (result := await self._read_comment(child, headers, sticker_sources))
                 is not None
             ]
@@ -409,9 +406,10 @@ class MiyousheParser(BaseParser):
             )
             if avatar
             else None,
-            text=text,
-            body=body,
-            pictures=tuple(pictures),
+            contents=(
+                *(body or ((TextContent(text),) if text else ())),
+                *(ImageContent(source) for source in pictures),
+            ),
             timestamp=parse_comment_count(reply.get("created_at")),
             like_count=parse_comment_count(stat.get("like_num")),
             reply_count=parse_comment_count(stat.get("sub_num")),
@@ -457,7 +455,7 @@ class MiyousheParser(BaseParser):
         r"(?<![\w.@/-])https?://act\.miyoushe\.com/ys/ugc_community/mx"
         r"(?=[/?#])[^\s<>\"')\]，。！？]+",
     )
-    async def _parse_level(self, searched: Match[str]) -> ParseResult:
+    async def _parse_level(self, searched: Match[str]) -> Post:
         link = urlsplit(searched[0])
         params = parse_qs(link.query) | parse_qs(link.fragment.partition("?")[2])
         level_id = params.get("id", [""])[0]
@@ -558,17 +556,17 @@ class MiyousheParser(BaseParser):
                         else None,
                     )
                 )
-        result = self.result(
+        descriptions = dict.fromkeys(
+            value
+            for key in ("level_intro", "desc")
+            if isinstance((value := level.get(key)), str) and value.strip()
+        )
+        if descriptions:
+            contents.insert(0, TextContent("\n".join(descriptions)))
+        return Post(
+            platform=self.platform,
             title=level.get("level_name") or "",
-            text="\n".join(
-                dict.fromkeys(
-                    value
-                    for key in ("level_intro", "desc")
-                    if isinstance(value := level.get(key), str) and value.strip()
-                )
-            ),
             url=url,
             author=author,
             contents=contents,
         )
-        return self._with_chat_text(result)

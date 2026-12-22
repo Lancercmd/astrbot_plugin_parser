@@ -10,12 +10,17 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     ContentUnavailableError,
     ParseException,
 )
-from data.plugins.astrbot_plugin_parser.core.models import SearchResult
+from data.plugins.astrbot_plugin_parser.core.models import (
+    Author,
+    MarkdownContent,
+    Platform,
+    Post,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers import GiteeParser
 
 
 @pytest.mark.asyncio
-async def test_gitee_ignores_issue_from_another_repository(
+async def test_gitee_preserves_markdown_for_issue_in_the_requested_repository(
     make_parser, http, body_response
 ):
     parser = make_parser(GiteeParser)
@@ -27,19 +32,33 @@ async def test_gitee_ignores_issue_from_another_repository(
         "public": True,
         "private": False,
         "html_url": f"{url}.git",
+        "stargazers_count": 12,
+        "forks_count": 3,
     }
     issue = {
         "number": "IAB123",
         "repository": {"id": 99},
         "html_url": issue_url,
         "title": "Issue",
+        "body": "> Steps\n\n- Open the project",
     }
     http.get.side_effect = [
         body_response(json.dumps(repo)),
         body_response(json.dumps(issue)),
+        body_response(json.dumps(repo)),
+        body_response(json.dumps({**issue, "repository": {"id": 42}})),
+        body_response(json.dumps(repo)),
     ]
     with pytest.raises(ContentUnavailableError):
         await parser.parse(*parser.search_url(issue_url))
+
+    result = await parser.parse(*parser.search_url(issue_url))
+    assert result.favorite_count is None
+    (body,) = result.contents
+    assert isinstance(body, MarkdownContent) and body.text == issue["body"]
+    project = await parser.parse(*parser.search_url(url))
+    assert project.favorite_count == 12
+    assert project.extra["info"] == "Fork 3"
 
 
 @pytest.mark.asyncio
@@ -58,6 +77,7 @@ async def test_gitee_search_maps_widget_hits_and_uses_offset(
                             "id": [3116848],
                             "url": [url],
                             "description": ["RuoYi"],
+                            "count.star": [42],
                         }
                     },
                     {"fields": {"id": [42], "url": [f"{url}/issues/IABC"]}},
@@ -68,13 +88,15 @@ async def test_gitee_search_maps_widget_hits_and_uses_offset(
 
     assert parser.supports_search
     assert await parser.search("  RuoYi  ", page=3, count=2) == [
-        SearchResult(
-            platform="gitee",
-            item_id="3116848",
+        Post(
+            Platform("gitee", "Gitee"),
+            contents=None,
+            source_id="3116848",
             title="y_project/RuoYi",
             url=url,
-            subtitle="RuoYi",
-            author="y_project",
+            summary="RuoYi",
+            author=Author("y_project"),
+            favorite_count=42,
         )
     ]
     assert http.get.call_args.args == (

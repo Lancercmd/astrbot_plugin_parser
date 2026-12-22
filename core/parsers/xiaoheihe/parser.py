@@ -25,17 +25,18 @@ from ...models import (
     Comment,
     Content,
     ImageContent,
+    LivePhotoContent,
     MediaSource,
     Platform,
-    SendGroup,
+    Post,
     TextContent,
     VideoContent,
 )
 from ...utils.comments import comment_media_url, parse_comment_count
-from ...utils.live_photo import live_photo
+from ...utils.counts import parse_rating_value
 from ...utils.url import is_trusted_https_url
 from ..base import BaseParser, handle
-from . import game, post
+from . import game, post, stickers
 from .constants import API_BASE_URL, POST_IMAGE_HOSTS, V4_DATA, V4_EP
 from .guest_signature import guest_query
 from .login import XiaoheiheLogin
@@ -73,6 +74,7 @@ class XiaoheiheParser(BaseParser):
             trusted_hosts=POST_IMAGE_HOSTS,
         )
         self._resources.push_async_callback(self.post_images.close)
+        self._comment_sticker_sources: dict[str, MediaSource] = {}
         self.ytdlp = YtDlpDownloader(
             config, headers=self.headers, proxy=self.proxy or None
         )
@@ -150,72 +152,36 @@ class XiaoheiheParser(BaseParser):
         final_url = f"{self.BASE_URL}/app/bbs/link/{link_id}"
         author = self._build_author(link)
 
-        segments = post.parse_body_segments(
+        body_contents = post.parse_body_contents(
             link.get("text"),
+            final_url,
+            self.post_images,
             use_original_image=getattr(self.mycfg, "use_original_image", None)
             is not False,
         )
-        body_text = "\n\n".join(
-            segment.value for segment in segments if segment.kind == "text"
-        ).strip()
-        image_urls = [segment.value for segment in segments if segment.kind == "image"]
-        video_content = self._build_video_content(link)
-        show_body_text = bool(getattr(self.mycfg, "show_body_text", False))
-        video_send_mode = self._video_send_mode()
-
-        # 构建发送内容
-        # 注意：旧配置缺少这些字段时，ConfigNode 会返回 None 而非触发 getattr 默认值，
-        # 因此仅将显式的 False 视为关闭，None（未配置）按默认开启处理。
-        mixed_layout = getattr(self.mycfg, "mixed_layout", None) is not False
-        contents: list[Content] = []
-        trailing_text: list[TextContent] = []
-        for segment in segments:
-            if segment.kind == "image":
-                preview = ImageContent(
-                    self.post_images.download(segment.value, default_suffix=".jpg")
-                )
-                contents.append(
-                    live_photo(self.post_images, segment.clip_url, preview)
-                    if segment.clip_url
-                    else preview
-                )
-            elif show_body_text:
-                text_items = contents if mixed_layout else trailing_text
-                text_items.append(TextContent(segment.value))
-        # bbs 帖最多一个视频，first 与 all 等价，只有 none 表示不发送视频。
-        if video_content is not None and video_send_mode == "none":
-            video_content = None
-        if video_content is not None:
-            contents.append(video_content)
-        contents.extend(trailing_text)
-
-        send_groups: list[SendGroup] = []
-        primary_contents = [
-            cont for cont in contents if not isinstance(cont, VideoContent)
+        image_urls = [
+            preview.source.url
+            for item in body_contents
+            if isinstance(
+                preview := item.preview if isinstance(item, LivePhotoContent) else item,
+                ImageContent,
+            )
         ]
-        video_contents = [cont for cont in contents if isinstance(cont, VideoContent)]
-        if primary_contents:
-            send_groups.append(SendGroup(contents=primary_contents, render_card=True))
-        for content in video_contents:
-            send_groups.append(SendGroup(contents=[content]))
-
-        info_parts: list[str] = []
-        if image_urls:
-            info_parts.append(f"正文图片 {len(image_urls)} 张")
+        video_content = self._build_video_content(link)
         if video_content is not None:
-            info_parts.append("正文视频 1 个")
+            body_contents.append(video_content)
 
         comments = []
         comment_count = parse_comment_count(link.get("comment_num"))
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         if limit > 0:
             with suppress(ParseException, ClientError, TimeoutError, RecursionError):
                 payload = await self._fetch_post_comments(
-                    str(link.get("linkid") or link_id)
+                    str(link.get("linkid") or link_id), limit
                 )
                 match payload:
                     case {"comment": {"comments": list(rows)}}:
-                        for group in rows[:limit]:
+                        for group in rows:
                             match group:
                                 case {"comment": [root, *replies]}:
                                     comment = self._read_comment(root, replies)
@@ -225,17 +191,15 @@ class XiaoheiheParser(BaseParser):
                     case {"link": {"stats": {"comment_num": total}}}:
                         if (reported := parse_comment_count(total)) is not None:
                             comment_count = reported
-        return self.result(
+        return Post(
+            platform=self.platform,
             title=title or "",
-            text="" if show_body_text else body_text,
             url=final_url,
             author=author,
-            contents=contents,
-            send_groups=send_groups,
+            contents=body_contents,
             comments=comments,
             comment_count=comment_count,
             extra={
-                "info": "，".join(info_parts) if info_parts else None,
                 "body_image_urls": image_urls,
                 "source_kind": source_kind,
                 "has_video": bool(link.get("has_video")),
@@ -243,14 +207,14 @@ class XiaoheiheParser(BaseParser):
             },
         )
 
-    async def _fetch_post_comments(self, link_id: str) -> dict[str, Any]:
+    async def _fetch_post_comments(self, link_id: str, limit: int) -> dict[str, Any]:
         path = "/bbs/app/link/tree/v2"
         payload = await self._request_post_api(
             path,
             params={
                 **guest_query(path, link_id),
                 "page": 1,
-                "limit": 30,
+                "limit": min(limit, 30),
                 "is_first": 1,
                 "owner_only": 0,
                 "hide_cy": 0,
@@ -285,10 +249,19 @@ class XiaoheiheParser(BaseParser):
         avatar = comment_media_url(
             user.get("avatar") or user.get("avatar_url"), POST_IMAGE_HOSTS
         )
+        if not text and row.get("is_cy"):
+            text = "插眼"
         return Comment(
             author=str(user.get("username") or ""),
-            text=text or "插眼" if row.get("is_cy") else text,
-            pictures=tuple(pictures),
+            contents=(
+                *stickers.comment_body(
+                    text,
+                    self.post_images,
+                    self.cfg.temp_dir,
+                    self._comment_sticker_sources,
+                ),
+                *(ImageContent(source) for source in pictures),
+            ),
             avatar=self.post_images.download(avatar, default_suffix=".jpg")
             if avatar
             else None,
@@ -298,7 +271,7 @@ class XiaoheiheParser(BaseParser):
             location=str(row.get("ip_location") or ""),
             replies=tuple(
                 comment
-                for child in (replies or [])[:5]
+                for child in replies or ()
                 if (comment := self._read_comment(child)) is not None
             ),
         )
@@ -308,7 +281,6 @@ class XiaoheiheParser(BaseParser):
         if not appid:
             raise ParseException("无效的小黑盒游戏 appid")
 
-        video_send_mode = self._video_send_mode()
         web_url = self._canonical_game_web_url(appid, game_type)
         cookie_headers = self._cookie_headers
         async with self.session.get(
@@ -324,15 +296,16 @@ class XiaoheiheParser(BaseParser):
 
         title = game.build_game_title(game_root)
         desc = game.build_game_desc(html_text, game_root, intro_root)
+        rating = {}
+        if (score := parse_rating_value(game_root.get("score"))) is not None:
+            rating["value"] = score
+        if isinstance(stats := game_root.get("comment_stats"), dict):
+            if (votes := parse_comment_count(stats.get("score_comment"))) is not None:
+                rating["vote_count"] = votes
         image_urls = game.extract_game_images(game_root, html_text)
-        video_entries = game.extract_game_videos(
-            game_root,
-            html_text,
-            video_send_mode=video_send_mode,
-        )
+        video_entries = game.extract_game_videos(game_root, html_text)
 
-        show_body_text = bool(getattr(self.mycfg, "show_body_text", False))
-        text_content = TextContent(desc) if show_body_text and desc else None
+        text_content = TextContent(desc) if desc else None
 
         contents: list[Content] = []
         if image_urls:
@@ -347,35 +320,18 @@ class XiaoheiheParser(BaseParser):
         if text_content is not None:
             contents.append(text_content)
 
-        send_groups: list[SendGroup] = []
-        primary_contents = [
-            cont for cont in contents if not isinstance(cont, VideoContent)
-        ]
-        video_contents = [cont for cont in contents if isinstance(cont, VideoContent)]
-        if primary_contents:
-            send_groups.append(SendGroup(contents=primary_contents, render_card=True))
-        for content in video_contents:
-            send_groups.append(SendGroup(contents=[content]))
-
-        info_parts: list[str] = []
-        if image_urls:
-            info_parts.append(f"游戏图片 {len(image_urls)} 张")
-        if video_entries:
-            info_parts.append(f"游戏视频 {len(video_entries)} 个")
-
-        return self.result(
+        return Post(
+            platform=self.platform,
             title=title,
-            text="" if show_body_text else desc,
             url=web_url,
             contents=contents,
-            send_groups=send_groups,
             extra={
-                "info": "，".join(info_parts) if info_parts else None,
                 "body_image_urls": image_urls,
                 "source_kind": "xiaoheihe_game_page",
                 "game_appid": appid,
                 "steam_appid": steam_appid,
                 "game_type": game_type,
+                **({"platform_metrics": {"rating": rating}} if rating else {}),
                 "video_url": video_entries[0][0] if video_entries else None,
                 "video_urls": [item[0] for item in video_entries],
             },
@@ -577,10 +533,6 @@ class XiaoheiheParser(BaseParser):
             description=" · ".join(desc_parts),
         )
 
-    def _video_send_mode(self) -> str:
-        """Read the normalized video send mode for this parser."""
-        return str(getattr(self.mycfg, "video_send_mode", "first") or "first").lower()
-
     def _build_video_content(self, link: dict[str, Any]):
         if not link.get("has_video"):
             return None
@@ -608,11 +560,10 @@ class XiaoheiheParser(BaseParser):
             cover=self.downloader.download(cover_url, default_suffix=".jpg")
             if cover_url
             else None,
-            format="mp4" if is_playlist else "",
         )
 
     async def _download_playlist(self, video_url: str) -> Path:
-        """Download an HLS playlist lazily, only when the video is sent."""
+        """Download an HLS playlist when its media source is loaded."""
         path = await self.ytdlp.download_video_relaxed(video_url)
         if path is None:
             raise DownloadException("yt-dlp 视频下载失败")

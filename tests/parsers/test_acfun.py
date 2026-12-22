@@ -11,13 +11,20 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     ParseException,
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
+    ImageContent,
     MediaSource,
-    SearchResult,
     StickerContent,
     TextContent,
+    VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.acfun import AcfunParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 MOMENT = CASES["acfun"]["moment"]
 
@@ -54,18 +61,22 @@ async def test_search_maps_video_results_and_uses_acfun_pagination(
         }
     )
 
-    (item,) = await parser.search("python", page=2, count=1)
+    item, second = await parser.search("python", page=2, count=1)
 
     assert parser.supports_search
-    assert item.platform == "acfun"
-    assert item.item_id == "30405460"
+    assert (second.source_id, second.title) == ("22334455", "Second result")
+    assert item.platform.name == "acfun"
+    assert item.source_id == "30405460"
     assert item.title == "Python tutorial"
     assert item.url == "https://www.acfun.cn/v/ac30405460"
-    assert item.subtitle == "Example creator \u00b7 36:41 \u00b7 5588\u6b21\u64ad\u653e"
-    assert item.thumbnail == "https://cdn.example/cover.jpg"
-    assert item.author == "Example creator"
-    assert item.duration == "36:41"
-    assert item.play_count == 5588
+    assert item.summary == ""
+    assert isinstance(item.cover.source, MediaSource)
+    assert download_calls(parser.downloader, ".jpg") == [
+        call("https://cdn.example/cover.jpg", default_suffix=".jpg")
+    ]
+    assert item.author.name == "Example creator"
+    assert item.duration == 2201
+    assert item.view_count == 5588
     assert http.get.call_args.args == (
         "https://www.acfun.cn/rest/pc-direct/search/video",
     )
@@ -114,37 +125,24 @@ async def test_search_accepts_empty_video_list(make_parser, http, response):
     assert await parser.search("python") == []
 
 
-def test_search_thumbnail_uses_parser_downloader(make_parser):
-    parser = make_parser(AcfunParser)
-    result = SearchResult(
-        platform="acfun",
-        item_id="30405460",
-        title="Python tutorial",
-        url="https://www.acfun.cn/v/ac30405460",
-        thumbnail="https://cdn.example/cover.jpg",
-    )
-
-    image = parser.search_thumbnail(result)
-
-    assert image is not None
-    assert download_calls(parser.downloader, ".jpg") == [
-        call(result.thumbnail, default_suffix=".jpg")
-    ]
-
-
 @pytest.mark.asyncio
 async def test_moment_extracts_text_and_uses_each_image_once(
     make_parser, http, response, downloader
 ):
     parser = make_parser(AcfunParser)
     image = "https://cdn.example/photo.jpg"
+    second = "https://cdn.example/second.jpg"
     http.get.side_effect = [
         response(
             {
                 "moment": {
                     "text": "Community post",
                     "user": {"name": "Alice"},
-                    "imgs": [{"expandedUrl": image}, {"originUrl": image}],
+                    "imgs": [
+                        {"expandedUrl": image},
+                        {"originUrl": image},
+                        {"originUrl": second},
+                    ],
                 }
             }
         )
@@ -153,14 +151,18 @@ async def test_moment_extracts_text_and_uses_each_image_once(
     result = await parser.parse(*parser.search_url(MOMENT.url))
 
     assert result.url == MOMENT.url
-    assert result.text == "Community post"
+    assert body_text(result) == "Community post"
     assert result.author and result.author.name == "Alice"
-    assert len(result.img_contents) == 1
-    assert result.send_groups == []
+    gallery = result.contents[-1]
+    assert isinstance(gallery, GalleryContent)
+    assert [type(item) for item in gallery.items] == [ImageContent, ImageContent]
     assert http.get.call_args.kwargs["params"] == {
         "momentId": urlsplit(MOMENT.url).path.rstrip("/").rsplit("/", 1)[-1]
     }
-    assert download_calls(downloader, ".jpg")[-1].args == (image,)
+    assert [request.args[0] for request in download_calls(downloader, ".jpg")] == [
+        image,
+        second,
+    ]
     http.request.assert_not_called()
 
 
@@ -170,7 +172,7 @@ async def test_moment_loads_optional_comments(
     available, make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(AcfunParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     http.get.side_effect = [response({"moment": {"text": "Community post"}})]
     payload = {
         "result": 0,
@@ -196,7 +198,7 @@ async def test_moment_loads_optional_comments(
 
     result = await parser.parse(*parser.search_url(MOMENT.url))
 
-    assert result.text == "Community post"
+    assert body_text(result) == "Community post"
     assert http.request.call_args.kwargs["params"] == {
         "sourceId": urlsplit(MOMENT.url).path.rsplit("/", 1)[-1],
         "sourceType": 4,
@@ -207,16 +209,13 @@ async def test_moment_loads_optional_comments(
         assert result.comment_count is None
         return
     assert result.comment_count == 2
-    (comment,) = result.comments
+    comment, second = result.comments
+    assert (second.author, second.text) == ("Carol", "Second comment")
     assert (comment.author, comment.text) == ("Bob", "First comment")
     assert comment.timestamp == 1_700_000_000
     assert comment.like_count == 5
     assert comment.reply_count == 1
     assert comment.device == "OnePlus PLU110"
-    assert (
-        result.comments_text.splitlines()[-1]
-        == "Bob（5 赞 · OnePlus PLU110）：First comment"
-    )
     assert comment.pinned
     assert comment.avatar is downloader.download.return_value
     downloader.download.assert_called_once_with(
@@ -241,7 +240,7 @@ async def test_comment_stickers_preserve_order_and_unknown_text(
     available, make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(AcfunParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     token = "[emot=acfun,2789/]"
     unknown = "[emot=acfun,999999/]"
     heading = "Before "
@@ -281,13 +280,14 @@ async def test_comment_stickers_preserve_order_and_unknown_text(
         (comment,) = result.comments
         assert comment.text == text
         if available:
-            before, first, second, after = comment.body
+            before, first, second, after = comment.contents
             assert isinstance(before, TextContent) and before.text == heading
-            assert isinstance(first, StickerContent) and first.fallback_text == token
+            assert isinstance(first, StickerContent) and first.alt == token
             assert second is first
             assert isinstance(after, TextContent) and after.text == unknown
         else:
-            assert comment.body == ()
+            (fallback,) = comment.contents
+            assert isinstance(fallback, TextContent) and fallback.text == text
 
     assert [request.args[0] for request in http.request.call_args_list] == [
         "GET",
@@ -308,11 +308,12 @@ async def test_video_extracts_playlist_and_separates_preview_card(
     make_parser, http, response, body_response, tmp_path, downloader, ytdlp_downloader
 ):
     parser = make_parser(AcfunParser, cookies="acfun_cookie=example")
-    parser.cfg.rules.max_comments = 3
+    parser.cfg.collection.max_comments = 3
     playlist = "https://cdn.example/playlist.m3u8"
     metadata = {
         "title": "Sample video",
         "description": "Video description",
+        "likeCountShow": "18",
         "user": {"name": "Alice"},
         "currentVideoInfo": {
             "ksPlayJson": json.dumps(
@@ -365,6 +366,7 @@ async def test_video_extracts_playlist_and_separates_preview_card(
     case = CASES["acfun"]["video"]
     acid = int(urlsplit(case.url).path.rstrip("/").rsplit("/ac", 1)[-1])
     destination = tmp_path / f"ac{acid}.mp4"
+    destination.write_bytes(b"video")
 
     async def load_video():
         return destination
@@ -373,8 +375,8 @@ async def test_video_extracts_playlist_and_separates_preview_card(
     download.return_value = MediaSource.from_url(playlist, load_video)
     result = await parser.parse(*parser.search_url(case.url))
 
-    (video,) = result.video_contents
-    assert video.url == playlist
+    (video,) = contents_of_type(result, VideoContent)
+    assert video.source.url == playlist
     assert video.dimensions == (1280, 720)
     assert await video.source.get_path() == destination
     download.assert_called_once_with(
@@ -383,10 +385,10 @@ async def test_video_extracts_playlist_and_separates_preview_card(
         legacy_cache_name=f"acfun_{acid}.mp4",
     )
     assert result.title == "Sample video"
-    assert result.text == "Video description"
+    assert result.like_count == 18
+    assert contents_of_type(result, VideoContent)[0].description == "Video description"
     assert result.author and result.author.name == "Alice"
     assert result.contents == [video]
-    assert result.send_groups == []
     comment, framed_comment = result.comments
     assert (comment.author, comment.text) == ("Bob", "Video comment")
     assert comment.avatar is downloader.download.return_value

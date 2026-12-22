@@ -1,0 +1,137 @@
+{% macro page(blocks) -%}
+<main class="page" id="page">
+    {%- for block in blocks %}
+    <div class="block" id="block-{{ loop.index0 }}">{{ block }}</div>
+    {%- endfor %}
+</main>
+{%- endmacro %}
+
+{% macro header(author, picture, published_at, logo) -%}
+<header class="header">
+    {%- if author is not none %}{{ avatar(picture) }}{% endif -%}
+    <div class="identity">
+        {%- if author is not none %}<div class="name">{{ author }}</div>{% endif -%}
+        {%- if published_at %}{{ metadata(published_at) }}{% endif -%}
+    </div>
+    {%- if logo %}<img class="logo" src="{{ logo }}">{% endif -%}
+</header>
+{%- endmacro %}
+
+{% macro avatar(src) -%}
+    {%- if src %}<img class="avatar" src="{{ src }}">{% else %}<span class="avatar"></span>{% endif -%}
+{%- endmacro %}
+
+{% macro title(text) -%}
+<h1>{{ text }}</h1>
+{%- endmacro %}
+
+{% macro metadata(text) -%}
+<div class="meta">{{ text }}</div>
+{%- endmacro %}
+
+{% macro post_stats(views, counts, view_label) -%}
+<div class="meta post-stats">
+    <span class="post-interaction post-views" title="{{ view_label }}">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/>
+            <circle cx="12" cy="12" r="3"/>
+        </svg>
+        <span>{{ views if views is not none else "-" }}</span>
+    </span>
+    <div class="post-interactions">
+    {%- set labels = {"like_count": "赞", "favorite_count": "收藏", "share_count": "分享"} -%}
+    {%- for field, count in counts %}
+    <span class="post-interaction" title="{{ labels[field] }}">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        {%- if field == "like_count" -%}
+            <path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0l-1 1-1-1a5.5 5.5 0 0 0-7.8 7.8l8.8 8.8 8.8-8.8a5.5 5.5 0 0 0 0-7.8Z"/>
+        {%- elif field == "favorite_count" -%}
+            <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9Z"/>
+        {%- elif field == "share_count" -%}
+            <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+            <path d="m8.6 13.5 6.8 4m0-11-6.8 4"/>
+        {%- endif -%}
+        </svg>
+        <span>{{ count if count is not none else "-" }}</span>
+    </span>
+    {%- endfor %}
+    </div>
+</div>
+{%- endmacro %}
+
+{% macro repost_heading(label) -%}
+<h2 class="repost">{{ label }}</h2>
+{%- endmacro %}
+
+{% macro comment_heading(total) -%}
+<h2 class="comment-title">评论区{% if total %} {{ total }}{% endif %}</h2>
+{%- endmacro %}
+
+{% macro image(picture, css_class) -%}
+<img class="{{ css_class }}" src="{{ picture.src }}" width="{{ picture.width }}" height="{{ picture.height }}">
+{%- endmacro %}
+
+{% macro photo(picture, inset) -%}
+<figure{% if inset %} class="photo"{% endif %}>{{ image(picture, "media") }}</figure>
+{%- endmacro %}
+
+{% macro image_description(text) -%}
+<div class="image-description">{{ text }}</div>
+{%- endmacro %}
+
+{% macro video(picture, label="") -%}
+    {%- if picture %}
+    <figure class="video">{{ image(picture, "media") }}<span class="play"><i></i></span></figure>
+    {%- else %}
+    <div class="video-placeholder">{{ label or "视频" }}</div>
+    {%- endif -%}
+{%- endmacro %}
+
+{% macro comment_body(parts) -%}
+<div class="comment-body">{{ parts | join }}</div>
+{%- endmacro %}
+
+{% macro gallery(entries, remaining) -%}
+<div class="gallery">
+    {%- for src, moving in entries %}
+    <div class="gallery-tile">
+        {%- if src %}<img src="{{ src }}">{% endif -%}
+        {%- if moving %}<span class="gallery-play">▶</span>{% endif -%}
+        {%- if loop.last and remaining %}<span class="gallery-more">+{{ remaining }}</span>{% endif -%}
+    </div>
+    {%- endfor %}
+</div>
+{%- endmacro %}
+
+{% macro comment_pictures(pictures) -%}
+<div class="comment-pictures">{% for picture in pictures %}{{ image(picture, "comment-picture") }}{% endfor %}</div>
+{%- endmacro %}
+
+{% macro comment(name, picture, blocks, details, likes, reply, separated) -%}
+<section class="comment{% if reply %} reply{% elif separated %} comment-separated{% endif %}">
+    {{- avatar(picture) -}}
+    <div class="comment-content">
+        <div class="name">{{ name }}</div>
+        {{- blocks | join -}}
+        {%- if details or likes %}
+        <div class="comment-details">
+            {{- details -}}
+            {%- if likes %}<span class="likes{% if details %} likes-with-details{% endif %}"><span class="heart">♡</span>{{ likes }}</span>{% endif -%}
+        </div>
+        {%- endif %}
+    </div>
+</section>
+{%- endmacro %}
+
+{% macro copy(text, summary, ai_summary=false) -%}
+{% if ai_summary %}{{ metadata("AI 总结") }}{% endif %}
+<div class="copy{% if summary %} video-summary{% endif %}">{{ text }}</div>
+{%- endmacro %}
+
+{% macro copy_parts(parts) -%}
+<div class="copy">{{ parts | join }}</div>
+{%- endmacro %}
+
+{% macro markdown(html) -%}
+<div class="markdown">{{ html }}</div>
+{%- endmacro %}

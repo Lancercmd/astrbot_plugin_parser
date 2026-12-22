@@ -9,6 +9,7 @@ from aiohttp import CookieJar
 from yarl import URL
 
 from data.plugins.astrbot_plugin_parser.core.exception import LoginRequiredError
+from data.plugins.astrbot_plugin_parser.core.models import MediaSource
 from data.plugins.astrbot_plugin_parser.core.parsers.weibo import WeiBoParser, search
 
 
@@ -46,9 +47,9 @@ async def test_guest_search_renews_rejected_session_and_returns_parseable_posts(
         assert parser.supports_search
         (candidate,) = await parser.search("天气")
         assert candidate.title == "今天的天气 晴 & 暖"
-        assert candidate.author == "天气预报"
+        assert candidate.author.name == "天气预报"
         assert parser.search_url(candidate.url)[1]["wid"] == post["id"]
-        assert parser.search_thumbnail(candidate) is not None
+        assert isinstance(candidate.cover.source, MediaSource)
         assert await parser.search("天气", count=1) == [candidate]
         assert guest.post.call_count == 2
     finally:

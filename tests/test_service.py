@@ -14,16 +14,78 @@ from data.plugins.astrbot_plugin_parser.core.config import (
 )
 from data.plugins.astrbot_plugin_parser.core.exception import UnsupportedLinkError
 from data.plugins.astrbot_plugin_parser.core.models import (
+    Author,
     LoginEvent,
     LoginStatus,
-    ParseResult,
     Platform,
-    SearchResult,
+    Post,
+    TextContent,
 )
 from data.plugins.astrbot_plugin_parser.core.models.login import LoginCredential
 from data.plugins.astrbot_plugin_parser.core.parsers import BaseParser
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.core.utils import debounce
+
+
+@pytest.mark.asyncio
+async def test_parse_search_result_preserves_known_values(
+    make_parser_config, monkeypatch
+):
+    service = ParserService(make_parser_config("bilibili"))
+    platform = Platform("bilibili", "Bilibili")
+    candidate = Post(
+        platform,
+        url="https://example.invalid/video",
+        title="Search title",
+        source_id="123",
+        duration=20,
+        view_count=12,
+        updated_at=1700000000,
+        tags=("Example",),
+        like_count=70,
+        favorite_count=23,
+        share_count=4,
+        author=Author(
+            "Creator", source_id="42", profile_url="https://example.invalid/creator"
+        ),
+        contents=[TextContent("Existing body")],
+    )
+    detail = Post(
+        platform,
+        author=Author("", description="Author description"),
+        contents=[],
+        view_count=0,
+        like_count=0,
+        share_count=6,
+    )
+    parse_url = AsyncMock(return_value=detail)
+    monkeypatch.setattr(service, "parse_url", parse_url)
+
+    merged = await service.parse_search_result(candidate)
+
+    assert merged.source_id == "123"
+    assert merged.title == "Search title"
+    assert merged.duration == 20
+    assert merged.view_count == 0
+    assert merged.updated_at == 1700000000
+    assert merged.tags == ("Example",)
+    assert (merged.like_count, merged.favorite_count, merged.share_count) == (0, 23, 6)
+    assert merged.contents == []
+    assert merged.author == Author(
+        "Creator",
+        description="Author description",
+        source_id="42",
+        profile_url="https://example.invalid/creator",
+    )
+    assert candidate.contents[0].text == "Existing body"
+
+    detail.contents = None
+    detail.author = Author("Another creator", source_id="43")
+    detail.tags = ("Detail tag",)
+    merged = await service.parse_search_result(candidate)
+    assert merged.contents == candidate.contents
+    assert merged.author == detail.author
+    assert merged.tags == ("Detail tag",)
 
 
 @pytest.mark.asyncio
@@ -37,7 +99,7 @@ async def test_link_debounce_only_records_success(
     config.rules.debounce_interval = 10
     service = ParserService(config)
     service._key_patterns = [("example", re.compile(r"https://example\.com/\w+"))]
-    result = ParseResult(Platform("example", "Example"), title="Example")
+    result = Post(Platform("example", "Example"), title="Example")
     started = asyncio.Event()
     finish = asyncio.Event()
 
@@ -200,7 +262,6 @@ async def test_enabled_platforms_follow_config_order(make_parser_config, monkeyp
     config = make_parser_config("first")
     config.parser = SimpleNamespace(enabled_platforms=lambda: ["second", "first"])
     service = ParserService(config)
-    monkeypatch.setattr(service.renderer, "load_resources", lambda: None)
 
     await service.initialize()
     try:
@@ -214,9 +275,10 @@ async def test_enabled_platforms_follow_config_order(make_parser_config, monkeyp
 
 @pytest.mark.asyncio
 async def test_search_dispatches_to_enabled_search_parser(make_parser_config):
-    result = SearchResult(
-        platform="bilibili",
-        item_id="BV1xx411c7mD",
+    result = Post(
+        Platform("bilibili", "Bilibili"),
+        contents=None,
+        source_id="BV1xx411c7mD",
         title="Example",
         url="https://www.bilibili.com/video/BV1xx411c7mD",
     )
@@ -238,13 +300,14 @@ async def test_search_dispatches_to_enabled_search_parser(make_parser_config):
 
 
 @pytest.mark.asyncio
-async def test_search_fallback_returns_first_nonempty_platform_batch(
+async def test_search_fallback_returns_first_nonempty_platform_results(
     make_parser_config,
 ):
     results = [
-        SearchResult(
-            platform="third",
-            item_id=str(index),
+        Post(
+            Platform("third", "Third"),
+            contents=None,
+            source_id=str(index),
             title=f"Result {index}",
             url=f"https://third.example/video/{index}",
         )
@@ -289,10 +352,7 @@ async def test_search_fallback_returns_first_nonempty_platform_batch(
         disabled=disabled_parser,
     )
 
-    batch = await service.search_batch("keyword", page=2, count=5)
-    assert batch.results == results
-    assert batch.platform == "third"
-    assert batch.attempted_platforms == ["first", "second", "third"]
+    assert await service.search_with_fallback("keyword", page=2, count=5) == results
 
     empty_parser.search.assert_awaited_once_with("keyword", page=2, count=5)
     failed_parser.search.assert_awaited_once_with("keyword", page=2, count=5)
@@ -302,11 +362,12 @@ async def test_search_fallback_returns_first_nonempty_platform_batch(
 
 
 @pytest.mark.asyncio
-async def test_search_limits_results_to_requested_count(make_parser_config):
+async def test_search_preserves_every_candidate_returned_by_parser(make_parser_config):
     results = [
-        SearchResult(
-            platform="bilibili",
-            item_id=str(index),
+        Post(
+            Platform("bilibili", "Bilibili"),
+            contents=None,
+            source_id=str(index),
             title=f"Example {index}",
             url=f"https://example.invalid/{index}",
         )
@@ -321,11 +382,12 @@ async def test_search_limits_results_to_requested_count(make_parser_config):
     service = ParserService(make_parser_config("bilibili"))
     service._parsers["bilibili"] = parser
 
-    assert await service.search("bilibili", "keyword", count=2) == results[:2]
+    assert await service.search("bilibili", "keyword", count=2) == results
+    parser.search.assert_awaited_once_with("keyword", page=1, count=2)
 
 
 @pytest.mark.asyncio
-async def test_search_fallback_reports_attempted_platforms_without_results(
+async def test_search_fallback_returns_empty_list_when_no_platform_matches(
     make_parser_config,
 ):
     first_parser = Mock(
@@ -343,20 +405,17 @@ async def test_search_fallback_reports_attempted_platforms_without_results(
     service = ParserService(make_parser_config("first"))
     service._parsers.update(first=first_parser, second=failed_parser)
 
-    batch = await service.search_batch("keyword")
-
-    assert batch.results == []
-    assert batch.platform == ""
-    assert batch.attempted_platforms == ["first", "second"]
+    assert await service.search_with_fallback("keyword") == []
 
 
 @pytest.mark.asyncio
-async def test_search_batch_uses_one_requested_platform_without_fallback(
+async def test_search_with_fallback_uses_only_the_requested_platform(
     make_parser_config,
 ):
-    result = SearchResult(
-        platform="second",
-        item_id="2",
+    result = Post(
+        Platform("second", "Second"),
+        contents=None,
+        source_id="2",
         title="Second result",
         url="https://second.example/video/2",
     )
@@ -375,13 +434,11 @@ async def test_search_batch_uses_one_requested_platform_without_fallback(
     service = ParserService(make_parser_config("first"))
     service._parsers.update(first=first_parser, second=selected_parser)
 
-    batch = await service.search_batch("keyword", platform_name="second")
-
-    assert batch.results == [result]
-    assert batch.platform == "second"
-    assert batch.attempted_platforms == ["second"]
+    assert await service.search_with_fallback("keyword", platform_name="second") == [
+        result
+    ]
     first_parser.search.assert_not_awaited()
     selected_parser.search.assert_awaited_once_with("keyword", page=1, count=10)
 
     with pytest.raises(UnsupportedLinkError):
-        await service.search_batch("keyword", platform_name="disabled")
+        await service.search_with_fallback("keyword", platform_name="disabled")

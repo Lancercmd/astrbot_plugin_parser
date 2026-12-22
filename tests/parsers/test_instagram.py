@@ -9,22 +9,33 @@ from unittest.mock import AsyncMock
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
     ImageContent,
     MediaSource,
     VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.instagram import InstagramParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("indexed_url", [True, False])
 async def test_carousel_keeps_mixed_media_in_source_order(
-    make_parser, monkeypatch, http, response, downloader
+    make_parser, monkeypatch, http, response, downloader, indexed_url
 ):
     parser = make_parser(InstagramParser, use_proxy=True)
     proxy = "http://127.0.0.1:7897"
     parser.cfg.network.proxy = proxy
     url = CASES["instagram"]["carousel"].url
+    if not indexed_url:
+        url = url.split("?", 1)[0]
+        monkeypatch.setattr(
+            parser, "_fetch_ytdlp_info", AsyncMock(return_value={"entries": []})
+        )
     final_url = url.replace("www.instagram.com", "instagram.com")
     page = response()
     page.url = final_url
@@ -42,17 +53,19 @@ async def test_carousel_keeps_mixed_media_in_source_order(
             [3, last, {}],
         ]
     ).encode()
-    gallery = AsyncMock(
+    gallery_process = AsyncMock(
         return_value=SimpleNamespace(
             returncode=0, communicate=AsyncMock(return_value=(stdout, b""))
         )
     )
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", gallery)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", gallery_process)
 
     result = await parser.parse(*parser.search_url(url))
 
     assert result.url == final_url
-    assert [type(content) for content in result.contents] == [
+    (gallery,) = result.contents
+    assert isinstance(gallery, GalleryContent)
+    assert [type(content) for content in gallery.items] == [
         ImageContent,
         VideoContent,
         VideoContent,
@@ -69,7 +82,7 @@ async def test_carousel_keeps_mixed_media_in_source_order(
     http.get.assert_called_once_with(
         url, headers=parser.headers, allow_redirects=True, proxy=proxy
     )
-    gallery.assert_awaited_once_with(
+    gallery_process.assert_awaited_once_with(
         sys.executable,
         "-m",
         "gallery_dl",
@@ -110,6 +123,7 @@ async def test_video_source_preserves_only_complete_direct_url(
     info = {
         "title": "Sample video",
         "duration": 12,
+        "like_count": 321,
         "thumbnail": cover_url,
         "formats": formats,
     }
@@ -120,13 +134,14 @@ async def test_video_source_preserves_only_complete_direct_url(
 
     result = await parser.parse(*parser.search_url(url))
 
-    (video,) = result.video_contents
+    assert result.like_count == 321
+    (video,) = contents_of_type(result, VideoContent)
     assert video.title == "Sample video"
     assert video.duration == 12
     assert video.dimensions == (1280, 720)
-    assert video.url == ("" if split else video_url)
-    assert video.size == (0 if split else 123456)
-    assert video.format == "mp4"
+    assert video.source.url == ("" if split else video_url)
+    assert video.source.size_bytes is None
+    assert video.source.format is None
     assert download_calls(downloader, ".jpg")[-1].args == (cover_url,)
     if split:
         assert downloader.download_av_and_merge.call_args.args == (video_url, audio_url)

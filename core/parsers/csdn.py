@@ -6,24 +6,17 @@ from typing import ClassVar
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
-from bs4.element import Comment as HTMLComment
-from bs4.element import NavigableString, Tag
 
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
 from ..exception import ContentUnavailableError, ParseException
 from ..models import (
     Author,
-    CodeBlockContent,
     Comment,
-    ParseResult,
     Platform,
-    SearchResult,
-    SendGroup,
-    TableContent,
-    TextContent,
+    Post,
 )
-from ..utils.article import article_contents, parse_article_table
+from ..utils.article import article_contents
 from ..utils.comments import (
     comment_media_url,
     fetch_comment_json,
@@ -49,13 +42,13 @@ class CSDNParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search the public CSDN blog index.
 
         Args:
             keyword: Text to search for.
             page: One-based result page.
-            count: Maximum number of results to return.
+            count: Requested page size.
 
         Returns:
             Selectable blog articles in CSDN's result order.
@@ -108,29 +101,28 @@ class CSDNParser(BaseParser):
             author = row.get("author")
             description = row.get("description")
             results.append(
-                SearchResult(
-                    platform=self.platform.name,
-                    item_id=route["id"],
+                Post(
+                    platform=self.platform,
+                    contents=None,
+                    source_id=route["id"],
                     title=title,
                     url=f"https://blog.csdn.net{parsed.path.rstrip('/')}",
-                    author=author.strip() if isinstance(author, str) else "",
-                    subtitle=BeautifulSoup(description, "html.parser")
-                    .get_text()
-                    .strip()
+                    author=Author(author.strip())
+                    if isinstance(author, str) and author.strip()
+                    else None,
+                    summary=BeautifulSoup(description, "html.parser").get_text().strip()
                     if isinstance(description, str)
                     else "",
                 )
             )
             seen.add(route["id"])
-            if len(results) == count:
-                break
         return results
 
     @handle(
         "blog.csdn.net/",
         rf"(?<![\w.@/-])https?://blog\.csdn\.net{ARTICLE_PATH}(?=$|[\s?#<>\])，。！？])",
     )
-    async def _parse_article(self, searched: Match[str]) -> ParseResult:
+    async def _parse_article(self, searched: Match[str]) -> Post:
         """Read the article body and exclude page controls from the preview.
 
         Args:
@@ -170,7 +162,7 @@ class CSDNParser(BaseParser):
             final_url,
             self.IMAGE_HOSTS,
             self.downloader,
-            parse_special=self._article_component,
+            markdown=True,
         )
         if not contents:
             raise ContentUnavailableError("CSDN 文章正文为空")
@@ -178,55 +170,21 @@ class CSDNParser(BaseParser):
         author_node = page.select_one(".article-info-box .follow-nickName")
         author = author_node.get_text(strip=True) if author_node else account
         comments, comment_count = await self._fetch_comments(article_id, final_url)
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=article_id,
             url=final_url,
             title=title,
-            author=Author(author),
-            text="\n".join(
-                item.plain_text if isinstance(item, TableContent) else item.text
-                for item in contents
-                if isinstance(item, (TextContent, CodeBlockContent, TableContent))
-            ),
+            author=Author(author, profile_url=f"https://blog.csdn.net/{account}"),
             contents=contents,
-            send_groups=[
-                SendGroup(contents=[TextContent(title), *contents], render_card=False)
-            ],
             comments=comments,
             comment_count=comment_count,
         )
 
-    @staticmethod
-    def _article_component(node: Tag) -> CodeBlockContent | TableContent | None:
-        if node.name == "table":
-            return parse_article_table(node)
-        if node.name != "pre":
-            return None
-        code = node.find("code", recursive=False)
-        source = code if isinstance(code, Tag) else node
-        text = "".join(
-            str(part) if isinstance(part, NavigableString) else "\n"
-            for part in source.descendants
-            if (isinstance(part, NavigableString) and not isinstance(part, HTMLComment))
-            or (isinstance(part, Tag) and part.name == "br")
-        )
-        if not text.strip():
-            return None
-        language = next(
-            (
-                name.removeprefix("language-")
-                for tag in (code, node)
-                if isinstance(tag, Tag)
-                for name in tag.get_attribute_list("class")
-                if isinstance(name, str) and name.startswith("language-")
-            ),
-            "",
-        )
-        return CodeBlockContent(text, language)
-
     async def _fetch_comments(
         self, article_id: str, url: str
     ) -> tuple[list[Comment], int | None]:
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         if limit <= 0:
             return [], None
 
@@ -250,10 +208,10 @@ class CSDNParser(BaseParser):
         for entry in rows:
             match entry:
                 case {"info": {"content": str(html)} as row}:
-                    text, pictures = html_comment_content(
+                    contents = html_comment_content(
                         html, url, self.IMAGE_HOSTS, self.downloader
                     )
-                    if not text and not pictures:
+                    if not contents:
                         continue
                     author = row.get("nickName")
                     if not isinstance(author, str) or not author.strip():
@@ -262,8 +220,7 @@ class CSDNParser(BaseParser):
                     comments.append(
                         Comment(
                             author=author.strip() if isinstance(author, str) else "",
-                            text=text,
-                            pictures=pictures,
+                            contents=contents,
                             like_count=parse_comment_count(row.get("digg")),
                             avatar=self.downloader.download(
                                 avatar_url, default_suffix=".jpg"
@@ -272,6 +229,4 @@ class CSDNParser(BaseParser):
                             else None,
                         )
                     )
-                    if len(comments) == limit:
-                        break
         return comments, total

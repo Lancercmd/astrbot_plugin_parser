@@ -4,8 +4,18 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
+    ImageContent,
+    VideoContent,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers.shipinhao import ShipinhaoParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -45,6 +55,9 @@ async def test_channels_fetches_feed(
                 "data": {
                     "feedInfo": {
                         "description": "Sample feed",
+                        "likeCountFmt": "0",
+                        "favCountFmt": "400",
+                        "forwardCountFmt": "1.2万",
                         "coverUrl": cover,
                         "h264VideoInfo": {"videoUrl": video, "duration": "24"},
                     },
@@ -57,8 +70,14 @@ async def test_channels_fetches_feed(
 
     assert result.url == url
     assert result.title == "Sample feed"
+    assert (result.like_count, result.favorite_count, result.share_count) == (
+        0,
+        None,
+        None,
+    )
+    assert "转发 1.2万" in result.extra["info"]
     assert result.author and result.author.name == "Alice"
-    (content,) = result.video_contents
+    (content,) = contents_of_type(result, VideoContent)
     assert content.duration == 24
     assert download_calls(downloader, ".mp4")[-1].args == (video,)
     assert download_calls(downloader, ".jpg")[-1].args == (cover,)
@@ -106,6 +125,7 @@ async def test_channels_parses_picture_post(make_parser, http, response, downloa
                 "data": {
                     "feedInfo": {
                         "mediaType": 2,
+                        "forwardCountFmt": "12",
                         "description": "Picture post\nSecond line",
                         "picInfo": [{"url": picture} for picture in pictures],
                         "coverUrl": "https://cdn.example/cover.jpg",
@@ -119,8 +139,11 @@ async def test_channels_parses_picture_post(make_parser, http, response, downloa
     result = await parser.parse(*parser.search_url(url))
 
     assert result.url == url
-    assert result.text == "Picture post\nSecond line"
+    assert body_text(result) == "Picture post\nSecond line"
+    assert result.share_count == 12
     assert result.author and result.author.name == "Alice"
-    assert len(result.img_contents) == len(pictures)
-    assert not result.video_contents
+    gallery = result.contents[-1]
+    assert isinstance(gallery, GalleryContent)
+    assert [type(item) for item in gallery.items] == [ImageContent] * len(pictures)
+    assert not contents_of_type(result, VideoContent)
     assert [call.args[0] for call in download_calls(downloader, ".jpg")] == pictures

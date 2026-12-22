@@ -1,5 +1,6 @@
+import { downloadMedia, getResult, getSearchThumbnail, searchMedia, startParse } from "./api.js";
 import { setIcon } from "./icons.js";
-import { setupPlatformManagement } from "./platform-management.js";
+import { setupPlatformManagement } from "./platforms.js";
 import { setupSamples } from "./samples.js";
 import { action, bridge, byId, makeElement, safeUrl, t, translate } from "./ui.js";
 
@@ -29,12 +30,11 @@ const mediaUpdates = [];
 let selectedPlatform;
 let searchKeyword = "";
 let showingSearchCandidates = false;
-let katexReady;
 const searchCoverObserver = new IntersectionObserver((entries, observer) => {
   for (const { isIntersecting, target } of entries) {
     if (!isIntersecting) continue;
     observer.unobserve(target);
-    bridge.apiGet("search/thumbnail", { id: target.dataset.thumbnailId })
+    getSearchThumbnail(target.dataset.candidateId)
       .then((preview) => {
         const url = mediaUrl(preview);
         if (url) target.src = url;
@@ -91,90 +91,58 @@ function localText(key, className) {
   return node;
 }
 
-function loadKatex() {
-  katexReady ??= Promise.all([
-    ["link", "href", "katex.min.css", "sha384-Pu5+C18nP5dwykLJOhd2U4Xen7rjScHN/qusop27hdd2drI+lL5KvX7YntvT8yew"],
-    ["script", "src", "katex.min.js", "sha384-2B8pfmZZ6JlVoScJm/5hQfNS2TI/6hPqDZInzzPc8oHpN5SgeNOf4LzREO6p5YtZ"],
-  ].map(([tag, attribute, filename, integrity]) => new Promise((resolve, reject) => {
-    const asset = makeElement(tag);
-    if (tag === "link") asset.rel = "stylesheet";
-    asset[attribute] = `https://cdn.jsdelivr.net/npm/katex@0.16.27/dist/${filename}`;
-    asset.integrity = integrity;
-    asset.crossOrigin = "anonymous";
-    asset.addEventListener("load", resolve, { once: true });
-    asset.addEventListener("error", reject, { once: true });
-    document.head.append(asset);
-  })));
-  return katexReady;
-}
-
-function renderMath(latex, displayMode, fallback) {
-  const node = displayMode
-    ? makeElement("div", "article-math", fallback)
-    : makeElement("span", "", fallback);
-  loadKatex().then(() => {
-    if (node.isConnected) {
-      window.katex.render(latex, node, { displayMode, trust: false, maxSize: 20 });
-    }
-  }).catch(() => { node.textContent = fallback; });
-  return node;
-}
-
 function renderMedia(index, parent, stickerText = null) {
   const container = makeElement("div", stickerText === null ? "item" : "item comment-sticker-block");
   parent.append(container);
   const item = media[index];
-  if (item.kind === "math") {
-    container.append(renderMath(item.latex, item.display, item.text));
+  if (item.kind === "post_reference") {
+    const section = makeElement("section", "repost");
+    const title = makeElement("h3");
+    title.dataset.i18n = item.relation;
+    section.append(title, renderResult(item.post));
+    container.append(section);
     return;
   }
-  if (item.kind === "code") {
-    container.classList.add("article-code-block");
-    const pre = makeElement("pre", "article-code");
-    const code = makeElement("code", "", item.text);
-    if (item.language) code.dataset.language = item.language;
-    pre.append(code);
-    let resetIcon;
-    const button = action("copyCode", "copy", async () => {
-      if (!await copy(item.text)) {
-        notify("copyFailed");
-        return;
-      }
-      setIcon(button, "check");
-      clearTimeout(resetIcon);
-      resetIcon = setTimeout(() => setIcon(button, "copy"), 1500);
-    });
-    button.classList.add("article-code-copy");
-    container.append(pre, button);
+  if (item.kind === "live_room") {
+    container.append(makeElement("p", "copy", t({
+      live: "roomLive", offline: "roomOffline", ended: "roomEnded"
+    }[item.live_status] ?? "roomUnknown")));
+    const viewers = item.viewer_count?.toLocaleString(locale) ?? item.viewer_label;
+    for (const [label, value] of [
+      ["roomViewers", viewers],
+      ["roomCategories", item.categories.join(" / ")],
+      ["roomTags", item.tags.join(" · ")]
+    ]) {
+      if (value) container.append(makeElement("p", "copy", t(label) + " " + value));
+    }
+    for (const preview of [item.cover, item.keyframe]) {
+      if (Number.isInteger(preview)) renderMedia(preview, container);
+    }
     return;
   }
-  if (item.kind === "table") {
-    const scroll = makeElement("div", "article-table-scroll");
-    scroll.tabIndex = 0;
-    const table = makeElement("table", "article-table");
-    const heading = table.createTHead().insertRow();
-    for (const text of item.headers) {
-      const cell = makeElement("th", "", text);
-      cell.scope = "col";
-      heading.append(cell);
+  if (item.kind === "link") {
+    if (Number.isInteger(item.cover)) renderMedia(item.cover, container);
+    const url = safeUrl(item.link_url);
+    const label = item.title || item.link_url;
+    const heading = makeElement("p", "copy");
+    if (url) {
+      const link = makeElement("a", "", label);
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      heading.append(link);
+    } else {
+      heading.textContent = label;
     }
-    const body = table.createTBody();
-    for (const cells of item.rows) {
-      const row = body.insertRow();
-      for (const text of cells) row.append(makeElement("td", "", text));
-    }
-    scroll.append(table);
-    container.append(scroll);
+    container.append(heading);
+    if (item.description) container.append(makeElement("p", "copy", item.description));
     return;
   }
-  if (item.inline_parts?.length) {
-    const paragraph = makeElement("p", "copy");
-    for (const part of item.inline_parts) {
-      paragraph.append(typeof part === "string"
-        ? part
-        : renderMath(part.latex, false, `\\(${part.latex}\\)`));
-    }
-    container.append(paragraph);
+  if (item.kind === "markdown") {
+    const article = makeElement("div", "article-markdown");
+    // The server renders Markdown with raw HTML disabled.
+    article.innerHTML = item.html;
+    container.append(article);
     return;
   }
   if (item.text) container.append(makeElement("p", "copy", item.text));
@@ -187,6 +155,17 @@ function renderMedia(index, parent, stickerText = null) {
     container.append(fallback);
   }
   container.append(body);
+  if (item.description) {
+    container.append(makeElement(
+      "p", item.kind === "image" ? "copy image-description" : "copy", item.description
+    ));
+  }
+  if (item.ai_summary) {
+    const section = makeElement("section");
+    section.append(makeElement("h3", "", t("videoAiSummary")));
+    section.append(makeElement("p", "copy", item.ai_summary));
+    container.append(section);
+  }
   let previousStatus;
   let previousPoster;
   let player;
@@ -227,7 +206,7 @@ function renderMedia(index, parent, stickerText = null) {
         download.disabled = true;
         imageDownloadStatus.hidden = true;
         try {
-          await bridge.download("media/download", { id: job, item: index }, current.name);
+          await downloadMedia(job, index, current.name);
         } catch {
           if (imageDialog.open && imageDownloadAction.contains(download)) {
             imageDownloadStatus.hidden = false;
@@ -313,7 +292,7 @@ function appendAvatar(parent, index) {
   }
 }
 
-function renderComment(comment) {
+function renderComment(comment, replies = [], parent = null) {
   const row = makeElement("li", "comment");
   const avatar = makeElement("span", "comment-avatar");
   avatar.setAttribute("aria-hidden", "true");
@@ -325,7 +304,7 @@ function renderComment(comment) {
 
   const details = makeElement("div", "comment-details");
   if (comment.pinned) {
-    const pin = makeElement("span", "comment-detail comment-pinned");
+    const pin = makeElement("span", "comment-detail");
     setIcon(pin, "pin");
     pin.append(t("commentPinned"));
     details.append(pin);
@@ -362,20 +341,20 @@ function renderComment(comment) {
     details.append(likes);
   }
 
-  const body = makeElement("div", "copy comment-copy");
-  if (comment.reply_to) {
-    body.append(makeElement("span", "comment-mention", "@" + comment.reply_to + " "));
+  let body = makeElement("div", "copy comment-copy");
+  const target = comment.reply_name?.trim();
+  const repliesToRoot = comment.reply_id != null && comment.reply_id === parent?.source_id;
+  if (target && !repliesToRoot && !comment.contents[0]?.text?.trimStart().startsWith("@" + target)) {
+    body.append(makeElement("span", "comment-mention", "@" + target + " "));
   }
-  if (comment.body?.length) {
-    for (const part of comment.body) {
-      if (!Number.isInteger(part.image)) {
-        body.append(part.text);
-        continue;
-      }
-      if (part.layout === "block") {
-        renderMedia(part.image, body, part.text);
-        continue;
-      }
+  for (const part of comment.contents) {
+    const picture = !part.layout && media[part.media]?.kind === "image";
+    const className = picture ? "comment-pictures" : "copy comment-copy";
+    if (body.className !== className) {
+      if (body.childNodes.length) content.append(body);
+      body = makeElement("div", className);
+    }
+    if (part.layout === "inline") {
       const sticker = makeElement("img", "comment-sticker");
       sticker.alt = part.text;
       sticker.hidden = true;
@@ -389,25 +368,22 @@ function renderComment(comment) {
         fallback.hidden = false;
       });
       mediaUpdates.push(() => {
-        const url = mediaUrl(media[part.image]);
+        const url = mediaUrl(media[part.media]);
         if (url && sticker.getAttribute("src") !== url) sticker.src = url;
       });
       body.append(sticker, fallback);
+    } else if (Number.isInteger(part.media)) {
+      renderMedia(part.media, body, part.layout === "block" ? part.text : null);
+    } else {
+      body.append(part.text);
     }
-  } else if (comment.text) {
-    body.append(comment.text);
   }
   if (body.childNodes.length) content.append(body);
-  if (comment.pictures?.length) {
-    const pictures = makeElement("div", "comment-pictures");
-    for (const index of comment.pictures) renderMedia(index, pictures);
-    content.append(pictures);
-  }
   if (details.childNodes.length) content.append(details);
-  if (comment.replies?.length) {
-    const replies = makeElement("ul", "comments-list comment-replies");
-    for (const reply of comment.replies) replies.append(renderComment(reply));
-    content.append(replies);
+  if (replies.length) {
+    const replyList = makeElement("ul", "comments-list comment-replies");
+    replyList.append(...replies);
+    content.append(replyList);
   }
   return row;
 }
@@ -445,20 +421,38 @@ function renderResult(data, fallbackUrl = "") {
   if (byline.childNodes.length) heading.append(byline);
 
   panel.append(heading);
-  const itemTexts = data.items.map((index) => media[index].text).filter(Boolean);
-  if (data.text && !itemTexts.includes(data.text) && itemTexts.join("\n") !== data.text) {
-    panel.append(makeElement("p", "copy", data.text));
-  }
   const items = makeElement("div", "items");
-  for (const index of data.items) renderMedia(index, items);
-  if (data.items.length) panel.append(items);
-  if (data.repost) {
-    const repost = makeElement("section", "repost");
-    const title = makeElement("h3");
-    title.dataset.i18n = "repost";
-    repost.append(title, renderResult(data.repost));
-    panel.append(repost);
+  if (Number.isInteger(data.cover) && !data.items.includes(data.cover)) {
+    renderMedia(data.cover, items);
   }
+  for (const index of data.items) renderMedia(index, items);
+  if (items.hasChildNodes()) panel.append(items);
+
+  const stats = makeElement("div", "post-stats");
+  const interactions = makeElement("div", "post-interactions");
+  let hasCount = false;
+  for (const [field, key, icon] of [
+    ["view_count", "postViews", "eye"],
+    ["like_count", "postLikes", "heart"],
+    ["favorite_count", "postFavorites", "star"],
+    ["share_count", "postShares", "share-2"],
+  ]) {
+    const value = data.approximate_counts?.[field]
+      ?? (Number.isInteger(data[field]) ? data[field].toLocaleString(locale) : null);
+    hasCount ||= value !== null;
+    const isView = field === "view_count";
+    const metric = makeElement("span", isView ? "post-interaction post-views" : "post-interaction");
+    setIcon(metric, icon);
+    metric.append(value ?? "-");
+    metric.dataset.label = key;
+    metric.setAttribute("role", "group");
+    (isView ? stats : interactions).append(metric);
+  }
+  if (hasCount) {
+    stats.append(interactions);
+    panel.append(stats);
+  }
+
   if (data.comments?.length) {
     const section = makeElement("section", "comments");
     section.setAttribute("aria-label", t("comments"));
@@ -470,7 +464,10 @@ function renderResult(data, fallbackUrl = "") {
       commentHeading.append(makeElement("span", "comment-count", data.comment_count.toLocaleString(locale)));
     }
     const list = makeElement("ul", "comments-list");
-    for (const comment of data.comments) list.append(renderComment(comment));
+    for (const comment of data.comments) {
+      const replies = (comment.replies ?? []).map((reply) => renderComment(reply, [], comment));
+      list.append(renderComment(comment, replies));
+    }
     section.append(commentHeading, list);
     panel.append(section);
   }
@@ -515,7 +512,7 @@ function runDefaultAction() {
   if (action === "parse") return parseInput(input.value);
 }
 
-async function parseInput(text, platform) {
+async function parseInput(text, platform, candidateId) {
   if (busy || !text.trim()) return;
   busy = true;
   samples.setBusy(true);
@@ -527,12 +524,10 @@ async function parseInput(text, platform) {
   mediaUpdates.length = 0;
   updateStatus("parsing");
   try {
-    const payload = { text: inputText };
-    if (platform) payload.platform = platform;
-    const { id } = await bridge.apiPost("parse", payload);
+    const { id } = await startParse({ text: inputText, platform, candidateId });
     currentJob = id;
     while (true) {
-      const state = await bridge.apiGet("result", { id });
+      const state = await getResult(id);
       media = state.media;
       if (state.result && !resultData) {
         resultData = state.result;
@@ -571,10 +566,7 @@ async function searchInput() {
   resultContent.replaceChildren();
   platformSearchResults.replaceChildren(makeElement("p", "status", t("searching")));
   try {
-    const items = await bridge.apiPost("search", {
-      platform: platform.name,
-      keyword,
-    });
+    const items = await searchMedia(platform.name, keyword);
     if (selectedPlatform !== platform) return;
     searchKeyword = keyword;
     resultContent.replaceChildren();
@@ -586,22 +578,32 @@ async function searchInput() {
     for (const item of items) {
       const button = makeElement("button", "search-result");
       button.type = "button";
-      if (item.thumbnail || item.thumbnail_id) {
+      if (item.cover) {
         const image = makeElement("img", "search-thumbnail");
         image.alt = "";
         image.loading = "lazy";
         button.append(image);
-        if (item.thumbnail_id) {
-          image.dataset.thumbnailId = item.thumbnail_id;
-          image.addEventListener("error", () => image.remove(), { once: true });
-          searchCoverObserver.observe(image);
-        } else {
-          image.src = item.thumbnail;
-        }
+        image.dataset.candidateId = item.candidate_id;
+        image.addEventListener("error", () => image.remove(), { once: true });
+        searchCoverObserver.observe(image);
       }
       const details = makeElement("span", "search-result-details");
       details.append(makeElement("span", "search-result-title", item.title));
-      if (item.subtitle) details.append(makeElement("span", "search-result-subtitle", item.subtitle));
+      const plays = item.view_count > 0
+        ? `${item.view_count.toLocaleString(locale)} ${t("searchPlays")}`
+        : "";
+      let duration = "";
+      if (item.duration > 0) {
+        const minutes = Math.floor(item.duration / 60);
+        const seconds = String(item.duration % 60).padStart(2, "0");
+        const hours = Math.floor(minutes / 60);
+        duration = hours
+          ? `${hours}:${String(minutes % 60).padStart(2, "0")}:${seconds}`
+          : `${minutes}:${seconds}`;
+      }
+      const subtitle = [item.author?.name, item.summary, duration, plays]
+        .filter(Boolean).join(" · ");
+      if (subtitle) details.append(makeElement("span", "search-result-subtitle", subtitle));
       button.append(details);
       button.addEventListener("click", () => {
         if (busy) return;
@@ -611,7 +613,7 @@ async function searchInput() {
         homeButton.title = t("backToCandidates");
         homeButton.setAttribute("aria-label", homeButton.title);
         updateInputActions();
-        parseInput(item.url, platform.name);
+        parseInput(item.url, item.platform.name, item.candidate_id);
       });
       platformSearchResults.append(button);
     }

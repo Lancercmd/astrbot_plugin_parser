@@ -15,7 +15,10 @@ from bilibili_api.video import Video
 
 from astrbot.api import logger
 
-from ...models import SearchResult
+from ...downloaders import AiohttpDownloader
+from ...models import Author, ImageContent, Platform, Post
+from ...utils.counts import parse_count
+from ...utils.time import parse_duration
 from .common import WEB_BASE_URL
 from .login import BilibiliLogin
 
@@ -29,6 +32,9 @@ class BilibiliApiClient:
         login: BilibiliLogin,
         headers: dict[str, str],
         retry_times: int,
+        *,
+        platform: Platform,
+        downloader: AiohttpDownloader,
     ) -> None:
         self._session_provider = session_provider
         self.login = login
@@ -36,6 +42,8 @@ class BilibiliApiClient:
         self.retry_times = max(1, retry_times)
         self.search_api = "https://api.bilibili.com/x/web-interface/search/type"
         self._search_ready = False
+        self.platform = platform
+        self.downloader = downloader
 
     @property
     def session(self) -> ClientSession:
@@ -44,17 +52,19 @@ class BilibiliApiClient:
 
     async def search_videos(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search Bilibili videos and normalize the result items.
 
         Args:
             keyword: Search phrase.
             page: One-based result page.
-            count: Maximum number of results to return.
+            count: Requested batch size. Bilibili returns its default page size.
 
         Returns:
             Normalized Bilibili video search results.
         """
+        if count < 1:
+            return []
         params = {"search_type": "video", "keyword": keyword, "page": page}
         headers = dict(self.headers)
         headers["Referer"] = f"https://search.bilibili.com/all?keyword={quote(keyword)}"
@@ -101,34 +111,47 @@ class BilibiliApiClient:
             if not isinstance(rows, list):
                 return []
             results = []
-            for row in rows[:count]:
+            for row in rows:
                 if not isinstance(row, dict):
                     continue
                 if video_id := str(row.get("bvid") or "").strip():
                     cover = str(row.get("pic") or "").strip()
+                    mid = parse_count(row.get("mid"))
                     if cover.startswith("//"):
                         cover = "https:" + cover
                     results.append(
-                        SearchResult(
-                            platform="bilibili",
-                            item_id=video_id,
+                        Post(
+                            platform=self.platform,
+                            contents=None,
+                            source_id=video_id,
                             title=self._plain_text(row.get("title")),
                             url=str(
                                 row.get("arcurl") or f"{WEB_BASE_URL}/video/{video_id}"
                             ),
-                            subtitle=" · ".join(
-                                value
-                                for value in (
-                                    str(row.get("author") or ""),
-                                    str(row.get("duration") or ""),
-                                    self._format_count(row.get("play")),
+                            cover=ImageContent(
+                                self.downloader.download(
+                                    cover,
+                                    default_suffix=".jpg",
+                                    headers={
+                                        **self.headers,
+                                        "Referer": "https://search.bilibili.com",
+                                    },
                                 )
-                                if value
-                            ),
-                            thumbnail=cover,
-                            author=str(row.get("author") or "").strip(),
-                            duration=str(row.get("duration") or "0:00"),
-                            play_count=self._safe_int(row.get("play")),
+                            )
+                            if cover
+                            else None,
+                            author=Author(
+                                author,
+                                source_id=str(mid) if mid else None,
+                                profile_url=f"https://space.bilibili.com/{mid}"
+                                if mid
+                                else None,
+                            )
+                            if (author := str(row.get("author") or "").strip())
+                            else None,
+                            duration=parse_duration(row.get("duration")),
+                            view_count=parse_count(row.get("play")),
+                            favorite_count=parse_count(row.get("favorites")),
                         )
                     )
             return results
@@ -214,21 +237,3 @@ class BilibiliApiClient:
     @staticmethod
     def _plain_text(value: Any) -> str:
         return html.unescape(re.sub(r"<[^>]+>", "", str(value or "")))
-
-    @staticmethod
-    def _safe_int(value: Any) -> int:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return 0
-
-    @classmethod
-    def _format_count(cls, value: Any) -> str:
-        count = cls._safe_int(value)
-        if count <= 0:
-            return ""
-        if count >= 10000:
-            return f"{count / 10000:.1f}万播放"
-        if count >= 1000:
-            return f"{count / 1000:.1f}k播放"
-        return f"{count}播放"

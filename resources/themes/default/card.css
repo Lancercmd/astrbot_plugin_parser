@@ -1,0 +1,91 @@
+* { box-sizing: border-box; }
+body { margin: 0; }
+.page {
+    padding: 25px; background: white; color: #333;
+    font-size: 24px; line-height: 1.25; overflow-wrap: anywhere;
+}
+.block { margin-bottom: 15px; }
+.block:last-child { margin-bottom: 0; }
+.header { display: flex; align-items: center; gap: 15px; min-height: 80px; }
+.identity { flex: 1; min-width: 0; }
+.header .avatar { width: 80px; height: 80px; }
+.avatar { display: block; flex: none; border-radius: 50%; object-fit: cover; background: #c8d6df; }
+.logo { display: block; flex: none; max-width: 100px; max-height: 80px; object-fit: contain; }
+.header .name { font-size: 28px; line-height: 35px; color: #007aff; }
+.header .name + .meta { margin-top: 5px; }
+.meta, figcaption { font-size: 24px; line-height: 30px; color: #888; }
+.post-stats { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 18px; }
+.post-interactions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 18px; margin-left: auto; }
+.post-interaction { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.post-interaction svg { flex: none; }
+h1 { margin: 0; font-size: 30px; line-height: 38px; font-weight: 400; }
+h2 { margin: 0; font-size: 24px; }
+.copy, .markdown pre, .comment-body, td, th, figcaption { white-space: pre-wrap; }
+.image-description { font-size: 22px; line-height: 1.45; color: #666; white-space: pre-wrap; overflow-wrap: anywhere; }
+.copy.video-summary { line-height: 1.5; }
+.markdown blockquote, .repost { background: #f1f6f9; padding: 10px 14px; border-left: 4px solid #6994ab; }
+.media { display: block; max-width: 100%; margin: 0 auto; }
+figure { margin: 0; }
+.photo { padding: 4px 0; }
+.gallery { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; }
+.gallery-tile {
+    position: relative; min-width: 0; aspect-ratio: 1; overflow: hidden;
+    background: #e1e8ef;
+}
+.gallery-tile img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.gallery-more, .gallery-play {
+    position: absolute; display: flex; align-items: center; justify-content: center;
+    color: #fff; background: rgba(0, 0, 0, .55);
+}
+.gallery-more { inset: 0; font-size: 40px; font-weight: 700; }
+.gallery-play { bottom: 8px; right: 8px; width: 34px; height: 34px; border-radius: 50%; }
+figcaption { margin-top: 6px; }
+.video { position: relative; width: fit-content; max-width: 100%; margin: 0 auto; }
+blockquote.quote { margin: 0; }
+.play {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: 58px; height: 58px; border-radius: 50%; background: rgba(15, 35, 51, .72);
+}
+.play i {
+    position: absolute; top: 17px; left: 24px; width: 0; height: 0;
+    border-top: 12px solid transparent; border-bottom: 12px solid transparent;
+    border-left: 18px solid white;
+}
+.video-placeholder { padding: 12px 14px; border-radius: 8px; background: #edf3f6; }
+.markdown pre {
+    margin: 0; padding: 12px 14px; background: #edf2f6; border-radius: 8px; tab-size: 4;
+    font-family: Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+    font-size: 18px; overflow-wrap: anywhere;
+}
+table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 18px; }
+th, td { border: 1px solid #bdcdd9; padding: 5px 8px; text-align: left; vertical-align: top; }
+th { background: #e1ecf3; }
+.comment-title {
+    border-top: 1px solid #ebeef2; padding: 21px 22px 0 12px;
+    font-size: 22px; line-height: 28px; font-weight: 400;
+}
+.comment { display: flex; gap: 12px; padding: 0 22px; position: relative; }
+.comment-separated { padding-top: 13px; }
+.comment-separated::before {
+    content: ""; position: absolute; top: 0; left: 70px; right: 22px;
+    border-top: 1px solid #ebeef2;
+}
+.block:last-child .comment { padding-bottom: 16px; }
+.comment .avatar { width: 36px; height: 36px; background: #c8c8c8; }
+.reply { margin-left: 48px; }
+.reply .avatar { width: 26px; height: 26px; }
+.comment-content { flex: 1; min-width: 0; }
+.comment .name { font-size: 22px; line-height: 28px; color: #415066; }
+.comment-body, .comment-details { margin-top: 6px; }
+.comment-details { font-size: 18px; line-height: 23px; color: #59697d; }
+.likes { display: inline-block; white-space: nowrap; }
+.likes-with-details { margin-left: 14px; }
+.heart {
+    display: inline-block; font: 18px "Segoe UI Symbol", "DejaVu Sans", sans-serif;
+    color: #6e6e6e; margin-right: 5px;
+}
+.comment-pictures { display: flex; flex-wrap: wrap; gap: 8px; align-items: start; margin-top: 6px; }
+.comment-pictures img, .block-sticker { border-radius: 6px; max-width: 100%; }
+.comment-pictures img { height: auto; }
+.inline-sticker { vertical-align: middle; }
+.block-sticker { display: block; margin: 4px 0; }

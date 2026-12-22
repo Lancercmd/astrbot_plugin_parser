@@ -24,7 +24,7 @@ from astrbot.api.web import (
     stream_response,
 )
 from astrbot.core import file_token_service
-from astrbot.core.utils.media_utils import detect_image_mime_type
+from astrbot.core.utils.media_utils import MEDIA_MIME_EXTENSIONS
 
 from .config import PluginConfig
 from .exception import (
@@ -37,123 +37,227 @@ from .exception import (
 )
 from .models import (
     AudioContent,
-    CodeBlockContent,
     Comment,
     FileContent,
-    GraphicsContent,
     ImageContent,
     LinkContent,
     LivePhotoContent,
+    LiveRoomContent,
     LoginStatus,
-    MathContent,
+    MarkdownContent,
+    MediaContent,
     MediaSource,
-    ParseResult,
     Platform,
     PollContent,
-    QuoteContent,
-    SearchResult,
+    Post,
+    PostReferenceContent,
     StickerContent,
-    TableContent,
     TextContent,
     VideoContent,
 )
 from .parsers import BaseParser
+from .public_api import serialize_post
 from .service import ParserService
+from .utils.counts import interaction_count_labels
+from .utils.gallery import iter_content_items
+from .utils.markdown import render_markdown
 from .utils.time import get_friendly_time
 
 _PARSE_JOB_TIMEOUT = 180
 _SEARCH_THUMBNAIL_TIMEOUT = 5
-_SEARCH_PAGE_SIZE = 12
-_MAX_SEARCH_THUMBNAILS = 64 * _SEARCH_PAGE_SIZE
+_MAX_SEARCH_CANDIDATES = 768
 
 _MEDIA_TYPES = {
     AudioContent: "audio",
     LivePhotoContent: "video",
     FileContent: "file",
-    GraphicsContent: "image",
     ImageContent: "image",
     VideoContent: "video",
 }
+_PREVIEW_KINDS = {"image", "audio", "video"}
 
 
 @dataclass(slots=True)
-class WebMedia:
-    """Track the publication state of a content item in the plugin view."""
+class WebAsset:
+    """Track one file shared by all view items using the same source."""
 
-    kind: str
-    content: TextContent | MathContent | CodeBlockContent | TableContent | MediaSource
+    source: MediaSource
     status: str = "pending"
-    preview_url: str | None = None
     path: Path | None = None
-    cover: int | None = None
     error: str | None = None
     size_bytes: int | None = None
 
     @property
     def name(self) -> str | None:
-        """Return the attachment name or the name of the published file."""
-        name = self.content.name if isinstance(self.content, FileContent) else None
-        return self.path.name if self.path is not None and not name else name
+        """Return the suggested filename for the attachment."""
+        return self.source.download_filename or (
+            self.path.name if self.path is not None else None
+        )
+
+
+@dataclass(slots=True)
+class WebItem:
+    """Describe a position in the view's indexed item table."""
+
+    kind: str
+    fields: dict[str, object] = field(default_factory=dict)
+    cover: int | None = None
+    asset: WebAsset | None = None
+    preview_url: str | None = None
+    preview_failed: bool = False
+
+    @classmethod
+    def from_content(
+        cls,
+        content: TextContent
+        | MarkdownContent
+        | LinkContent
+        | LiveRoomContent
+        | MediaContent,
+        *,
+        cover: int | None = None,
+        keyframe: int | None = None,
+    ) -> "WebItem":
+        """Build the view fields for a parsed component.
+
+        Args:
+            content: Component to display.
+            cover: Index of the picture used as a preview.
+            keyframe: Index of a live room's current frame.
+
+        Returns:
+            The display item, ready to associate with an asset if needed.
+        """
+        if isinstance(content, TextContent):
+            return cls("text", {"text": content.text})
+        if isinstance(content, MarkdownContent):
+            return cls(
+                "markdown",
+                {"text": content.text, "html": "".join(render_markdown(content.text))},
+            )
+        if isinstance(content, LinkContent):
+            return cls(
+                "link",
+                {
+                    "title": content.title,
+                    "link_url": content.url,
+                    "description": content.description,
+                },
+                cover=cover,
+            )
+        if isinstance(content, LiveRoomContent):
+            return cls(
+                "live_room",
+                {
+                    "live_status": content.status,
+                    "viewer_count": content.viewer_count,
+                    "viewer_label": content.viewer_label,
+                    "categories": content.categories,
+                    "tags": content.tags,
+                    "keyframe": keyframe,
+                },
+                cover=cover,
+            )
+
+        fields: dict[str, object] = {}
+        if (
+            isinstance(content, (ImageContent, VideoContent))
+            and content.dimensions is not None
+        ):
+            fields["width"], fields["height"] = content.dimensions
+        if isinstance(content, ImageContent):
+            fields["alt"] = content.alt
+        if isinstance(content, (AudioContent, VideoContent)):
+            fields["title"] = content.title
+        if isinstance(content, (AudioContent, LivePhotoContent, VideoContent)):
+            duration = content.duration
+            if duration > 0 and isfinite(duration):
+                fields["duration"] = duration
+        if isinstance(content, (AudioContent, FileContent, ImageContent, VideoContent)):
+            fields["description"] = content.description
+        if isinstance(content, AudioContent) and content.transcript:
+            fields["transcript"] = content.transcript
+        if isinstance(content, VideoContent):
+            if content.chapters:
+                fields["chapters"] = [asdict(chapter) for chapter in content.chapters]
+            if content.subtitle_tracks:
+                fields["subtitle_tracks"] = [
+                    {
+                        "language": track.language,
+                        "format": track.format,
+                        "url": track.source.url or None,
+                        "automatic": track.automatic,
+                        "name": track.name,
+                    }
+                    for track in content.subtitle_tracks
+                ]
+            fields["ai_summary"] = content.ai_summary
+            if content.view_count is not None:
+                fields["view_count"] = content.view_count
+        return cls(_MEDIA_TYPES.get(type(content), "file"), fields, cover=cover)
+
+    def can_preview(self, path: Path) -> bool:
+        """Check whether a loaded file matches this item's browser preview.
+
+        Args:
+            path: The resolved path to the loaded file.
+
+        Returns:
+            Whether the file can be exposed through a preview URL.
+        """
+        if self.asset is None or self.kind not in _PREVIEW_KINDS:
+            return False
+        suffix = self.asset.source.format
+        if suffix == "m4a" and self.kind == "audio":
+            return True
+        mime = guess_type(f"media.{suffix}" if suffix else path.name)[0]
+        if suffix:
+            mime = next(
+                (
+                    media_mime
+                    for media_mime, extension in MEDIA_MIME_EXTENSIONS.items()
+                    if extension == f".{suffix}"
+                    and media_mime.startswith(f"{self.kind}/")
+                ),
+                mime,
+            )
+        return bool(
+            mime and mime.startswith(f"{self.kind}/") and mime != "image/svg+xml"
+        )
 
     @property
     def preview_status(self) -> str:
-        """Return the browser preview state independently of file availability."""
-        if self.kind not in {"image", "audio", "video"}:
+        """Report preview availability for this view item."""
+        if self.asset is None or self.kind not in _PREVIEW_KINDS:
             return "unavailable"
-        if self.status == "ready" and not self.preview_url:
-            return "unavailable"
-        return self.status
+        if self.asset.status != "ready":
+            return self.asset.status
+        if self.preview_failed:
+            return "failed"
+        return "ready" if self.preview_url else "unavailable"
 
     def to_payload(self) -> dict:
-        """Serialize the item for the plugin view."""
-        content = self.content
-        dimensions = (
-            content.dimensions
-            if isinstance(content, (ImageContent, GraphicsContent, VideoContent))
-            else None
-        )
-        playback = (
-            content if isinstance(content, (AudioContent, VideoContent)) else None
-        )
-        duration = playback.duration if playback is not None else 0
-        payload = {
+        """Combine the item's display fields with its current file state."""
+        asset = self.asset
+        ready = asset is not None and asset.status == "ready"
+        return {
             "kind": self.kind,
-            "text": (
-                content.plain_text
-                if isinstance(content, (MathContent, TableContent))
-                else content.text
-                if isinstance(content, (TextContent, CodeBlockContent, GraphicsContent))
-                else None
-            ),
-            "alt": content.alt
-            if isinstance(content, (ImageContent, GraphicsContent))
-            else None,
-            "status": self.status,
+            "text": None,
+            "alt": None,
+            "status": asset.status if asset is not None else "ready",
             "preview_status": self.preview_status,
-            "name": self.name,
-            "url": self.preview_url,
+            "name": asset.name if asset is not None else None,
+            "url": self.preview_url if ready else None,
             "cover": self.cover,
-            "error": self.error,
-            "title": playback.title if playback is not None else None,
-            "duration": duration if duration > 0 and isfinite(duration) else None,
-            "width": dimensions[0] if dimensions is not None else None,
-            "height": dimensions[1] if dimensions is not None else None,
-            "artists": content.artists if isinstance(content, AudioContent) else None,
-            "album": content.album if isinstance(content, AudioContent) else None,
-            "size_bytes": self.size_bytes,
+            "error": asset.error if asset is not None else None,
+            "title": None,
+            "duration": None,
+            "width": None,
+            "height": None,
+            "format": asset.source.format if asset is not None and ready else None,
+            "size_bytes": asset.size_bytes if asset is not None else None,
+            **self.fields,
         }
-        if isinstance(content, MathContent):
-            payload.update(latex=content.latex, display=content.display)
-        elif isinstance(content, CodeBlockContent):
-            payload["language"] = content.language
-        elif isinstance(content, TableContent):
-            payload.update(headers=content.headers, rows=content.rows)
-        elif isinstance(content, TextContent) and content.inline_parts:
-            payload["inline_parts"] = [
-                part if isinstance(part, str) else {"latex": part.latex}
-                for part in content.inline_parts
-            ]
-        return payload
 
 
 @dataclass(slots=True)
@@ -162,15 +266,18 @@ class ParseJob:
     status: str = "parsing"
     result: dict | None = None
     error: str | None = None
-    media: list[WebMedia] = field(default_factory=list)
+    items: list[WebItem] = field(default_factory=list)
+    assets: dict[MediaSource, WebAsset] = field(default_factory=dict)
     task: asyncio.Task[None] | None = None
     expires: float = 0
 
 
 @dataclass(frozen=True, slots=True)
-class SearchThumbnail:
+class SearchEntry:
+    """Keep a search post available to its owner for preview and selection."""
+
     owner: str | None
-    result: SearchResult
+    post: Post
     expires: float
 
 
@@ -181,7 +288,7 @@ class WebController:
         self.config = config
         self.service = service
         self.jobs: dict[str, ParseJob] = {}
-        self._search_thumbnails: OrderedDict[str, SearchThumbnail] = OrderedDict()
+        self._search_candidates: OrderedDict[str, SearchEntry] = OrderedDict()
         routes = (
             ("/platforms", self.platforms, ["GET"], "List parsers"),
             (
@@ -217,7 +324,7 @@ class WebController:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.jobs.clear()
-        self._search_thumbnails.clear()
+        self._search_candidates.clear()
 
     async def platforms(self):
         """List active parsers or the full catalog for platform management.
@@ -328,6 +435,7 @@ class WebController:
         )
 
     async def search(self):
+        """Return search candidates with metadata fields for the view to format."""
         payload = await request.json(default={})
         if not isinstance(payload, dict):
             return error_response("invalidInput", status_code=400)
@@ -347,55 +455,64 @@ class WebController:
         if platform not in {item.name for item in self.service.searchable_platforms()}:
             return error_response("unsupported", status_code=400)
         try:
-            results = await self.service.search(
-                platform, keyword.strip(), page=page, count=_SEARCH_PAGE_SIZE
+            posts = await self.service.search(
+                platform,
+                keyword.strip(),
+                page=page,
+                count=self.config.collection.search_count,
             )
         except Exception:
             logger.exception("Parser search failed for %s", platform)
             return error_response("requestFailed", status_code=502)
         now = monotonic()
-        thumbnails = self._search_thumbnails
-        while thumbnails and next(iter(thumbnails.values())).expires <= now:
-            thumbnails.popitem(last=False)
+        candidates = self._search_candidates
+        while candidates and next(iter(candidates.values())).expires <= now:
+            candidates.popitem(last=False)
 
         items = []
-        for result in results:
-            item = result.to_dict()
-            if result.thumbnail_via_server and result.thumbnail:
-                if len(thumbnails) >= _MAX_SEARCH_THUMBNAILS:
-                    thumbnails.popitem(last=False)
-                key = uuid4().hex
-                thumbnails[key] = SearchThumbnail(
-                    request.username, result, now + self.config.result_ttl
-                )
-                item["thumbnail"] = ""
-                item["thumbnail_id"] = key
-            items.append(item)
+        for post in posts:
+            assets = {}
+            item = serialize_post(post, assets)
+            for asset in assets.values():
+                asset["url"] = None
+            if len(candidates) >= _MAX_SEARCH_CANDIDATES:
+                candidates.popitem(last=False)
+            key = uuid4().hex
+            candidates[key] = SearchEntry(
+                request.username, post, now + self.config.result_ttl
+            )
+            items.append({**item, "candidate_id": key})
         return json_response(items)
 
     async def search_thumbnail(self):
         """Publish a preview for a cover from the caller's search results."""
-        thumbnail = self._search_thumbnails.get(request.query.get("id", ""))
+        candidate = self._search_candidates.get(request.query.get("id", ""))
         if (
-            thumbnail is None
-            or thumbnail.owner != request.username
-            or thumbnail.expires <= monotonic()
+            candidate is None
+            or candidate.owner != request.username
+            or candidate.expires <= monotonic()
+            or candidate.post.cover is None
         ):
             return error_response("expiredResult", status_code=404)
 
         try:
-            update = await self.service.load_search_thumbnail(
-                thumbnail.result, timeout=_SEARCH_THUMBNAIL_TIMEOUT
-            )
+            async with aclosing(
+                self.service.load_media(
+                    sources=(candidate.post.cover.source,),
+                    timeout=_SEARCH_THUMBNAIL_TIMEOUT,
+                )
+            ) as updates:
+                update = await anext(updates, None)
             if update is not None and update.path is not None:
-                media = WebMedia("image", update.source)
-                await self._publish_media(media, update.path, update.size_bytes)
-                if media.preview_url:
+                asset = WebAsset(update.source)
+                item = WebItem("image", asset=asset)
+                await self._publish_asset(asset, [item], update.path, update.size_bytes)
+                if item.preview_url:
                     return json_response(
                         {
-                            "status": media.status,
-                            "preview_status": media.preview_status,
-                            "url": media.preview_url,
+                            "status": asset.status,
+                            "preview_status": item.preview_status,
+                            "url": item.preview_url,
                         }
                     )
         except Exception as exc:
@@ -420,6 +537,17 @@ class WebController:
             return error_response("unsupported", status_code=400)
 
         now = monotonic()
+        selection = payload.get("candidate_id")
+        candidate = None
+        if selection is not None:
+            if not isinstance(selection, str):
+                return error_response("invalidInput", status_code=400)
+            candidate = self._search_candidates.get(selection)
+            if candidate is not None and (
+                candidate.owner != request.username or candidate.expires <= now
+            ):
+                candidate = None
+
         self.jobs = {
             key: job
             for key, job in self.jobs.items()
@@ -434,7 +562,14 @@ class WebController:
         key = uuid4().hex
         job = ParseJob(owner=request.username)
         self.jobs[key] = job
-        job.task = asyncio.create_task(self._parse_job(job, text.strip(), platform))
+        job.task = asyncio.create_task(
+            self._parse_job(
+                job,
+                text.strip(),
+                platform,
+                candidate=candidate.post if candidate else None,
+            )
+        )
         return json_response({"id": key})
 
     async def samples(self):
@@ -482,194 +617,208 @@ class WebController:
                 "status": job.status,
                 "result": job.result,
                 "error": job.error,
-                "media": [item.to_payload() for item in job.media],
+                "media": [item.to_payload() for item in job.items],
             }
         )
 
     async def download(self):
         job = self._current_job()
         index = request.query.get("item", -1, type=int)
-        if job is None or not 0 <= index < len(job.media):
+        if job is None or not 0 <= index < len(job.items):
             return error_response("expiredResult", status_code=404)
-        item = job.media[index]
-        if item.path is None or not item.path.is_file():
+        asset = job.items[index].asset
+        if asset is None or asset.path is None or not asset.path.is_file():
             return error_response("mediaUnavailable", status_code=404)
-        return file_response(item.path, filename=item.name or item.path.name)
+        return file_response(asset.path, filename=asset.name or asset.path.name)
 
     async def _parse_job(
-        self, job: ParseJob, text: str, platform: str | None = None
+        self,
+        job: ParseJob,
+        text: str,
+        platform: str | None = None,
+        *,
+        candidate: Post | None = None,
     ) -> None:
-        media_by_source: dict[MediaSource, list[WebMedia]] = {}
+        items_by_source: dict[MediaSource, list[WebItem]] = {}
         sticker_indexes: dict[MediaSource, int] = {}
         now = time()
 
-        def add_media(item: WebMedia) -> int:
-            index = len(job.media)
-            job.media.append(item)
-            if item.status == "pending" and isinstance(item.content, MediaSource):
-                media_by_source.setdefault(item.content.origin, []).append(item)
+        def add_item(item: WebItem, source: MediaSource | None = None) -> int:
+            index = len(job.items)
+            job.items.append(item)
+            if source is not None:
+                if (asset := job.assets.get(source)) is None:
+                    asset = job.assets[source] = WebAsset(source)
+                item.asset = asset
+                items_by_source.setdefault(source, []).append(item)
             return index
 
+        def add_image(image: ImageContent | MediaSource | None) -> int | None:
+            if isinstance(image, ImageContent):
+                return add_item(WebItem.from_content(image), image.source)
+            return add_item(WebItem("image"), image) if image is not None else None
+
+        def add_content_media(content: MediaContent) -> int:
+            cover = None
+            if isinstance(content, (VideoContent, AudioContent)):
+                cover = add_image(content.cover)
+            elif isinstance(content, LivePhotoContent):
+                cover = add_image(content.preview)
+            return add_item(WebItem.from_content(content, cover=cover), content.source)
+
         def serialize_comment(comment: Comment) -> dict:
-            body = []
-            for part in comment.body:
+            contents = []
+            for part in iter_content_items(comment.contents):
                 if isinstance(part, StickerContent):
-                    source = part.source.origin
+                    source = part.source
                     if (sticker := sticker_indexes.get(source)) is None:
-                        sticker = add_media(WebMedia("image", source))
+                        sticker = add_item(WebItem("image"), source)
                         sticker_indexes[source] = sticker
-                    body.append(
+                    contents.append(
                         {
-                            "text": part.fallback_text,
-                            "image": sticker,
-                            "layout": part.layout,
+                            "text": part.alt,
+                            "media": sticker,
+                            "layout": "block" if part.block else "inline",
                         }
                     )
-                else:
-                    body.append({"text": part.text})
+                elif isinstance(part, TextContent):
+                    contents.append({"text": part.text})
+                elif isinstance(part, MediaContent):
+                    contents.append({"media": add_content_media(part)})
             return {
                 "author": comment.author,
-                "text": comment.text,
                 "timestamp": comment.timestamp,
                 "timestamp_display": get_friendly_time(
                     comment.timestamp, self.config.timezone, now=now
                 ),
                 "like_count": comment.like_count,
-                "avatar": add_media(WebMedia("image", comment.avatar.origin))
-                if comment.avatar is not None
-                else None,
-                "pictures": [
-                    add_media(WebMedia("image", picture.origin))
-                    for picture in comment.pictures
-                ],
-                "body": body,
-                "replies": [serialize_comment(reply) for reply in comment.replies],
+                "avatar": add_image(comment.avatar),
+                "contents": contents,
+                "replies": [],
                 "reply_count": comment.reply_count,
                 "location": comment.location,
                 "device": comment.device,
-                "reply_to": comment.reply_to,
+                "source_id": comment.source_id,
+                "reply_id": comment.reply_id,
+                "reply_name": comment.reply_name,
                 "pinned": comment.pinned,
                 "author_liked": comment.author_liked,
             }
 
-        async def serialize(result: ParseResult) -> dict:
-            replacements: dict[int, WebMedia] = {}
-            for group in result.send_groups:
-                video = group.combined_video
-                if video is None:
-                    continue
-                # Leave part of the job's deadline for loading the individual clips.
-                timeout = min(
-                    self.config.network.download_timeout, _PARSE_JOB_TIMEOUT / 2
-                )
-                async with aclosing(
-                    self.service.load_media(result, sources=(video,), timeout=timeout)
-                ) as updates:
-                    combined = await anext(updates)
-                if combined.path is None:
-                    continue
-                item = WebMedia("video", video)
-                await self._publish_media(item, combined.path, combined.size_bytes)
-                if item.preview_url:
-                    replacements.update(
-                        (id(clip), item)
-                        for clip in group.contents
-                        if isinstance(clip, LivePhotoContent)
-                    )
-
+        def serialize_preview(post: Post, *, include_reference: bool = True) -> dict:
             author = None
-            if result.author:
+            if post.author:
                 author = {
-                    "name": result.author.name,
-                    "avatar": (
-                        add_media(WebMedia("image", result.author.avatar.origin))
-                        if result.author.avatar is not None
-                        else None
-                    ),
+                    "name": post.author.name,
+                    "avatar": add_image(post.author.avatar),
+                    "source_id": post.author.source_id,
+                    "profile_url": post.author.profile_url,
                 }
 
             indexes = []
-            added: set[int] = set()
-            for content in result.contents:
-                if (replacement := replacements.get(id(content))) is not None:
-                    if id(replacement) not in added:
-                        video = replacement.content
-                        if isinstance(video, VideoContent) and video.cover is not None:
-                            replacement.cover = add_media(
-                                WebMedia("image", video.cover)
-                            )
-                        indexes.append(add_media(replacement))
-                        added.add(id(replacement))
-                    continue
-                if isinstance(content, TextContent):
-                    indexes.append(add_media(WebMedia("text", content, status="ready")))
-                    continue
-                if isinstance(content, (MathContent, CodeBlockContent)):
-                    kind = "math" if isinstance(content, MathContent) else "code"
-                    indexes.append(add_media(WebMedia(kind, content, status="ready")))
-                    continue
-                if isinstance(content, TableContent):
-                    indexes.append(
-                        add_media(WebMedia("table", content, status="ready"))
-                    )
-                    continue
-                if isinstance(
-                    content, (LinkContent, PollContent, QuoteContent, StickerContent)
-                ):
-                    text = (
-                        content.fallback_text
-                        if isinstance(content, StickerContent)
-                        else content.plain_text
-                    )
-                    if isinstance(content, LinkContent) and content.preview is not None:
+            cover_index = None
+            for content in iter_content_items(post.contents or ()):
+                if isinstance(content, PostReferenceContent):
+                    if include_reference or content.is_embedded:
+                        referenced = serialize_preview(
+                            content.post,
+                            include_reference=include_reference and content.is_embedded,
+                        )
                         indexes.append(
-                            add_media(
-                                WebMedia(
-                                    "image", GraphicsContent(content.preview, text=text)
+                            add_item(
+                                WebItem(
+                                    "post_reference",
+                                    {"relation": content.relation, "post": referenced},
                                 )
                             )
                         )
-                    else:
-                        indexes.append(
-                            add_media(
-                                WebMedia("text", TextContent(text), status="ready")
+                    continue
+                if isinstance(content, (TextContent, MarkdownContent)):
+                    indexes.append(add_item(WebItem.from_content(content)))
+                    continue
+                if isinstance(content, LinkContent):
+                    indexes.append(
+                        add_item(
+                            WebItem.from_content(
+                                content, cover=add_image(content.preview)
                             )
                         )
+                    )
                     continue
-                if not isinstance(content, MediaSource):
+                if isinstance(content, (PollContent, StickerContent)):
+                    text = (
+                        content.alt
+                        if isinstance(content, StickerContent)
+                        else content.plain_text
+                    )
+                    indexes.append(add_item(WebItem("text", {"text": text})))
                     continue
-                item = WebMedia(_MEDIA_TYPES.get(type(content), "file"), content)
-                if isinstance(content, (VideoContent, AudioContent)):
-                    if content.cover is not None:
-                        item.cover = add_media(WebMedia("image", content.cover.origin))
-                if (
-                    isinstance(content, LivePhotoContent)
-                    and content.preview is not None
-                ):
-                    item.cover = add_media(WebMedia("image", content.preview))
-                indexes.append(add_media(item))
+                if isinstance(content, LiveRoomContent):
+                    indexes.append(
+                        add_item(
+                            WebItem.from_content(
+                                content,
+                                cover=add_image(content.cover),
+                                keyframe=add_image(content.keyframe),
+                            )
+                        )
+                    )
+                    continue
+                if isinstance(content, MediaContent):
+                    index = add_content_media(content)
+                    indexes.append(index)
+                    if (
+                        cover_index is None
+                        and isinstance(content, ImageContent)
+                        and post.cover is not None
+                        and content.source is post.cover.source
+                    ):
+                        cover_index = index
+
+            if cover_index is None:
+                cover_index = add_image(post.cover)
 
             return {
-                "platform": asdict(result.platform),
+                "platform": asdict(post.platform),
+                "source_id": post.source_id,
                 "author": author,
-                "title": result.title,
-                "text": result.text,
-                "timestamp": result.timestamp,
-                "url": result.url,
+                "title": post.title,
+                "timestamp": post.timestamp,
+                "updated_at": post.updated_at,
+                "tags": list(post.tags),
+                "url": post.url,
+                "cover": cover_index,
                 "items": indexes,
-                "repost": await serialize(result.repost) if result.repost else None,
-                "comments": [serialize_comment(comment) for comment in result.comments],
-                "comment_count": result.comment_count,
+                "comments": [
+                    {
+                        **serialize_comment(comment),
+                        "replies": [
+                            serialize_comment(reply) for reply in comment.replies
+                        ],
+                    }
+                    for comment in post.comments
+                ],
+                "comment_count": post.comment_count,
+                "view_count": post.view_count,
+                "like_count": post.like_count,
+                "favorite_count": post.favorite_count,
+                "share_count": post.share_count,
+                "approximate_counts": interaction_count_labels(
+                    post.extra.get("approximate_counts")
+                ),
             }
 
         try:
             async with asyncio.timeout(_PARSE_JOB_TIMEOUT):
-                result = await self.service.parse_url(text, platform_name=platform)
-                job.result = await serialize(result)
-                if media_by_source:
+                if candidate is None:
+                    post = await self.service.parse_url(text, platform_name=platform)
+                else:
+                    post = await self.service.parse_search_result(candidate)
+                job.result = serialize_preview(post)
+                if job.assets:
                     job.status = "media"
                     async with aclosing(
-                        self.service.load_media(result, sources=media_by_source)
+                        self.service.load_media(sources=job.assets)
                     ) as updates:
                         async for update in updates:
                             if update.error is not None and not isinstance(
@@ -678,23 +827,24 @@ class WebController:
                                 cause = update.error.__cause__ or update.error
                                 logger.warning(
                                     "Parser WebUI could not load %s media (%s)",
-                                    result.platform.name,
+                                    post.platform.name,
                                     type(cause).__name__,
                                 )
-                            for item in media_by_source[update.source]:
-                                if update.path is not None:
-                                    await self._publish_media(
-                                        item, update.path, update.size_bytes
-                                    )
-                                else:
-                                    item.status = "failed"
-                                    item.error = (
-                                        "limit"
-                                        if isinstance(
-                                            update.error, DownloadLimitException
-                                        )
-                                        else "mediaUnavailable"
-                                    )
+                            asset = job.assets[update.source]
+                            if update.path is not None:
+                                await self._publish_asset(
+                                    asset,
+                                    items_by_source[update.source],
+                                    update.path,
+                                    update.size_bytes,
+                                )
+                            else:
+                                asset.status = "failed"
+                                asset.error = (
+                                    "limit"
+                                    if isinstance(update.error, DownloadLimitException)
+                                    else "mediaUnavailable"
+                                )
                 job.status = "done"
         except UnsupportedLinkError:
             job.error = "unsupported"
@@ -717,16 +867,16 @@ class WebController:
             )
             job.error = "parseFailed"
         finally:
-            for item in job.media:
-                if item.status == "pending":
-                    item.status = "failed"
-                    item.error = job.error or "mediaUnavailable"
+            for asset in job.assets.values():
+                if asset.status == "pending":
+                    asset.status = "failed"
+                    asset.error = job.error or "mediaUnavailable"
             if job.error:
                 job.status = "done" if job.result else "failed"
             job.expires = monotonic() + self.config.result_ttl
 
-    async def _publish_media(
-        self, item: WebMedia, path: Path, size_bytes: int | None
+    async def _publish_asset(
+        self, asset: WebAsset, items: list[WebItem], path: Path, size_bytes: int | None
     ) -> None:
         try:
             path = path.resolve(strict=True)
@@ -735,32 +885,37 @@ class WebController:
                 or not path.is_file()
             ):
                 raise FileNotFoundError
-            mime = guess_type(path.name)[0]
-            if item.kind == "image" and not mime:
-                mime = await asyncio.to_thread(
-                    detect_image_mime_type, path, default_mime_type=None
-                )
-            if (
-                item.kind in {"image", "audio", "video"}
-                and mime
-                and mime.startswith(f"{item.kind}/")
-                and mime != "image/svg+xml"
-            ):
-                token = await file_token_service.register_file(
-                    str(path), timeout=self.config.result_ttl + 180, single_use=False
-                )
-                item.preview_url = f"/api/v1/files/tokens/{token}"
-            item.path = path
-            item.size_bytes = size_bytes
-            item.status = "ready"
         except Exception as exc:
             logger.warning(
-                "Parser WebUI could not publish %s media (%s)",
-                item.kind,
+                "Parser WebUI could not publish a media file (%s)",
                 type(exc).__name__,
             )
-            item.status = "failed"
-            item.error = "mediaUnavailable"
+            asset.status = "failed"
+            asset.error = "mediaUnavailable"
+            return
+
+        try:
+            for item in items:
+                try:
+                    if item.can_preview(path):
+                        token = await file_token_service.register_file(
+                            str(path),
+                            timeout=self.config.result_ttl + 180,
+                            single_use=False,
+                        )
+                        item.preview_url = f"/api/v1/files/tokens/{token}"
+                except Exception as exc:
+                    logger.warning(
+                        "Parser WebUI could not publish %s preview (%s)",
+                        item.kind,
+                        type(exc).__name__,
+                    )
+                    item.preview_failed = True
+        finally:
+            # Publish the file and preview state in the same pollable update.
+            asset.path = path
+            asset.size_bytes = size_bytes
+            asset.status = "ready"
 
     async def check_login(self):
         """Verify the current platform credentials and return their status."""

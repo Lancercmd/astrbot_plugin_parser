@@ -2,7 +2,7 @@
 
 from contextlib import suppress
 from datetime import UTC, datetime
-from re import Match
+from re import Match, fullmatch
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
@@ -15,15 +15,19 @@ from ..models import (
     Author,
     Comment,
     Content,
+    GalleryContent,
     ImageContent,
     LinkContent,
-    ParseResult,
     Platform,
     PollContent,
     PollOption,
+    Post,
+    PostReferenceContent,
+    TextContent,
     VideoContent,
 )
-from ..utils.comments import fetch_comment_json, parse_comment_count
+from ..utils.comments import fetch_comment_json, parse_comment_count, parse_comment_id
+from ..utils.counts import parse_count
 from ..utils.url import is_trusted_https_url
 from .base import BaseParser, handle
 
@@ -63,7 +67,7 @@ class XParser(BaseParser):
             r"(?:[A-Za-z0-9_]+/)*status/(?P<id>[0-9]+)"
         ),
     )
-    async def _parse(self, searched: Match[str]) -> ParseResult:
+    async def _parse(self, searched: Match[str]) -> Post:
         post_id = searched["id"]
         try:
             async with self.session.get(
@@ -96,15 +100,28 @@ class XParser(BaseParser):
                 raise ParseException("帖子不存在或不可见")
             case _:
                 raise ParseException("FxTwitter 返回了无效的帖子数据")
-        if not (result.text or result.contents or result.repost):
+        match post.get("quote"):
+            case {"type": "status", "id": str(quote_id)} as quote if (
+                quote_id.isdecimal()
+            ):
+                quote_url = quote.get("url")
+                if not (
+                    isinstance(quote_url, str)
+                    and is_trusted_https_url(quote_url, _POST_DOMAINS)
+                ):
+                    quote_url = f"https://x.com/i/web/status/{quote_id}"
+                result.contents.append(
+                    PostReferenceContent(
+                        self._build_post(quote, quote_url), relation="quote"
+                    )
+                )
+        if not result.contents:
             raise ParseException("帖子没有可解析的内容")
-        result.comment_count = parse_comment_count(post.get("replies"))
         await self._add_comments(result, post_id)
-        return self._with_chat_text(result)
+        return result
 
-    async def _add_comments(self, result: ParseResult, post_id: str) -> None:
-        limit = self.cfg.rules.max_comments or 0
-        if limit <= 0 or result.comment_count == 0:
+    async def _add_comments(self, post: Post, post_id: str) -> None:
+        if self.cfg.collection.max_comments <= 0 or post.comment_count == 0:
             return
 
         payload = await fetch_comment_json(
@@ -133,7 +150,7 @@ class XParser(BaseParser):
             text = reply.get("text")
             text = text.strip() if isinstance(text, str) else ""
             pictures = tuple(
-                content.origin
+                content.source
                 for content in self._parse_media(reply.get("media"))
                 if isinstance(content, ImageContent)
             )
@@ -143,30 +160,37 @@ class XParser(BaseParser):
             author = author if isinstance(author, dict) else {}
             name = author.get("name") or author.get("screen_name")
             avatar = _trusted_media_url(author.get("avatar_url"))
-            result.comments.append(
+            post.comments.append(
                 Comment(
+                    source_id=parse_comment_id(reply.get("id")),
                     author=name if isinstance(name, str) else "无用户名",
-                    text=text,
+                    contents=(
+                        *((TextContent(text),) if text else ()),
+                        *(ImageContent(source) for source in pictures),
+                    ),
                     timestamp=parse_comment_count(reply.get("created_timestamp")),
                     like_count=parse_comment_count(reply.get("likes")),
                     reply_count=parse_comment_count(reply.get("replies")),
                     avatar=self.downloader.download(avatar, default_suffix=".jpg")
                     if avatar
                     else None,
-                    pictures=pictures,
                 )
             )
-            if len(result.comments) >= limit:
-                break
 
-    def _build_post(self, post: dict[str, Any], url: str) -> ParseResult:
+    def _build_post(self, post: dict[str, Any], url: str) -> Post:
         author = None
         if isinstance(user := post.get("author"), dict):
             avatar = _trusted_media_url(user.get("avatar_url"))
+            user_id = parse_count(user.get("id"))
+            handle = user.get("screen_name")
             author = Author(
-                user.get("name") or user.get("screen_name") or "无用户名",
+                user.get("name") or handle or "无用户名",
                 avatar=self.downloader.download(avatar, default_suffix=".jpg")
                 if avatar
+                else None,
+                source_id=str(user_id) if user_id else None,
+                profile_url=f"https://x.com/{handle}"
+                if isinstance(handle, str) and fullmatch(r"[A-Za-z0-9_]+", handle)
                 else None,
             )
 
@@ -181,31 +205,28 @@ class XParser(BaseParser):
                         ).timestamp()
                     )
 
-        repost = None
-        match post.get("quote"):
-            case {"type": "status", "id": str(quote_id)} as quote if (
-                quote_id.isdecimal()
-            ):
-                quote_url = quote.get("url")
-                if not (
-                    isinstance(quote_url, str)
-                    and is_trusted_https_url(quote_url, _POST_DOMAINS)
-                ):
-                    quote_url = f"https://x.com/i/web/status/{quote_id}"
-                repost = self._build_post(quote, quote_url)
-
         text = post.get("text")
-        contents = self._parse_media(post.get("media"))
+        media = self._parse_media(post.get("media"))
+        contents: list[Content] = (
+            [GalleryContent(tuple(media))] if len(media) > 1 else list(media)
+        )
+        if isinstance(text, str) and (text := text.strip()):
+            contents.insert(0, TextContent(text))
         contents.extend(self._parse_links(post.get("raw_text")))
         if poll := self._parse_poll(post.get("poll")):
             contents.append(poll)
-        return self.result(
-            text=text.strip() if isinstance(text, str) else "",
+        return Post(
+            platform=self.platform,
+            source_id=post.get("id"),
             author=author,
             timestamp=timestamp,
             url=url,
             contents=contents,
-            repost=repost,
+            view_count=parse_count(post.get("views")),
+            comment_count=parse_count(post.get("replies")),
+            like_count=parse_count(post.get("likes")),
+            favorite_count=parse_count(post.get("bookmarks")),
+            share_count=parse_count(post.get("retweets")),
         )
 
     @staticmethod
@@ -238,7 +259,9 @@ class XParser(BaseParser):
                     links.append(
                         LinkContent(
                             url,
-                            title if isinstance(title, str) and title != url else "",
+                            title=title
+                            if isinstance(title, str) and title != url
+                            else "",
                         )
                     )
                     seen.add(url)
@@ -251,7 +274,7 @@ class XParser(BaseParser):
         ):
             return None
         options = tuple(
-            PollOption(label.strip(), parse_comment_count(choice.get("count")))
+            PollOption(label.strip(), votes=parse_comment_count(choice.get("count")))
             for choice in choices
             if isinstance(choice, dict)
             and isinstance(label := choice.get("label"), str)
@@ -273,13 +296,13 @@ class XParser(BaseParser):
             close_at=ends_at if isinstance(ends_at, str) and ends_at else None,
         )
 
-    def _parse_media(self, media: object) -> list[Content]:
+    def _parse_media(self, media: object) -> list[ImageContent | VideoContent]:
         if not isinstance(media, dict) or not isinstance(
             entries := media.get("all"), list
         ):
             return []
 
-        contents: list[Content] = []
+        contents: list[ImageContent | VideoContent] = []
         for entry in entries:
             match entry:
                 case {"type": "photo", "url": photo_url}:
@@ -295,20 +318,18 @@ class XParser(BaseParser):
                         continue
                     source = self.downloader.download(url, default_suffix=".mp4")
                     thumbnail = _trusted_media_url(entry.get("thumbnail_url"))
-                    preview = None
-                    if thumbnail:
-                        preview = ImageContent(
-                            self.downloader.download(thumbnail, default_suffix=".jpg")
-                        )
                     duration = entry.get("duration")
                     contents.append(
                         VideoContent(
                             source,
-                            cover=preview,
+                            cover=self.downloader.download(
+                                thumbnail, default_suffix=".jpg"
+                            )
+                            if thumbnail
+                            else None,
                             duration=duration
                             if kind == "video" and isinstance(duration, (float, int))
                             else 0.0,
-                            format="mp4",
                             animated=kind == "gif",
                         )
                     )

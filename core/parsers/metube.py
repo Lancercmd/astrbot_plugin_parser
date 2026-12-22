@@ -1,6 +1,7 @@
 """Parse YouTube videos for download through MeTube."""
 
 import re
+from pathlib import Path
 from typing import ClassVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -9,8 +10,12 @@ from astrbot.api import logger
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
 from ..downloaders import AiohttpDownloader, MetubeDownloader, YtDlpDownloader
-from ..models import Author, MediaSource, VideoContent
+from ..downloaders.ytdlp import read_subtitle_tracks, read_video_chapters
+from ..exception import DurationLimitException, SizeLimitException
+from ..models import Author, MediaSource, Post, VideoContent
+from ..utils.counts import parse_count
 from .base import BaseParser, Platform, handle
+from .youtube import SUBTITLE_HOSTS
 
 
 class MetubeParser(BaseParser):
@@ -57,6 +62,14 @@ class MetubeParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self.subtitle_downloader = AiohttpDownloader(
+            config,
+            headers=self.headers,
+            proxy=self.proxy,
+            trusted_hosts=SUBTITLE_HOSTS,
+            preserve_url_encoding=True,
+        )
+        self._resources.push_async_callback(self.subtitle_downloader.close)
         self.ytdlp = YtDlpDownloader(
             config, headers=self.headers, proxy=self.proxy or None
         )
@@ -92,99 +105,92 @@ class MetubeParser(BaseParser):
         video_id = match.group(1) if (match := self.VIDEO_ID_RE.search(url)) else None
         cache_name = f"{video_id}.mp4" if video_id else None
 
-        # 缓存判断：仅比对视频 ID，命中即直接发送本地缓存
-        # （不提取元数据、不提交 Metube）
-        if cache_name:
-            cache_path = self.cfg.temp_dir / cache_name
-            try:
-                size = cache_path.stat().st_size
-            except FileNotFoundError:
-                pass
-            else:
-                logger.info(f"[metube] 命中缓存: {cache_name}")
-                return self.result(
-                    contents=[
-                        VideoContent(
-                            MediaSource.from_path(cache_path),
-                            size=size,
-                        )
-                    ],
-                    url=url,
-                )
+        raw = await self._extract_video_meta(url) or {}
+        duration = float(raw.get("duration") or 0)
 
-        # 第一层限制：本地提取元数据，时长超限直接拒绝；
-        # 体积按清晰度上限逐级回退，选出不撞墙的最高档
-        quality: str | None = None
-        duration = 0.0
-        raw = await self._extract_video_meta(url)
-        if raw is not None:
-            duration = float(raw.get("duration") or 0)
+        async def load_video() -> Path:
             if duration > self.cfg.max_duration:
-                reason = f"时长 {duration / 60:.1f} 分钟超限"
-                logger.info(f"[metube] 视频超限, 跳过 Metube 下载 | {reason} | {url}")
-                return self._reject_result(raw, reason)
-
-            ladder = self._quality_ladder()
-            chosen = None
-            chosen_est = None
-            for rung in ladder:
-                est = self._estimate_size(raw, duration, rung)
-                # 无法估算的档位按可选处理，由第二层实际大小兜底
-                if est is None or est <= self.cfg.max_size:
-                    chosen, chosen_est = rung, est
-                    break
-            if chosen is None:
-                floor_est = self._estimate_size(raw, duration, ladder[-1])
-                reason = (
-                    f"预估体积 {floor_est / 1048576:.1f}MB 超限"
-                    if floor_est
-                    else "预估体积超限"
+                raise DurationLimitException
+            quality = self.mycfg.video_quality or "720"
+            if raw:
+                quality = next(
+                    (
+                        rung
+                        for rung in self._quality_ladder()
+                        if (estimate := self._estimate_size(raw, duration, rung))
+                        is None
+                        or estimate <= self.cfg.max_size
+                    ),
+                    None,
                 )
-                logger.info(f"[metube] 视频超限, 跳过 Metube 下载 | {reason} | {url}")
-                return self._reject_result(raw, reason)
-            est_mb = (
-                f"{chosen_est / 1048576:.1f}MB" if chosen_est is not None else "未知"
+                if quality is None:
+                    raise SizeLimitException
+            return await self.metube.download(
+                self._strip_timestamp_param(url),
+                video_id=video_id,
+                canonical_url=f"{self.YOUTUBE_BASE_URL}/watch?v={video_id}"
+                if video_id
+                else None,
+                file_name=cache_name,
+                quality=quality,
+                codec=self.mycfg.video_codec or "h264",
+                format=self.mycfg.video_format or "mp4",
             )
-            logger.info(f"[metube] 清晰度选择: {chosen} (预估 {est_mb}) | {url}")
-            quality = chosen
 
-        source = self.metube.download(
-            self._strip_timestamp_param(url),
-            video_id=video_id,
-            canonical_url=f"{self.YOUTUBE_BASE_URL}/watch?v={video_id}"
-            if video_id
-            else None,
-            file_name=cache_name,
-            quality=quality or self.mycfg.video_quality or "720",
-            codec=self.mycfg.video_codec or "h264",
-            format=self.mycfg.video_format or "mp4",
-        )
-        title = (raw.get("title") or "") if raw else ""
-        thumbnail = raw.get("thumbnail") if raw else None
-        return self.result(
+        title = raw.get("title") or ""
+        thumbnail = raw.get("thumbnail")
+        width, height = raw.get("width"), raw.get("height")
+        channel_id = raw.get("channel_id")
+        tags = raw.get("tags")
+        return Post(
+            platform=self.platform,
+            source_id=video_id,
             title=title,
-            author=Author(raw["channel"]) if raw and raw.get("channel") else None,
+            author=Author(
+                raw["channel"],
+                source_id=channel_id
+                if isinstance(channel_id, str) and channel_id
+                else None,
+                profile_url=f"{self.YOUTUBE_BASE_URL}/channel/{channel_id}"
+                if isinstance(channel_id, str)
+                and re.fullmatch(r"[\w-]+", channel_id, re.ASCII)
+                else None,
+            )
+            if raw.get("channel")
+            else None,
             contents=[
                 VideoContent(
-                    source,
+                    MediaSource(load_video, filename=cache_name or ""),
                     cover=self.downloader.download(thumbnail, default_suffix=".jpg")
                     if isinstance(thumbnail, str)
                     and thumbnail.startswith(("http://", "https://"))
                     else None,
                     duration=duration,
                     title=title,
+                    description=raw.get("description") or "",
+                    dimensions=(width, height)
+                    if isinstance(width, int)
+                    and isinstance(height, int)
+                    and min(width, height) > 0
+                    else None,
+                    chapters=read_video_chapters(raw.get("chapters")),
+                    subtitle_tracks=read_subtitle_tracks(
+                        raw.get("subtitles"),
+                        raw.get("automatic_captions"),
+                        self.subtitle_downloader,
+                        hosts=SUBTITLE_HOSTS,
+                    ),
                 )
             ],
-            timestamp=raw.get("timestamp") if raw else None,
+            timestamp=raw.get("timestamp"),
+            duration=int(duration),
+            tags=tuple(tag for tag in tags if isinstance(tag, str) and tag)
+            if isinstance(tags, (list, tuple))
+            else (),
+            view_count=parse_count(raw.get("view_count")),
+            comment_count=parse_count(raw.get("comment_count")),
+            like_count=parse_count(raw.get("like_count")),
             url=url,
-        )
-
-    def _reject_result(self, raw: dict, reason: str):
-        """超限视频返回纯文本说明，不提交 Metube"""
-        return self.result(
-            title=raw.get("title") or "",
-            author=Author(raw["channel"]) if raw.get("channel") else None,
-            text=f"视频{reason}, 已跳过下载",
         )
 
     async def _extract_video_meta(self, url: str) -> dict | None:

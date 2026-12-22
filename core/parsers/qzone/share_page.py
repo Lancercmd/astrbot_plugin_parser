@@ -223,7 +223,6 @@ class QZonePost:
     author_name: str
     avatar_url: str | None
     text: str
-    link_urls: list[str]
     timestamp: int | None
     video_url: str | None
     video_cover_url: str | None
@@ -636,21 +635,18 @@ def _resolve_text_link(value: object, base_url: str) -> str | None:
     return normalize_url(target, resolved) or resolved
 
 
-def _extract_text(text_node: Tag, base_url: str) -> tuple[str, list[str]]:
-    link_urls: list[str] = []
+def _extract_text(text_node: Tag, base_url: str) -> str:
     for link_node in text_node.select("a[href]"):
         resolved = _resolve_text_link(link_node.get("href"), base_url)
         if resolved is None:
             continue
-        link_urls.append(resolved)
-
         label = link_node.get_text(" ", strip=True)
         replacement = (
             f"{label}：{resolved}" if label and label != resolved else resolved
         )
         link_node.replace_with(replacement)
 
-    return text_node.get_text("\n", strip=True), deduplicate(link_urls)
+    return text_node.get_text("\n", strip=True)
 
 
 def _extract_video(
@@ -792,13 +788,12 @@ def extract_post(html: str, page_url: str) -> QZonePost:
 
     body = feed.select_one(".feed-bd")
     text = ""
-    link_urls: list[str] = []
     image_refs: list[QZoneImageRef] = []
     image_nodes: list[Tag] = []
     if isinstance(body, Tag):
         text_node = feed.select_one(".feed-bd .txt")
         if isinstance(text_node, Tag):
-            text, link_urls = _extract_text(text_node, page_url)
+            text = _extract_text(text_node, page_url)
 
         script_images = _extract_script_images(picdata, page_url)
         for sequence, image_node in enumerate(
@@ -896,7 +891,6 @@ def extract_post(html: str, page_url: str) -> QZonePost:
         author_name=author_name,
         avatar_url=avatar_url,
         text=text,
-        link_urls=link_urls,
         timestamp=timestamp,
         video_url=video_url,
         video_cover_url=video_cover_url,

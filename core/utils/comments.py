@@ -11,8 +11,28 @@ from ..downloaders import AiohttpDownloader
 from ..exception import ParseException
 from ..models import ImageContent, MediaSource, StickerContent, TextContent
 from .article import article_contents
+from .counts import parse_count
 from .url import is_trusted_https_url
 from .webpage import read_page_body
+
+parse_comment_count = parse_count
+
+
+def parse_comment_id(value: object) -> str | None:
+    """Normalize a comment identifier, treating empty and zero IDs as absent.
+
+    Args:
+        value: Platform comment ID.
+
+    Returns:
+        The ID as a string, or None if it is missing or invalid.
+    """
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned if cleaned and cleaned != "0" else None
+    if type(value) is int and value > 0:
+        return str(value)
+    return None
 
 
 async def fetch_comment_json(
@@ -43,8 +63,8 @@ async def fetch_comment_json(
 
 def html_comment_content(
     html: str, url: str, hosts: tuple[str, ...], downloader: AiohttpDownloader
-) -> tuple[str, tuple[MediaSource, ...]]:
-    """Extract visible comment text and deferred sources for trusted images.
+) -> tuple[TextContent | ImageContent, ...]:
+    """Extract visible comment text followed by trusted image attachments.
 
     Args:
         html: Comment HTML.
@@ -53,14 +73,15 @@ def html_comment_content(
         downloader: Owner of the deferred media requests.
 
     Returns:
-        Plain text and the images in display order.
+        The comment components in display order.
     """
     contents = article_contents(html, url, hosts, downloader)
+    text = "\n".join(
+        item.text.strip() for item in contents if isinstance(item, TextContent)
+    )
     return (
-        "\n".join(
-            item.text.strip() for item in contents if isinstance(item, TextContent)
-        ),
-        tuple(item.origin for item in contents if isinstance(item, ImageContent)),
+        *((TextContent(text),) if text else ()),
+        *(item for item in contents if isinstance(item, ImageContent)),
     )
 
 
@@ -99,7 +120,7 @@ def catalog_comment_body(
         sources: Sticker sources already used in this result, keyed by URL.
 
     Returns:
-        Ordered comment parts when a sticker was found, or an empty tuple.
+        Ordered text and sticker components.
     """
     stickers = {}
     for token in tokens:
@@ -109,7 +130,7 @@ def catalog_comment_body(
             source = downloader.download(url, default_suffix=".png")
             sources[url] = source
         stickers[token] = StickerContent(source, token)
-    return split_comment_body(text, stickers) if stickers else ()
+    return split_comment_body(text, stickers)
 
 
 def comment_media_url(value: object, hosts: Collection[str]) -> str | None:
@@ -126,22 +147,3 @@ def comment_media_url(value: object, hosts: Collection[str]) -> str | None:
         return None
     url = re.sub(r"^(?:http:)?//", "https://", value)
     return url if is_trusted_https_url(url, hosts) else None
-
-
-def parse_comment_count(value: object) -> int | None:
-    """Read a nonnegative integer reported as a number or decimal string.
-
-    Args:
-        value: Raw count from the platform.
-
-    Returns:
-        The exact count when available, or None.
-    """
-    if type(value) is int:
-        return value if value >= 0 else None
-    if isinstance(value, str) and (digits := value.strip()).isdecimal():
-        try:
-            return int(digits)
-        except ValueError:
-            return None
-    return None

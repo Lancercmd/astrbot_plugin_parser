@@ -3,8 +3,13 @@
 import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
-from data.plugins.astrbot_plugin_parser.core.models import SearchResult
+from data.plugins.astrbot_plugin_parser.core.models import (
+    Author,
+    ImageContent,
+    Post,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers import GitHubParser
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import contents_of_type
 
 
 @pytest.mark.asyncio
@@ -17,7 +22,12 @@ async def test_github_search_returns_parseable_repositories(
     http.get.return_value = response(
         {
             "items": [
-                {"id": 42, "html_url": url, "description": "Example repository"},
+                {
+                    "id": 42,
+                    "html_url": url,
+                    "description": "Example repository",
+                    "stargazers_count": 12,
+                },
                 {"id": 43, "html_url": f"{url}.wiki", "description": None},
                 {"id": 44, "html_url": f"{url}/issues/1"},
             ]
@@ -26,16 +36,23 @@ async def test_github_search_returns_parseable_repositories(
 
     assert parser.supports_search
     assert await parser.search("  example language:python  ", page=2, count=3) == [
-        SearchResult(
-            "github",
-            "42",
-            "example/project",
-            url,
-            "Example repository",
-            author="example",
+        Post(
+            parser.platform,
+            contents=None,
+            source_id="42",
+            title="example/project",
+            url=url,
+            summary="Example repository",
+            author=Author("example"),
+            favorite_count=12,
         ),
-        SearchResult(
-            "github", "43", "example/project.wiki", f"{url}.wiki", author="example"
+        Post(
+            parser.platform,
+            contents=None,
+            source_id="43",
+            title="example/project.wiki",
+            url=f"{url}.wiki",
+            author=Author("example"),
         ),
     ]
     args, kwargs = http.get.call_args
@@ -90,7 +107,4 @@ async def test_github_only_accepts_repository_homepage(
     ]
     result = await parser.parse(*parser.search_url(url))
     assert result.title == "example/project"
-    assert len(result.img_contents) == 1
-    (group,) = result.send_groups
-    assert group.contents == result.img_contents
-    assert group.render_card is False
+    assert len(contents_of_type(result, ImageContent)) == 1

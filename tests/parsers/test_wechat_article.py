@@ -6,16 +6,24 @@ import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import (
     ContentUnavailableError,
+    DurationLimitException,
+    SizeLimitException,
     VerificationRequiredError,
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
     ImageContent,
+    MarkdownContent,
     MediaSource,
     TextContent,
     VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import WeChatArticleParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -35,7 +43,8 @@ async def test_public_wechat_article_preserves_inline_order(
         body_response(
             """<h1 id="activity-name">Article</h1><span id="js_name">Publisher</span>
             <div id="js_content"><p>Paragraph</p><img data-src="https://mmbiz.qpic.cn/cover">
-            <p>Continuation</p><img data-src="https://example.invalid/private"></div>""",
+            <p>Continuation</p><iframe src="https://example.invalid/embed">Ignored</iframe>
+            <img data-src="https://example.invalid/private"></div>""",
         ),
     ]
     result = await parser.parse(*parser.search_url(url))
@@ -53,47 +62,71 @@ async def test_public_wechat_article_preserves_inline_order(
     assert result.author and result.author.name == "Publisher"
     assert result.timestamp is None
     assert [type(item) for item in result.contents] == [
-        TextContent,
+        MarkdownContent,
         ImageContent,
-        TextContent,
+        MarkdownContent,
     ]
-    assert result.text == "Paragraph\nContinuation"
-    (image,) = result.img_contents
-    assert image.url == "https://mmbiz.qpic.cn/cover"
-    assert image.path is None
+    assert body_text(result) == "Paragraph\nContinuation"
+    (image,) = contents_of_type(result, ImageContent)
+    assert image.source.url == "https://mmbiz.qpic.cn/cover"
+    assert image.source.path is None
     assert download_calls(downloader, ".jpg") == [
-        call(image.url, headers={"Referer": url}, default_suffix=".jpg")
+        call(image.source.url, headers={"Referer": url}, default_suffix=".jpg")
     ]
     load_image.assert_not_awaited()
-    assert (await image.get_path()).read_bytes() == image_bytes
+    assert (await image.source.get_path()).read_bytes() == image_bytes
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("quality", "max_size", "expected_height"),
+    (
+        "quality",
+        "max_size",
+        "max_duration",
+        "preview_height",
+        "download_height",
+        "error",
+    ),
     [
-        (None, 10_000, 606),
-        ("480", 10_000, 480),
-        ("1080", 10_000, 1080),
-        ("1080", 5_000, 606),
-        ("270", 10_000, None),
+        (None, 10_000, 60, 606, 606, None),
+        ("480", 10_000, 60, 480, 480, None),
+        ("1080", 10_000, 60, 1080, 1080, None),
+        ("1080", 5_000, 60, 1080, 606, None),
+        ("270", 10_000, 60, 1080, None, ContentUnavailableError),
+        ("1080", 1000, 60, 1080, None, SizeLimitException),
+        ("1080", 10_000, 5, 1080, None, DurationLimitException),
     ],
 )
-async def test_wechat_article_selects_video_within_configured_limits(
-    make_parser, http, body_response, downloader, quality, max_size, expected_height
+async def test_wechat_article_keeps_inline_video_and_checks_limits_when_loading(
+    make_parser,
+    http,
+    body_response,
+    downloader,
+    tmp_path,
+    quality,
+    max_size,
+    max_duration,
+    preview_height,
+    download_height,
+    error,
 ):
     settings = {} if quality is None else {"video_quality": quality}
     parser = make_parser(WeChatArticleParser, **settings)
     parser.cfg.max_size = max_size
+    parser.cfg.max_duration = max_duration
+    video_path = tmp_path / "download.mp4"
+    video_path.write_bytes(b"video")
+    load_video = AsyncMock(return_value=video_path)
     downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
-        url, AsyncMock()
+        url, load_video
     )
     http.get.side_effect = [
         body_response(
             r"""
             <h1 id="activity-name">Article</h1>
             <div id="js_content">
-                <p>Before</p><iframe data-mpvid="wxv_example"></iframe><p>After</p>
+                <blockquote><p>Before</p><iframe data-mpvid="wxv_example"></iframe>
+                <p>After</p></blockquote>
             </div>
             <script>
             window.cgiDataNew = {
@@ -117,32 +150,44 @@ async def test_wechat_article_selects_video_within_configured_limits(
     ]
     url = "https://mp.weixin.qq.com/s/fixture_article"
     result = await parser.parse(*parser.search_url(url))
-    assert "Before" in result.text and "After" in result.text
-    (group,) = result.send_groups
-    assert group.contents[1:] == result.contents
-    if expected_height is None:
-        assert not result.video_contents
-        return
+    assert "Before" in body_text(result) and "After" in body_text(result)
     assert [type(item) for item in result.contents] == [
-        TextContent,
+        MarkdownContent,
         VideoContent,
-        TextContent,
+        MarkdownContent,
     ]
-    (video,) = result.video_contents
-    assert video.dimensions and video.dimensions[1] == expected_height
+    before, _, after = result.contents
+    assert before.text == "> Before"
+    assert after.text == "> After"
+    (video,) = contents_of_type(result, VideoContent)
+    assert video.dimensions and video.dimensions[1] == preview_height
     assert video.duration == 10
-    assert video.url == f"https://mpvideo.qpic.cn/{expected_height}.mp4?a=1&b=2"
+    assert video.source.url == f"https://mpvideo.qpic.cn/{preview_height}.mp4?a=1&b=2"
+    downloader.download.assert_not_called()
+    if error is not None:
+        with pytest.raises(error):
+            await video.source.get_path()
+        downloader.download.assert_not_called()
+    else:
+        assert await video.source.get_path() == video_path
+        assert downloader.download.call_args.args == (
+            f"https://mpvideo.qpic.cn/{download_height}.mp4?a=1&b=2",
+        )
+        assert downloader.download.call_args.kwargs["backup_urls"] == tuple(
+            f"https://mpvideo.qpic.cn/{height}.mp4?a=1&b=2"
+            for height in (606, 480)
+            if height < download_height
+        )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("show_cover", "meta_cover", "script_cover", "expected_cover"),
+    ("meta_cover", "script_cover", "expected_cover"),
     [
-        (True, "//mmbiz.qpic.cn/og", "https://mmbiz.qpic.cn/js", "og"),
-        (True, "https://example.invalid/cover", "https://mmbiz.qpic.cn/js", "js"),
-        (True, "https://example.invalid/cover", "", None),
-        (True, "https://mmbiz.qpic.cn/inline", "", None),
-        (False, "https://mmbiz.qpic.cn/og", "", None),
+        ("//mmbiz.qpic.cn/og", "https://mmbiz.qpic.cn/js", "og"),
+        ("https://example.invalid/cover", "https://mmbiz.qpic.cn/js", "js"),
+        ("https://example.invalid/cover", "", None),
+        ("https://mmbiz.qpic.cn/inline", "", None),
     ],
 )
 async def test_wechat_article_cover_and_publish_time(
@@ -150,12 +195,11 @@ async def test_wechat_article_cover_and_publish_time(
     http,
     body_response,
     downloader,
-    show_cover,
     meta_cover,
     script_cover,
     expected_cover,
 ):
-    parser = make_parser(WeChatArticleParser, show_cover=show_cover)
+    parser = make_parser(WeChatArticleParser)
     downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
         url, AsyncMock()
     )
@@ -174,14 +218,12 @@ async def test_wechat_article_cover_and_publish_time(
     expected_urls = ["https://mmbiz.qpic.cn/inline"]
     if expected_cover:
         expected_urls.insert(0, f"https://mmbiz.qpic.cn/{expected_cover}")
-    assert [image.url for image in result.img_contents] == expected_urls
+    assert [
+        image.source.url for image in contents_of_type(result, ImageContent)
+    ] == expected_urls
     assert result.timestamp == 1700000000
-    assert result.text == "Before\nAfter"
-    (group,) = result.send_groups
-    header = group.contents[0]
-    assert isinstance(header, TextContent)
-    assert header.text == "Article\n发布时间：2023-11-14 22:13:20"
-    assert group.contents[1:] == result.contents
+    assert body_text(result) == "Before\nAfter"
+    assert result.title == "Article"
     http.get.assert_called_once()
 
 
@@ -228,13 +270,11 @@ async def test_wechat_picture_post_reads_caption_and_gallery_in_order(
     assert result.title == "Gallery"
     assert result.author and result.author.name == "Publisher"
     assert result.timestamp == 1700000000
-    assert result.text == "First line\nIt's sunny & warm. };"
-    assert [image.url for image in result.img_contents] == [
+    assert body_text(result) == "First line\nIt's sunny & warm. };"
+    assert [image.source.url for image in contents_of_type(result, ImageContent)] == [
         "https://mmbiz.qpic.cn/first?x=1&y=2",
         "https://mmbiz.qpic.cn/second",
     ]
-    group = result.send_groups[0]
-    assert group.contents[1:] == result.contents
     assert [type(item) for item in result.contents] == [
         ImageContent,
         ImageContent,

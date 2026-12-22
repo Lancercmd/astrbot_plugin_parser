@@ -5,14 +5,24 @@ from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
-from astrbot.core.message.components import Image, Plain
+from astrbot.core.message.components import Image
 from data.plugins.astrbot_plugin_parser.core.exception import ContentUnavailableError
+from data.plugins.astrbot_plugin_parser.core.models import (
+    MarkdownContent,
+    MediaSource,
+    VideoContent,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers import (
     HupuParser,
 )
+from data.plugins.astrbot_plugin_parser.core.renderer import PostCardRenderer
 from data.plugins.astrbot_plugin_parser.core.sender import MessageSender
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -41,15 +51,19 @@ async def test_guest_search_returns_parseable_threads(
     ]
     parser = make_parser(HupuParser)
 
-    first, second = await parser.search(" Lakers ", page=2, count=2)
+    first, second, third = await parser.search(" Lakers ", page=2, count=2)
 
-    assert [parser.search_url(item.url)[1]["id"] for item in (first, second)] == [
+    assert [
+        parser.search_url(item.url)[1]["id"] for item in (first, second, third)
+    ] == [
         "644750642",
         "456",
+        "789",
     ]
     assert first.title == "The Lakers & Wolves"
-    assert first.author == "Reporter" and first.subtitle == "Basketball"
-    assert first.thumbnail == image and first.thumbnail_via_server
+    assert first.author.name == "Reporter" and first.summary == "Basketball"
+    assert isinstance(first.cover.source, MediaSource)
+    assert second.cover is None
     request = http.get.call_args
     assert request.args == ("https://m.hupu.com/api/v2/search2",)
     assert request.kwargs["params"] == {
@@ -60,9 +74,6 @@ async def test_guest_search_returns_parseable_threads(
         "page": 2,
     }
     assert not any(name.lower() == "cookie" for name in request.kwargs["headers"])
-    downloader.download.assert_not_called()
-    assert parser.search_thumbnail(first) is not None
-    assert parser.search_thumbnail(second) is None
     assert downloader.download.call_args_list == [
         call(image, default_suffix=".jpg", headers={"Referer": first.url})
     ]
@@ -134,8 +145,9 @@ async def test_mobile_hupu_uses_public_main_post(
     else:
         assert result.author.avatar is None
         assert not avatar_calls
-    assert result.text == "Main post"
-    assert len(result.video_contents) == 1
+    assert isinstance(result.contents[0], MarkdownContent)
+    assert body_text(result) == "Main post"
+    assert len(contents_of_type(result, VideoContent)) == 1
     assert len(download_calls(parser.downloader, ".mp4")) == 1
 
 
@@ -145,9 +157,7 @@ async def test_hupu_text_post_sends_preview_card(
 ):
     parser = make_parser(HupuParser)
     config = parser.cfg
-    config.send.render_card = True
     config.font_path = plugin_dir / "resources" / "HYSongYunLangHeiW-1.ttf"
-    config.video_button_path = plugin_dir / "resources" / "media_button.png"
     config.logo_dir = plugin_dir / "views" / "parser" / "logos"
     thread = {"tid": 644733506, "title": "Thread", "content": "<p>Main post</p>"}
     state = json.dumps({"props": {"pageProps": {"detail": {"thread": thread}}}})
@@ -157,14 +167,13 @@ async def test_hupu_text_post_sends_preview_card(
     result = await parser.parse(
         *parser.search_url("https://bbs.hupu.com/644733506.html")
     )
-    sender = MessageSender(config, ParserService(config))
+    service = ParserService(config)
+    sender = MessageSender(config, service, PostCardRenderer(config, service))
     sender.renderer.load_resources()
     event = Mock(send=AsyncMock(), chain_result=lambda segments: segments)
 
-    assert await sender.send_parse_result(event, result)
+    assert await sender.send_post(event, result)
 
     (delivery,) = event.send.await_args_list
-    card, title, body = delivery.args[0]
+    (card,) = delivery.args[0]
     assert isinstance(card, Image)
-    assert isinstance(title, Plain) and title.text == "Thread"
-    assert isinstance(body, Plain) and body.text == "Main post"

@@ -20,9 +20,8 @@ from ..models import (
     Comment,
     ImageContent,
     MediaSource,
-    ParseResult,
     Platform,
-    SendGroup,
+    Post,
     TextContent,
     VideoContent,
 )
@@ -74,7 +73,7 @@ class ToutiaoParser(BaseParser):
         rf"(?<![\w.@/-])https?://(?:(?:www\.|m\.)?toutiao\.com{CONTENT_PATH}"
         r"|m\.toutiao\.com/(?P<short>is/[\w-]{1,64})/?)(?=$|[\s?#<>\])，。！？])",
     )
-    async def _parse_link(self, searched: Match[str]) -> ParseResult:
+    async def _parse_link(self, searched: Match[str]) -> Post:
         """Resolve the public content URL and assemble the returned article.
 
         Args:
@@ -147,13 +146,20 @@ class ToutiaoParser(BaseParser):
         if not article or (ids and content_id not in ids):
             raise ContentUnavailableError("头条页面未提供对应的公开正文")
 
-        body = (
-            article.get("content")
-            or base.get("richContent")
-            or base.get("content")
-            or ""
+        body = article.get("content") or base.get("richContent")
+        contents = article_contents(
+            body if isinstance(body, str) else "",
+            url,
+            self.IMAGE_DOMAINS,
+            self.downloader,
+            markdown=True,
         )
-        contents = article_contents(body, url, self.IMAGE_DOMAINS, self.downloader)
+        if (
+            not contents
+            and isinstance(text := base.get("content"), str)
+            and text.strip()
+        ):
+            contents = [TextContent(text)]
         if not any(isinstance(item, ImageContent) for item in contents):
             images = next(
                 (
@@ -208,31 +214,23 @@ class ToutiaoParser(BaseParser):
         )
         created = str(article.get("publishTime") or base.get("createTime") or "")
         comments, comment_count = await self._fetch_comments(kind, content_id)
-        return self.result(
+        return Post(
+            platform=self.platform,
             url=url,
             title=title,
             author=Author(author) if author else None,
             timestamp=int(created) // (1000 if len(created) > 10 else 1)
             if created.isdecimal()
             else None,
-            text="\n".join(
-                item.text for item in contents if isinstance(item, TextContent)
-            ),
             contents=contents,
             comments=comments,
             comment_count=comment_count,
-            send_groups=[
-                SendGroup(
-                    contents=[TextContent(title), *contents] if title else contents,
-                    render_card=False,
-                )
-            ],
         )
 
     async def _fetch_comments(
         self, kind: str, content_id: str
     ) -> tuple[list[Comment], int | None]:
-        limit = self.cfg.rules.max_comments or 0
+        limit = self.cfg.collection.max_comments
         if limit <= 0:
             return [], None
 
@@ -281,8 +279,7 @@ class ToutiaoParser(BaseParser):
                         comments.append(
                             Comment(
                                 author=author if isinstance(author, str) else "",
-                                text=text,
-                                body=body,
+                                contents=body or (TextContent(text),),
                                 timestamp=parse_comment_count(row.get("create_time")),
                                 like_count=parse_comment_count(row.get("digg_count")),
                                 avatar=self.comment_downloader.download(
@@ -293,8 +290,6 @@ class ToutiaoParser(BaseParser):
                                 reply_count=parse_comment_count(row.get("reply_count")),
                             )
                         )
-                        if len(comments) == limit:
-                            break
         return comments, parse_comment_count(payload.get("total_number"))
 
     async def _get_comment_sticker_urls(self) -> dict[str, str]:

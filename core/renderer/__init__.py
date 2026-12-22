@@ -1,6 +1,6 @@
 """Expose the plugin's card renderers."""
 
-from .card_renderer import Renderer
-from .search_renderer import SearchCandidateRenderer, SearchCardTheme
+from .card_renderer import PostCardRenderer, RenderedCard
+from .search_renderer import SearchCandidateRenderer
 
-__all__ = ["Renderer", "SearchCandidateRenderer", "SearchCardTheme"]
+__all__ = ["PostCardRenderer", "RenderedCard", "SearchCandidateRenderer"]

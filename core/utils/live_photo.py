@@ -8,9 +8,6 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from astrbot.api import logger
-
-from ..exception import ParseException
 from ..models import ImageContent, LivePhotoContent, MediaSource, VideoContent
 from .transcode import concatenate_clips, write_mp4_with_aac_lc
 
@@ -25,8 +22,7 @@ def live_photo(
     *,
     headers: dict[str, str] | None = None,
     backup_urls: tuple[str, ...] = (),
-    background_audio: MediaSource | None = None,
-    background_start: float = 0,
+    duration: float = 0.0,
 ) -> LivePhotoContent:
     """Build a deferred live photo with a playable clip and optional still.
 
@@ -36,8 +32,7 @@ def live_photo(
         preview: Still image paired with the clip.
         headers: Optional media request headers.
         backup_urls: Alternate clip URLs in preference order.
-        background_audio: Optional separate soundtrack shared by the gallery.
-        background_start: Offset into the soundtrack in seconds.
+        duration: Clip duration in seconds, or zero when unknown.
 
     Returns:
         Paired dynamic media. QuickTime clips are converted on demand.
@@ -68,39 +63,8 @@ def live_photo(
                 partial.unlink(missing_ok=True)
         return output
 
-    async def load_with_music() -> Path:
-        path = await load_clip()
-        if background_audio is None:
-            return path
-
-        soundtrack_key = sha256(
-            f"{background_audio.url or background_audio.path}:{background_start}".encode()
-        ).hexdigest()[:16]
-        output = path.with_name(f"{path.stem}-bgm-{soundtrack_key}.mp4")
-        if output.is_file():
-            return output
-
-        partial = output.with_name(f".{uuid4().hex}.part.mp4")
-        try:
-            await write_mp4_with_aac_lc(
-                path,
-                partial,
-                background_audio=await background_audio.get_path(),
-                background_start=background_start,
-            )
-            if not output.is_file():
-                partial.replace(output)
-            return output
-        except (OSError, RuntimeError, ParseException) as exc:
-            logger.warning(
-                "Could not add live photo soundtrack (%s)", type(exc).__name__
-            )
-            return path
-        finally:
-            partial.unlink(missing_ok=True)
-
     return LivePhotoContent(
-        MediaSource.from_url(url, load_with_music), preview=preview, format="mp4"
+        MediaSource.from_url(url, load_clip), preview=preview, duration=duration
     )
 
 
@@ -112,7 +76,7 @@ def combine_live_photos(
     background_audio: MediaSource | None = None,
     background_start: float = 0,
 ) -> VideoContent:
-    """Build a video from live photo clips in playback order.
+    """Prepare a video from ordered live photo clips and an optional soundtrack.
 
     Args:
         sources: Deferred sources for the original clips.
@@ -125,11 +89,14 @@ def combine_live_photos(
         A deferred video. A loading or encoding error allows callers to use the clips.
 
     Raises:
-        ValueError: Fewer than two clips were provided.
+        ValueError: No clips were provided.
     """
-    if len(sources) < 2:
-        raise ValueError("At least two clips are required")
+    if not sources:
+        raise ValueError("At least one clip is required")
     clips = tuple(sources)
+    preview = cover.source if cover is not None else None
+    if len(clips) == 1 and background_audio is None:
+        return VideoContent(clips[0], cover=preview)
     clip_keys = tuple(source.url or source.path for source in clips)
     audio_key = (
         (background_audio.url or background_audio.path)
@@ -154,11 +121,13 @@ def combine_live_photos(
                 else None
             )
         with TemporaryDirectory(dir=cache_dir) as directory:
-            joined = Path(directory) / "joined.mp4"
-            await concatenate_clips([video.result() for video in videos], joined)
+            joined = videos[0].result()
+            if len(videos) > 1:
+                joined = Path(directory) / "joined.mp4"
+                await concatenate_clips([video.result() for video in videos], joined)
             finished = joined
             if music is not None:
-                finished = joined.with_name("mixed.mp4")
+                finished = Path(directory) / "mixed.mp4"
                 await write_mp4_with_aac_lc(
                     joined,
                     finished,
@@ -169,4 +138,4 @@ def combine_live_photos(
                 finished.replace(output)
         return output
 
-    return VideoContent(MediaSource(load_combined), cover=cover, format="mp4")
+    return VideoContent(MediaSource(load_combined), cover=preview)

@@ -3,16 +3,18 @@
 from unittest.mock import call
 
 import pytest
+from bs4 import BeautifulSoup
 
 from data.plugins.astrbot_plugin_parser.core.models import (
-    CodeBlockContent,
     ImageContent,
-    MathContent,
-    TableContent,
-    TextContent,
+    MarkdownContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import CNBlogsParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES
+from data.plugins.astrbot_plugin_parser.core.web_controller import WebItem
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+)
 
 
 @pytest.mark.asyncio
@@ -22,18 +24,20 @@ async def test_keep_code_and_inline_image_order(make_parser, http, body_response
     http.get.side_effect = [
         body_response(
             '<h1 id="cb_post_title_url">Article</h1><div id="cnblogs_post_body">'
-            '<pre>  code\n    indented</pre><img src="//img2024.cnblogs.com/p.png">'
+            '<pre>  code\n    indented\n```\nmore code</pre><img src="//img2024.cnblogs.com/p.png">'
             "<p>After</p></div><aside>Unrelated</aside>"
         )
     ]
     result = await parser.parse(*parser.search_url(url))
 
     assert result.title == "Article"
-    assert result.text == "  code\n    indented\nAfter"
+    assert (
+        body_text(result) == "````\n  code\n    indented\n```\nmore code\n````\nAfter"
+    )
     assert [type(item) for item in result.contents] == [
-        CodeBlockContent,
+        MarkdownContent,
         ImageContent,
-        TextContent,
+        MarkdownContent,
     ]
     http.request.assert_not_called()
 
@@ -52,17 +56,48 @@ async def test_preserve_table_columns_and_order(make_parser, http, body_response
     ]
     result = await parser.parse(*parser.search_url(CASES["cnblogs"]["video"].url))
 
-    before, table, code, after = result.contents
-    assert (before.text, after.text) == ("Before", "After")
-    assert code == CodeBlockContent("sample()")
-    assert table == TableContent(
-        ("Option", "Notes"), (("A | B", "x<y\nNext"), ("Default", ""))
+    (body,) = result.contents
+    assert isinstance(body, MarkdownContent)
+    assert body.text == (
+        "Before\n\n| Option | Notes |\n| --- | --- |\n"
+        r"| A \| B | **x**\<y Next |"
+        "\n| Default |  |\n\n"
+        "```\nsample()\n```\n\nAfter"
     )
+
+
+@pytest.mark.asyncio
+async def test_cnblogs_keeps_heading_levels_and_bold_in_preview(
+    make_parser, http, body_response
+):
+    parser = make_parser(CNBlogsParser)
+    http.get.side_effect = [
+        body_response(
+            '<h1 id="cb_post_title_url">Article</h1><div id="cnblogs_post_body">'
+            '<h2 id="intro">Optimizers</h2><h3>1. Momentum</h3>'
+            "<p>Use <strong>moving <span>averages</span></strong> and"
+            "<b> gradient accumulation </b>where needed.</p>"
+            "</div>"
+        )
+    ]
+    result = await parser.parse(*parser.search_url(CASES["cnblogs"]["formula"].url))
+
+    (body,) = result.contents
+    assert isinstance(body, MarkdownContent)
+    payload = WebItem.from_content(body).to_payload()
+    preview = BeautifulSoup(payload["html"], "html.parser")
+    assert [(tag.name, tag.get_text()) for tag in preview.find_all(["h2", "h3"])] == [
+        ("h2", "Optimizers"),
+        ("h3", "1. Momentum"),
+    ]
+    assert [tag.get_text() for tag in preview.find_all("strong")] == [
+        "moving averages",
+        "gradient accumulation",
+    ]
     assert (
-        result.text
-        == "Before\nOption │ Notes\nA | B │ x<y Next\nDefault │ \nsample()\nAfter"
+        preview.p.get_text()
+        == "Use moving averages and gradient accumulation where needed."
     )
-    assert result.send_groups[0].contents[1:] == [before, table, code, after]
 
 
 @pytest.mark.asyncio
@@ -74,6 +109,7 @@ async def test_cnblogs_preserves_formula_modes_and_code_language(
         body_response(
             '<h1 id="cb_post_title_url">Article</h1><div id="cnblogs_post_body">'
             r'<p>Before <span class="math inline">\(z_i\)</span> after.</p>'
+            "<p>New paragraph.</p>"
             '<div class="math display">'
             r"\[L = -\sum_{i=1}^{K} y_i \log \hat{y}_i"
             "\n" + r"\]" + "</div>"
@@ -84,12 +120,16 @@ async def test_cnblogs_preserves_formula_modes_and_code_language(
     url = CASES["cnblogs"]["formula"].url
     result = await parser.parse(*parser.search_url(url))
 
-    sentence, formula, code = result.contents
-    assert isinstance(sentence, TextContent)
-    assert sentence.inline_parts == ("Before ", MathContent("z_i"), " after.")
-    assert formula == MathContent(r"L = -\sum_{i=1}^{K} y_i \log \hat{y}_i", True)
-    assert code == CodeBlockContent("if a < b:\n    print(a)\n", "python")
-    assert result.text == f"{sentence.text}\n{formula.plain_text}\n{code.text}"
+    (body,) = result.contents
+    assert isinstance(body, MarkdownContent)
+    assert body.text == (
+        r"Before ` \(z_i\) ` after."
+        "\n\nNew paragraph.\n\n"
+        r"    \[L = -\sum_{i=1}^{K} y_i \log \hat{y}_i"
+        "\n"
+        r"    \]"
+        "\n\n```python\nif a < b:\n    print(a)\n```"
+    )
 
 
 @pytest.mark.asyncio
@@ -114,8 +154,7 @@ async def test_cnblogs_keeps_direct_videos_in_article_order(
 
     before, webm, between, mp4, after = result.contents
     assert [before.text, between.text, after.text] == ["Before", "Between", "After"]
-    assert [video.format for video in result.video_contents] == ["webm", "mp4"]
-    assert result.send_groups[0].contents[1:] == [before, webm, between, mp4, after]
+    assert webm.source.format is mp4.source.format is None
     assert downloader.download.call_args_list == [
         call(webm_url, default_suffix=".webm", headers={"Referer": result.url}),
         call(mp4_url, default_suffix=".mp4", headers={"Referer": result.url}),
@@ -155,7 +194,7 @@ async def test_cnblogs_uses_matching_public_feed_avatar(
     url = "https://www.cnblogs.com/ada/p/12345"
     result = await parser.parse(*parser.search_url(url))
 
-    assert result.text == "Body"
+    assert body_text(result) == "Body"
     assert result.author and result.author.name == "Ada"
     if feed_available:
         assert result.author.avatar is downloader.download.return_value

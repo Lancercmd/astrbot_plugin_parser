@@ -6,6 +6,7 @@ from time import monotonic
 from typing import ClassVar
 
 from aiohttp import ClientError
+from bs4 import BeautifulSoup
 
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
@@ -15,9 +16,11 @@ from ..models import (
     Author,
     Comment,
     Content,
+    GalleryContent,
     ImageContent,
     MediaSource,
-    SearchResult,
+    Post,
+    TextContent,
     VideoContent,
 )
 from ..utils.comments import (
@@ -27,6 +30,8 @@ from ..utils.comments import (
     parse_comment_count,
 )
 from ..utils.cookie import CookieJar
+from ..utils.counts import parse_count
+from ..utils.time import parse_duration
 from .base import BaseParser, Platform, handle
 
 
@@ -67,13 +72,13 @@ class AcfunParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search AcFun videos and normalize the returned items.
 
         Args:
             keyword: Text to search for.
             page: One-based result page.
-            count: Maximum number of results to return.
+            count: Requested batch size. AcFun returns its default page size.
 
         Returns:
             Search results that can be parsed by their video URLs.
@@ -81,6 +86,8 @@ class AcfunParser(BaseParser):
         Raises:
             ParseException: The search API returned an unsuccessful response.
         """
+        if count < 1:
+            return []
         async with self.session.get(
             "https://www.acfun.cn/rest/pc-direct/search/video",
             params={"keyword": keyword, "pCursor": max(1, page)},
@@ -104,46 +111,33 @@ class AcfunParser(BaseParser):
             if not content_id:
                 continue
 
-            title = str(row.get("title") or row.get("emTitle") or "").strip()
-            author = str(row.get("userName") or "").strip()
-            duration = str(row.get("playDuration") or "").strip()
-            play_count = row.get("viewCount")
-            try:
-                play_count = int(play_count or 0)
-            except (TypeError, ValueError):
-                play_count = 0
-            subtitle = " · ".join(
-                value
-                for value in (
-                    author,
-                    duration,
-                    str(row.get("viewCountInfo") or "").strip(),
+            title = str(row.get("title") or "").strip()
+            if not title:
+                title = (
+                    BeautifulSoup(str(row.get("emTitle") or ""), "html.parser")
+                    .get_text()
+                    .strip()
                 )
-                if value
-            )
+            author = str(row.get("userName") or "").strip()
+            cover = str(row.get("coverUrl") or "").strip()
             results.append(
-                SearchResult(
-                    platform="acfun",
-                    item_id=content_id,
+                Post(
+                    platform=self.platform,
+                    contents=None,
+                    source_id=content_id,
                     title=title,
                     url=f"{self.BASE_URL}/v/ac{content_id}",
-                    subtitle=subtitle,
-                    thumbnail=str(row.get("coverUrl") or "").strip(),
-                    author=author,
-                    duration=duration,
-                    play_count=play_count,
+                    cover=ImageContent(
+                        self.downloader.download(cover, default_suffix=".jpg")
+                    )
+                    if cover
+                    else None,
+                    author=Author(author) if author else None,
+                    duration=parse_duration(row.get("playDuration")),
+                    view_count=parse_comment_count(row.get("viewCount")),
                 )
             )
-            if len(results) >= count:
-                break
         return results
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        if not result.thumbnail:
-            return None
-        return ImageContent(
-            self.downloader.download(result.thumbnail, default_suffix=".jpg")
-        )
 
     @handle(
         "acfun.cn/communityCircle/moment",
@@ -213,14 +207,21 @@ class AcfunParser(BaseParser):
                 if (avatar_url := user.get("headUrl"))
                 else None,
             )
-        contents: list[Content] = [
+        images = tuple(
             ImageContent(self.downloader.download(url, default_suffix=".jpg"))
             for url in dict.fromkeys(image_urls)
-        ]
+        )
+        contents: list[Content] = []
+        if body:
+            contents.append(TextContent(body))
+        if len(images) > 1:
+            contents.append(GalleryContent(images))
+        else:
+            contents.extend(images)
         comments, comment_count = await self._fetch_comments(moment_id, source_type=4)
-        return self.result(
+        return Post(
+            platform=self.platform,
             url=f"https://m.acfun.cn/communityCircle/moment/{moment_id}",
-            text=body,
             author=author,
             timestamp=self._parse_timestamp(str(moment.get("createTime") or "")),
             contents=contents,
@@ -231,8 +232,7 @@ class AcfunParser(BaseParser):
     async def _fetch_comments(
         self, source_id: str, *, source_type: int
     ) -> tuple[list[Comment], int | None]:
-        limit = self.cfg.rules.max_comments or 0
-        if limit <= 0:
+        if self.cfg.collection.max_comments <= 0:
             return [], None
 
         payload = await fetch_comment_json(
@@ -291,8 +291,7 @@ class AcfunParser(BaseParser):
                 comments.append(
                     Comment(
                         author=str(row.get("userName") or "AcFun 用户"),
-                        text=text,
-                        body=body,
+                        contents=body or (TextContent(text),),
                         timestamp=timestamp,
                         like_count=parse_comment_count(row.get("likeCount")),
                         avatar=self.comment_downloader.download(
@@ -307,8 +306,6 @@ class AcfunParser(BaseParser):
                         device=device.strip() if isinstance(device, str) else "",
                     )
                 )
-                if len(comments) >= limit:
-                    break
         return comments, parse_comment_count(payload.get("commentCount"))
 
     async def _get_comment_sticker_urls(self) -> dict[str, str]:
@@ -394,6 +391,8 @@ class AcfunParser(BaseParser):
             avatar_url,
             cover_url,
             dimensions,
+            like_count,
+            view_count,
         ) = await self.parse_video_info(url)
         author = (
             Author(
@@ -415,24 +414,38 @@ class AcfunParser(BaseParser):
             if cover_url
             else None,
             title=title,
+            description=description,
             dimensions=dimensions,
         )
 
         comments, comment_count = await self._fetch_comments(str(acid), source_type=3)
-        return self.result(
+        return Post(
+            platform=self.platform,
             url=url,
             title=title,
-            text=description,
             author=author,
             timestamp=self._parse_timestamp(upload_time),
             contents=[video],
             comments=comments,
             comment_count=comment_count,
+            like_count=like_count,
+            view_count=view_count,
         )
 
     async def parse_video_info(
         self, url: str
-    ) -> tuple[str, str, str, str, str, str, str, tuple[int, int] | None]:
+    ) -> tuple[
+        str,
+        str,
+        str,
+        str,
+        str,
+        str,
+        str,
+        tuple[int, int] | None,
+        int | None,
+        int | None,
+    ]:
         """Read the video metadata from the AcFun page.
 
         Args:
@@ -440,7 +453,7 @@ class AcfunParser(BaseParser):
 
         Returns:
             Playlist URL, title, description, author, upload date, avatar, cover,
-            and dimensions of the selected representation.
+            dimensions of the selected representation, like count, and view count.
         """
 
         # 拼接查询参数
@@ -488,4 +501,6 @@ class AcfunParser(BaseParser):
             user.get("headUrl") or "",
             video_info.get("coverUrl") or "",
             dimensions,
+            parse_count(video_info.get("likeCountShow")),
+            parse_count(video_info.get("viewCount")),
         )

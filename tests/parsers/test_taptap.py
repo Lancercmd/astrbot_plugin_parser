@@ -10,13 +10,20 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     ParseException,
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
     ImageContent,
+    MarkdownContent,
     MediaSource,
     StickerContent,
     TextContent,
+    VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import TapTapParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+)
 
 
 @pytest.mark.asyncio
@@ -86,17 +93,15 @@ async def test_taptap_search_returns_parseable_posts_in_upstream_order(
     assert query["from"] == query["limit"] == ["2"]
     assert "PN=WebApp" in query["X-UA"][0]
     assert primary.url == url
-    assert (primary.title, primary.subtitle, primary.author) == (
+    assert (primary.title, primary.summary, primary.author.name) == (
         "Announcement",
         "New update",
         "Studio",
     )
-    assert primary.thumbnail == cover and primary.thumbnail_via_server
+    assert isinstance(primary.cover.source, MediaSource)
     assert secondary.url == "https://www.taptap.cn/moment/123"
     assert secondary.title == "A post without a title"
-    assert not secondary.thumbnail
-    downloader.download.assert_not_called()
-    assert isinstance(parser.search_thumbnail(primary), ImageContent)
+    assert not secondary.cover
     downloader.download.assert_called_once_with(cover, default_suffix=".jpg")
     parsed = await parser.parse(*parser.search_url(primary.url))
     assert parsed.title == primary.title
@@ -142,7 +147,7 @@ async def test_taptap_preserves_inline_images_and_footer(
                             "contents": {
                                 "json": [
                                     {
-                                        "type": "paragraph",
+                                        "type": "heading",
                                         "children": [
                                             {"text": "Before "},
                                             {"text": "image"},
@@ -161,13 +166,23 @@ async def test_taptap_preserves_inline_images_and_footer(
                                         "type": "paragraph",
                                         "children": [{"text": "After image"}],
                                     },
+                                    {"type": "horizontal-rule"},
+                                    {
+                                        "type": "list-item",
+                                        "children": [{"text": "One"}],
+                                    },
+                                    {
+                                        "type": "list-item",
+                                        "children": [{"text": "Two"}],
+                                    },
                                 ]
                             },
                             "images": [
                                 {"original_url": "https://img.tapimg.com/inline.jpg"}
                             ],
                             "footer_images": [
-                                {"original_url": "https://img.tapimg.com/footer.jpg"}
+                                {"original_url": "https://img.tapimg.com/footer.jpg"},
+                                {"original_url": "https://img.tapimg.com/second.jpg"},
                             ],
                         },
                     }
@@ -181,17 +196,17 @@ async def test_taptap_preserves_inline_images_and_footer(
     assert result.title == "Announcement"
     assert result.author and result.author.name == "Studio"
     assert result.timestamp == 1700000000
-    assert result.text == "Before image\nAfter image"
+    assert body_text(result) == "## Before image\nAfter image\n\n---\n\n- One\n- Two"
     assert [type(item) for item in result.contents] == [
-        TextContent,
+        MarkdownContent,
         ImageContent,
-        TextContent,
-        ImageContent,
+        MarkdownContent,
+        GalleryContent,
     ]
-    assert result.send_groups[0].contents[1:] == result.contents
-    assert [item.url for item in result.img_contents] == [
+    assert [item.source.url for item in contents_of_type(result, ImageContent)] == [
         "https://img.tapimg.com/inline.jpg",
         "https://img.tapimg.com/footer.jpg",
+        "https://img.tapimg.com/second.jpg",
     ]
 
 
@@ -203,7 +218,7 @@ async def test_taptap_comment_emoji_preserves_text_order_and_actual_pictures(
     downloader.download.side_effect = lambda url, **_: MediaSource.from_url(
         url, AsyncMock()
     )
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     url = CASES["taptap"]["moment"].url
     post_id = url.rsplit("/", 1)[-1]
     emoji = {
@@ -269,21 +284,21 @@ async def test_taptap_comment_emoji_preserves_text_order_and_actual_pictures(
 
     (comment,) = result.comments
     assert comment.text == "Before [表情_微笑] after"
-    before, sticker, after = comment.body
+    before, sticker, after, picture = comment.contents
     assert isinstance(before, TextContent) and before.text == "Before "
-    assert isinstance(sticker, StickerContent) and sticker.layout == "inline"
+    assert isinstance(sticker, StickerContent) and sticker.block is False
     assert isinstance(after, TextContent) and after.text == " after"
-    assert [picture.url for picture in comment.pictures] == [
-        "https://img.tapimg.com/comment.jpg"
-    ]
+    assert isinstance(picture, ImageContent)
+    assert picture.source.url == "https://img.tapimg.com/comment.jpg"
     labeled_reply, missing_reply = comment.replies
-    (reply_sticker,) = labeled_reply.body
+    (reply_sticker,) = labeled_reply.contents
     assert (
         isinstance(reply_sticker, StickerContent)
         and reply_sticker.source is sticker.source
     )
     assert labeled_reply.text == missing_reply.text == "[表情]"
-    assert not labeled_reply.pictures and not missing_reply.body
+    (fallback,) = missing_reply.contents
+    assert isinstance(fallback, TextContent) and fallback.text == "[表情]"
 
 
 @pytest.mark.asyncio
@@ -291,7 +306,7 @@ async def test_taptap_resolves_plain_comment_emoji_and_preserves_unknown_tokens(
     make_parser, http, body_response, downloader
 ):
     parser = make_parser(TapTapParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     url = CASES["taptap"]["moment"].url
     post_id = url.rsplit("/", 1)[-1]
     token = "[表情_斜眼笑]"
@@ -356,15 +371,14 @@ async def test_taptap_resolves_plain_comment_emoji_and_preserves_unknown_tokens(
     result = await parser.parse(*parser.search_url(url))
 
     (comment,) = result.comments
-    before, sticker, after = comment.body
+    before, sticker, after = comment.contents
     assert isinstance(before, TextContent) and before.text == "Before "
-    assert isinstance(sticker, StickerContent) and sticker.layout == "inline"
-    assert sticker.fallback_text == token and sticker.source.url == image_url
+    assert isinstance(sticker, StickerContent) and sticker.block is False
+    assert sticker.alt == token and sticker.source.url == image_url
     assert isinstance(after, TextContent) and after.text == f" after {unknown}"
     assert comment.text == f"Before {token} after {unknown}"
-    assert not comment.pictures
     for reply in comment.replies:
-        (reply_sticker,) = reply.body
+        (reply_sticker,) = reply.contents
         assert isinstance(reply_sticker, StickerContent)
         assert reply.text == token and reply_sticker.source is sticker.source
     downloader.download.assert_called_once_with(image_url, default_suffix=".png")
@@ -417,7 +431,7 @@ async def test_taptap_resolves_pinned_video_as_hls(
     result = await parser.parse(*parser.search_url(url))
 
     assert result.url == f"https://www.taptap.cn/moment/{post_id}"
-    assert result.video_contents[0].duration == 59
+    assert contents_of_type(result, VideoContent)[0].duration == 59
     assert ytdlp_downloader.download_hls_video.call_args.args == (variant,)
     _, video_request, playlist_request = http.get.call_args_list
     assert parse_qs(urlsplit(video_request.args[0]).query)["video_ids"] == ["7"]

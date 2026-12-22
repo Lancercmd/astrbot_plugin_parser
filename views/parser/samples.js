@@ -1,4 +1,5 @@
-import { bridge, byId, makeElement, t } from "./ui.js";
+import { listPlatforms, listSamples } from "./api.js";
+import { byId, makeElement, t } from "./ui.js";
 
 export function setupSamples(run, onPlatformChange = () => {}) {
   const input = byId("source");
@@ -107,8 +108,8 @@ export function setupSamples(run, onPlatformChange = () => {}) {
     async load() {
       const current = ++loadAttempt;
       const [platforms, groups] = await Promise.all([
-        bridge.apiGet("platforms"),
-        bridge.apiGet("samples").catch(() => null),
+        listPlatforms(),
+        listSamples().catch(() => null),
       ]);
       if (current !== loadAttempt) return;
       const active = platforms.find((platform) => platform.name === selectedPlatform) || platforms[0];

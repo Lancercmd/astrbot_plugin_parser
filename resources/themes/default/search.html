@@ -1,0 +1,22 @@
+<div class="grid" id="search-grid">
+    {%- for card in cards %}
+    <article class="card">
+        <div class="cover{% if not card.cover %} empty{% endif %}">
+            {%- if card.cover %}<img src="{{ card.cover }}">{% endif -%}
+            {%- if card.plays or card.duration %}
+            <div class="video-meta">
+                {%- if card.plays %}<span>{{ card.plays }}</span>{% endif -%}
+                {%- if card.duration %}<span class="duration">{{ card.duration }}</span>{% endif -%}
+            </div>
+            {%- endif %}
+        </div>
+        <div class="copy">
+            <div class="title">{{ card.title }}</div>
+            <div class="details">
+                <span class="subtitle">{{ card.subtitle or card.author }}</span>
+                <span class="index">{{ card.number }}</span>
+            </div>
+        </div>
+    </article>
+    {%- endfor %}
+</div>

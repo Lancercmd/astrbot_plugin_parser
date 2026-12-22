@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, call
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from bilibili_api import live
+from bilibili_api import favorite_list, live
 from bilibili_api.comment import CommentResourceType, OrderType
 from bilibili_api.dynamic import Dynamic
 from bilibili_api.opus import Opus
@@ -24,9 +24,17 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
     Comment,
+    GalleryContent,
+    ImageContent,
+    LinkContent,
+    LivePhotoContent,
+    LiveRoomContent,
     MediaSource,
+    Post,
+    PostReferenceContent,
     StickerContent,
     TextContent,
+    VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili import BilibiliParser
 from data.plugins.astrbot_plugin_parser.core.parsers.bilibili import (
@@ -36,7 +44,9 @@ from data.plugins.astrbot_plugin_parser.core.service import ParserService
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
     Case,
+    body_text,
     case_params,
+    contents_of_type,
     download_calls,
 )
 
@@ -49,7 +59,7 @@ async def test_video_comments_are_optional_and_keep_the_pinned_reply_first(
     parser = make_parser(
         BilibiliParser, video_quality="_720P", video_codec_list=["AVC"]
     )
-    parser.cfg.rules.max_comments = 2 if comments_mode != "disabled" else 0
+    parser.cfg.collection.max_comments = 2 if comments_mode != "disabled" else 0
     url = CASES["bilibili"]["regular_video"].url
     bvid = urlsplit(url).path.rsplit("/", 1)[-1]
     video = Video(bvid=bvid)
@@ -62,10 +72,12 @@ async def test_video_comments_are_optional_and_keep_the_pinned_reply_first(
         "owner": {"mid": 7, "name": "Alice", "face": ""},
         "stat": dict.fromkeys(
             ["view", "danmaku", "reply", "favorite", "coin", "share", "like"], 3
-        ),
+        )
+        | {"like": 0, "favorite": 12, "share": 6},
         "pubdate": 1700000000,
         "ctime": 1700000000,
     }
+    metadata["stat"].update(coin=0, danmaku=7)
     monkeypatch.setattr(Video, "get_info", AsyncMock(return_value=metadata))
 
     avatar_url = "https://i0.hdslb.com/bfs/face/commenter.jpg"
@@ -82,7 +94,14 @@ async def test_video_comments_are_optional_and_keep_the_pinned_reply_first(
         "like": 1,
         "count": 5,
         "up_action": {"like": True, "reply": True},
-        "replies": [{"member": {"uname": "Carol"}, "content": {"message": "A reply"}}],
+        "replies": [
+            {
+                "rpid_str": "4000000000000000001",
+                "parent": 1,
+                "member": {"uname": "Carol"},
+                "content": {"message": "A reply"},
+            }
+        ],
     }
     hot = {
         "rpid": 2,
@@ -99,7 +118,15 @@ async def test_video_comments_are_optional_and_keep_the_pinned_reply_first(
             "cursor": {"all_count": 81},
             "top": {"upper": pinned},
             "top_replies": [{**pinned, "rpid_str": "1"}],
-            "replies": [{"rpid": 9, "content": None}, hot, {**hot, "rpid": 3}],
+            "replies": [
+                {"rpid": 9, "content": None},
+                hot,
+                {
+                    "rpid": 3,
+                    "member": {"uname": "Another reader"},
+                    "content": {"message": "Also returned"},
+                },
+            ],
         },
         side_effect=TimeoutError if comments_mode == "failure" else None,
     )
@@ -107,28 +134,58 @@ async def test_video_comments_are_optional_and_keep_the_pinned_reply_first(
 
     result = await parser.parse(*parser.search_url(url))
 
-    assert result.text.endswith("The post body")
-    assert len(result.video_contents) == 1
+    assert contents_of_type(result, VideoContent)[0].description == "The post body"
+    assert len(contents_of_type(result, VideoContent)) == 1
+    assert result.view_count == 3
+    assert result.extra["platform_metrics"] == {"coin_count": 0, "danmaku_count": 7}
+    assert contents_of_type(result, VideoContent)[0].view_count is None
     if comments_mode == "enabled":
         assert result.comment_count == 81
+        assert (result.like_count, result.favorite_count, result.share_count) == (
+            0,
+            12,
+            6,
+        )
         source = downloader.download.return_value
         assert result.comments == [
             Comment(
                 "Alice",
-                "Pinned [wave]",
-                1700000000,
-                1,
-                source,
-                body=(result.comments[0].body[0], StickerContent(source, "[wave]")),
-                replies=(Comment("Carol", "A reply"),),
+                source_id="1",
+                contents=(
+                    result.comments[0].contents[0],
+                    StickerContent(source, "[wave]"),
+                ),
+                timestamp=1700000000,
+                like_count=1,
+                avatar=source,
+                replies=(
+                    Comment(
+                        "Carol",
+                        source_id="4000000000000000001",
+                        reply_id="1",
+                        reply_name="Alice",
+                        contents=result.comments[0].replies[0].contents,
+                    ),
+                ),
                 reply_count=5,
                 pinned=True,
                 author_liked=True,
             ),
-            Comment("Bob", "", 1700000001, 20, pictures=(source,)),
+            Comment(
+                "Bob",
+                source_id="2",
+                contents=(ImageContent(source),),
+                timestamp=1700000001,
+                like_count=20,
+            ),
+            Comment(
+                "Another reader", source_id="3", contents=result.comments[2].contents
+            ),
         ]
-        assert isinstance(part := result.comments[0].body[0], TextContent)
+        assert result.comments[2].text == "Also returned"
+        assert isinstance(part := result.comments[0].contents[0], TextContent)
         assert part.text == "Pinned "
+        assert result.comments[0].replies[0].text == "A reply"
         assert {call.args[0] for call in downloader.download.call_args_list} == {
             avatar_url,
             picture_url,
@@ -147,6 +204,59 @@ async def test_video_comments_are_optional_and_keep_the_pinned_reply_first(
             order=OrderType.LIKE,
             credential=video.credential,
         )
+
+
+@pytest.mark.asyncio
+async def test_video_summary_belongs_to_the_selected_part(make_parser, monkeypatch):
+    parser = make_parser(
+        BilibiliParser, video_quality="_720P", video_codec_list=["AVC"]
+    )
+    parser.cfg.collection.max_comments = 0
+    video = Video(bvid="BV1xx411c7mD")
+    monkeypatch.setattr(video.credential, "has_sessdata", lambda: True)
+    monkeypatch.setattr(parser, "_get_video", AsyncMock(return_value=video))
+    monkeypatch.setattr(
+        Video,
+        "get_info",
+        AsyncMock(
+            return_value={
+                "bvid": "BV1xx411c7mD",
+                "title": "Video",
+                "desc": "Author description",
+                "duration": 60,
+                "owner": {"mid": 7, "name": "Alice", "face": ""},
+                "stat": dict.fromkeys(
+                    ["view", "danmaku", "reply", "favorite", "coin", "share", "like"], 0
+                ),
+                "pubdate": 1700000000,
+                "ctime": 1700000000,
+                "pages": [
+                    {"part": "One", "ctime": 1700000000, "duration": 30},
+                    {"part": "Two", "ctime": 1700000000, "duration": 30},
+                ],
+            }
+        ),
+    )
+    get_cid = AsyncMock(side_effect=[101, 102])
+    get_summary = AsyncMock(
+        side_effect=[
+            {"model_result": None},
+            {"model_result": {"summary": "Second part summary"}},
+        ]
+    )
+    monkeypatch.setattr(Video, "get_cid", get_cid)
+    monkeypatch.setattr(Video, "get_ai_conclusion", get_summary)
+
+    first = await parser.parse_video(bvid="BV1xx411c7mD")
+    second = await parser.parse_video(bvid="BV1xx411c7mD", page_num=2)
+
+    (first_video,) = contents_of_type(first, VideoContent)
+    (second_video,) = contents_of_type(second, VideoContent)
+    assert first_video.description == second_video.description == "Author description"
+    assert first_video.ai_summary == ""
+    assert second_video.ai_summary == "Second part summary"
+    assert get_cid.await_args_list == [call(0), call(1)]
+    assert get_summary.await_args_list == [call(101), call(102)]
 
 
 @pytest.mark.asyncio
@@ -172,7 +282,7 @@ async def test_video_input_selects_expected_part(case: Case, make_parser, monkey
     identifiers = (
         {"bvid": video_id} if video_id.startswith("BV") else {"avid": int(video_id[2:])}
     )
-    parse_video = AsyncMock(return_value=parser.result())
+    parse_video = AsyncMock(return_value=Post(platform=parser.platform))
     monkeypatch.setattr(parser, "parse_video", parse_video)
 
     await parser.parse(*parser.search_url(case.url))
@@ -196,6 +306,7 @@ async def test_live_room_extracts_host_and_preview_images(
                 "cover": cover,
                 "keyframe": keyframe,
                 "tags": "games",
+                "live_status": 1,
                 "area_name": "Strategy",
                 "parent_area_name": "Gaming",
             },
@@ -211,11 +322,14 @@ async def test_live_room_extracts_host_and_preview_images(
     result = await parser.parse(*parser.search_url(case.url))
 
     assert result.title and "Live room" in result.title
-    assert result.text and "Strategy" in result.text
+    (preview,) = contents_of_type(result, LiveRoomContent)
+    assert preview.status == "live"
+    assert preview.categories == ("Gaming", "Strategy")
+    assert preview.tags == ("games",)
     assert result.author and result.author.name == "Alice"
     room_id = urlsplit(case.url).path.strip("/")
     assert result.url and result.url.endswith(f"&cid={room_id}")
-    assert len(result.img_contents) == 2
+    assert preview.cover and preview.keyframe
     assert [call.args[0] for call in download_calls(downloader, ".jpg")] == [
         cover,
         keyframe,
@@ -304,13 +418,17 @@ async def test_bv_url_selects_requested_part(
     assert result.url == f"https://bilibili.com/{bvid}?p=2"
     assert result.title and "Part two" in result.title
     assert result.timestamp == 1700000001
-    (video,) = result.video_contents
+    (video,) = contents_of_type(result, VideoContent)
     assert video.duration == 45
     assert video.title == "Part two"
     assert video.dimensions == (1920, 1080)
-    assert video.url == ""
+    assert video.source.url == ""
+    assert video.cover is not None
 
-    async with asyncio.timeout(3), aclosing(service.load_media(result)) as updates:
+    async with (
+        asyncio.timeout(3),
+        aclosing(service.load_media(sources=(video.cover, video.source))) as updates,
+    ):
         cover_update = await anext(updates)
         assert cover_update.path == cover_path
         assert cover_update.size_bytes == len(b"cover")
@@ -336,10 +454,10 @@ async def test_bv_url_selects_requested_part(
             file_name=f"{bvid}-2.mp4",
             backup_urls=(mobile_backup,),
         )
-        assert video.url == mobile_url
+        assert video.source.url == mobile_url
     elif mode == "mp4":
         get_download_url.assert_not_awaited()
-        assert video.url == video_url
+        assert video.source.url == video_url
         fetch_video.assert_awaited_once_with(
             video_url,
             file_name=f"{bvid}-2.mp4",
@@ -348,7 +466,7 @@ async def test_bv_url_selects_requested_part(
     else:
         get_download_url.assert_not_awaited()
         fetch_video.assert_not_awaited()
-        assert video.url == ""
+        assert video.source.url == ""
     assert download_calls(downloader, ".jpg")[-1].args == (cover,)
 
 
@@ -474,8 +592,15 @@ async def test_dynamic_keeps_body_and_available_original(
         text="My comment",
         kind="DYNAMIC_TYPE_WORD" if original == "absent" else "DYNAMIC_TYPE_FORWARD",
     )
+    post["modules"]["module_stat"] = {
+        "like": {"count": 1},
+        "forward": {"count": 0},
+    }
     if original == "present":
-        post["orig"] = dynamic_post(456, text="Original post")
+        parent = dynamic_post(456, text="Original post", kind="DYNAMIC_TYPE_FORWARD")
+        parent["modules"]["module_stat"] = {"like": {"count": 15}}
+        parent["orig"] = dynamic_post(789, text="Second-level post")
+        post["orig"] = parent
     elif original == "deleted":
         post["orig"] = {"type": "DYNAMIC_TYPE_NONE", "visible": False}
     monkeypatch.setattr(Dynamic, "is_article", AsyncMock(return_value=False))
@@ -483,13 +608,21 @@ async def test_dynamic_keeps_body_and_available_original(
 
     result = await parser.parse(*parser.search_url("https://t.bilibili.com/123"))
 
-    assert result.text == "My comment"
+    assert body_text(result) == "My comment"
+    assert (result.like_count, result.favorite_count, result.share_count) == (
+        1,
+        None,
+        0,
+    )
     assert result.url == "https://t.bilibili.com/123"
     if original == "present":
-        assert result.repost and result.repost.text == "Original post"
-        assert result.repost.url == "https://t.bilibili.com/456"
+        assert isinstance(reference := result.contents[-1], PostReferenceContent)
+        assert body_text(reference.post) == "Original post"
+        assert reference.post.like_count == 15
+        assert reference.post.url == "https://t.bilibili.com/456"
+        assert list(reference.post.iter_referenced_posts()) == []
     else:
-        assert result.repost is None
+        assert list(result.iter_referenced_posts()) == []
 
 
 @pytest.mark.asyncio
@@ -500,6 +633,20 @@ async def test_video_dynamic_uses_lazy_video_and_keeps_post_metadata(
     parser = make_parser(
         BilibiliParser, video_quality="_720P", video_codec_list=["AVC"]
     )
+    parser.cfg.collection.max_comments = 1
+    fetch_comments = AsyncMock(
+        return_value={
+            "cursor": {"all_count": 9},
+            "replies": [
+                {
+                    "rpid": 5,
+                    "member": {"uname": "Viewer"},
+                    "content": {"message": "Video comment"},
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(bilibili_module, "get_comments_lazy", fetch_comments)
     bvid = "BV1584y167sD"
     cover = "https://cdn.example/cover.jpg"
     post = dynamic_post(
@@ -517,6 +664,7 @@ async def test_video_dynamic_uses_lazy_video_and_keeps_post_metadata(
             },
         },
     )
+    post["modules"]["module_stat"] = {"comment": {"count": 5}}
     monkeypatch.setattr(Dynamic, "is_article", AsyncMock(return_value=False))
     monkeypatch.setattr(Dynamic, "get_info", AsyncMock(return_value={"item": post}))
     get_info = AsyncMock(
@@ -542,6 +690,7 @@ async def test_video_dynamic_uses_lazy_video_and_keeps_post_metadata(
     extract = AsyncMock(return_value=((video_url,), ()))
     monkeypatch.setattr(parser, "extract_download_urls", extract)
     destination = tmp_path / "video.mp4"
+    destination.write_bytes(b"video")
     video_source = MediaSource.from_path(destination)
     cover_source = downloader.download.return_value
     downloader.download.side_effect = lambda url, **kwargs: (
@@ -552,19 +701,31 @@ async def test_video_dynamic_uses_lazy_video_and_keeps_post_metadata(
         *parser.search_url("https://www.bilibili.com/dynamic/123")
     )
 
-    assert result.text == "New upload"
+    assert body_text(result) == "New upload"
+    assert result.view_count is None
     assert result.url == "https://t.bilibili.com/123"
     assert result.timestamp == 1700000000
+    assert result.comment_count == 5
+    assert not result.comments
     assert result.author and result.author.name == "Alice"
-    assert result.send_groups[0].contents == result.contents
+    assert result.author.source_id == "7"
+    assert result.author.profile_url == "https://space.bilibili.com/7"
     extract.assert_not_awaited()
     if available:
-        (video,) = result.video_contents
+        (reference,) = contents_of_type(result, PostReferenceContent)
+        assert reference.relation == "embed"
+        (video,) = contents_of_type(reference.post, VideoContent)
         assert video.cover and video.duration == 45
-        assert await video.get_path() == destination
+        assert reference.post.view_count == 0
+        assert reference.post.comment_count == 9
+        assert [comment.text for comment in reference.post.comments] == [
+            "Video comment"
+        ]
+        fetch_comments.assert_awaited_once()
+        assert await video.source.get_path() == destination
         extract.assert_awaited_once()
     else:
-        (image,) = result.img_contents
+        (image,) = contents_of_type(result, ImageContent)
         assert image.source is cover_source
         assert download_calls(downloader, ".jpg") == [
             call(cover, default_suffix=".jpg")
@@ -586,7 +747,7 @@ async def test_article_dynamic_reuses_opus_content_order(
     parser = make_parser(
         BilibiliParser, video_quality="_720P", video_codec_list=["AVC"]
     )
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     fetch_comments = AsyncMock(
         return_value={
             "replies": [
@@ -607,6 +768,14 @@ async def test_article_dynamic_reuses_opus_content_order(
                 "type": 0,
                 "basic": {"title": "Article", "rid_str": "456", "comment_type": 12},
                 "modules": [
+                    {
+                        "module_type": "MODULE_TYPE_STAT",
+                        "module_stat": {
+                            "like": {"count": "22"},
+                            "favorite": {"count": 0},
+                            "forward": {"count": "3"},
+                        },
+                    },
                     {
                         "module_type": "MODULE_TYPE_AUTHOR",
                         "module_author": {
@@ -669,21 +838,107 @@ async def test_article_dynamic_reuses_opus_content_order(
     result = await parser.parse(*parser.search_url("https://t.bilibili.com/123"))
 
     assert result.title == "Article"
+    assert (result.like_count, result.favorite_count, result.share_count) == (22, 0, 3)
     assert result.url == "https://t.bilibili.com/123"
-    assert result.text == "After the image"
+    leading, image, trailing = result.contents
+    assert isinstance(leading, TextContent) and leading.text == "Before the image"
+    assert isinstance(trailing, TextContent) and trailing.text == "After the image"
     if live:
-        (photo,) = result.live_photo_contents
-        assert photo.url == clip_url
-        assert photo.preview and photo.preview.dimensions == (640, 480)
-        assert isinstance(result.contents[0], TextContent)
-        assert result.contents[0].text == "Before the image"
+        assert isinstance(image, LivePhotoContent) and image.source.url == clip_url
+        assert image.preview and image.preview.dimensions == (640, 480)
     else:
-        (image,) = result.graphics_contents
-        assert image.text == "Before the image"
-        assert image.dimensions == (640, 480)
+        assert isinstance(image, ImageContent) and image.dimensions == (640, 480)
     assert [comment.text for comment in result.comments] == ["A comment"]
     assert fetch_comments.await_args.args == (456, CommentResourceType.ARTICLE)
     get_info.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_opus_keeps_top_album_as_a_gallery(make_parser, downloader):
+    parser = make_parser(
+        BilibiliParser, video_quality="_720P", video_codec_list=["AVC"]
+    )
+    urls = ["https://cdn.example/first.jpg", "https://cdn.example/second.jpg"]
+    opus = Mock(spec=Opus)
+    opus.get_info = AsyncMock(
+        return_value={
+            "item": {
+                "id_str": "123",
+                "type": 0,
+                "modules": [
+                    {
+                        "module_type": "MODULE_TYPE_AUTHOR",
+                        "module_author": {
+                            "name": "Alice",
+                            "face": "",
+                            "mid": 7,
+                            "pub_time": "",
+                            "pub_ts": 1700000000,
+                        },
+                    },
+                    {
+                        "module_type": "MODULE_TYPE_TOP",
+                        "module_top": {
+                            "display": {
+                                "album": {"pics": [{"url": url} for url in urls]}
+                            }
+                        },
+                    },
+                ],
+            }
+        }
+    )
+
+    result = await parser._parse_opus_obj(opus)
+
+    (gallery,) = result.contents
+    assert isinstance(gallery, GalleryContent)
+    assert [type(item) for item in gallery.items] == [ImageContent, ImageContent]
+    assert [call.args[0] for call in download_calls(downloader, ".jpg")] == urls
+
+
+@pytest.mark.asyncio
+async def test_favorite_item_keeps_cover_and_intro_with_its_link(
+    make_parser, monkeypatch, downloader
+):
+    parser = make_parser(
+        BilibiliParser, video_quality="_720P", video_codec_list=["AVC"]
+    )
+    fetch = AsyncMock(
+        return_value={
+            "info": {
+                "title": "Favorite videos",
+                "cover": "",
+                "upper": {"mid": 7, "name": "Alice", "face": ""},
+                "ctime": 1700000000,
+                "mtime": 1700000000,
+                "media_count": 1,
+                "intro": "",
+            },
+            "medias": [
+                {
+                    "title": "Video",
+                    "cover": "https://i0.hdslb.com/cover.jpg",
+                    "intro": "Video intro",
+                    "link": "bilibili://video/456",
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(favorite_list, "get_video_favorite_list_content", fetch)
+
+    result = await parser.parse_favlist(123)
+
+    (item,) = result.contents
+    assert isinstance(item, LinkContent)
+    assert item.url == "https://bilibili.com/video/av456"
+    assert item.title == "Video"
+    assert item.description == "Video intro"
+    assert item.preview is downloader.download.return_value
+    downloader.download.assert_called_once_with(
+        "https://i0.hdslb.com/cover.jpg", default_suffix=".jpg"
+    )
+    fetch.assert_awaited_once_with(123)
 
 
 @pytest.mark.asyncio
@@ -706,6 +961,6 @@ async def test_bilibili_episode_returns_introduction(make_parser, http, response
     ]
     result = await parser.parse(*parser.search_url(url))
     assert result.title == "Season"
-    assert "Episode" in result.text
-    assert not result.video_contents
+    assert "Episode" in body_text(result)
+    assert not contents_of_type(result, VideoContent)
     assert http.get.call_args.kwargs["params"] == {"ep_id": "812"}

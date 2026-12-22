@@ -1,5 +1,6 @@
 """Parse public CNBlogs articles."""
 
+import re
 from asyncio import timeout
 from datetime import datetime
 from functools import partial
@@ -9,24 +10,19 @@ from urllib.parse import urljoin, urlsplit
 
 from aiohttp import ClientError
 from bs4 import BeautifulSoup
-from bs4.element import Comment, NavigableString, Tag
+from bs4.element import Tag
 
 from ..config import PluginConfig
 from ..downloaders import AiohttpDownloader
 from ..exception import ContentUnavailableError, ParseException
 from ..models import (
     Author,
-    CodeBlockContent,
-    MathContent,
     MediaSource,
-    ParseResult,
     Platform,
-    SendGroup,
-    TableContent,
-    TextContent,
+    Post,
     VideoContent,
 )
-from ..utils.article import article_contents, parse_article_table
+from ..utils.article import article_contents
 from ..utils.comments import comment_media_url
 from ..utils.url import is_trusted_https_url
 from ..utils.webpage import fetch_public_page
@@ -56,9 +52,7 @@ class CNBlogsParser(BaseParser):
 
     def _article_component(
         self, node: Tag, *, article_url: str
-    ) -> MathContent | CodeBlockContent | TableContent | VideoContent | None:
-        if node.name == "table":
-            return parse_article_table(node)
+    ) -> VideoContent | str | None:
         if node.name == "video":
             for candidate in (node, *node.find_all("source", recursive=False)):
                 src = candidate.get("src")
@@ -81,36 +75,20 @@ class CNBlogsParser(BaseParser):
                             default_suffix=f".{extension}",
                             headers={"Referer": article_url},
                         ),
-                        format=extension,
                     )
             return None
-        if node.name == "pre":
-            text = "".join(
-                str(part) if isinstance(part, NavigableString) else "\n"
-                for part in node.descendants
-                if (isinstance(part, NavigableString) and not isinstance(part, Comment))
-                or (isinstance(part, Tag) and part.name == "br")
-            )
-            if not text:
-                return None
-            code = node.find("code", recursive=False)
-            language = next(
-                (
-                    name.removeprefix("language-")
-                    for tag in (code, node)
-                    if isinstance(tag, Tag)
-                    for name in tag.get_attribute_list("class")
-                    if isinstance(name, str) and name.startswith("language-")
-                ),
-                "",
-            )
-            return CodeBlockContent(text, language)
         if "math" in node.get_attribute_list("class"):
             text = node.get_text().strip()
-            for left, right, display in ((r"\[", r"\]", True), (r"\(", r"\)", False)):
-                if text.startswith(left) and text.endswith(right):
-                    if latex := text[len(left) : -len(right)].strip():
-                        return MathContent(latex, display)
+            if text.startswith(r"\[") and text.endswith(r"\]"):
+                # Indented Markdown blocks preserve the LaTeX source literally.
+                return (
+                    "\n\n"
+                    + "\n".join(f"    {line}" for line in text.splitlines())
+                    + "\n\n"
+                )
+            if text.startswith(r"\(") and text.endswith(r"\)"):
+                fence = "`" * (1 + max(map(len, re.findall(r"`+", text)), default=0))
+                return f"{fence} {text} {fence}"
         return None
 
     async def _find_author_avatar(
@@ -149,7 +127,7 @@ class CNBlogsParser(BaseParser):
         "cnblogs.com/",
         rf"(?<![\w.@/-])https?://(?:www\.)?cnblogs\.com{ARTICLE_PATH}(?=$|[\s?#<>\])，。！？])",
     )
-    async def _parse_article(self, searched: Match[str]) -> ParseResult:
+    async def _parse_article(self, searched: Match[str]) -> Post:
         """Extract the main article and its embedded media.
 
         Args:
@@ -192,6 +170,7 @@ class CNBlogsParser(BaseParser):
             final_url,
             ("cnblogs.com", "cnblogsimg.com"),
             self.downloader,
+            markdown=True,
             parse_special=partial(self._article_component, article_url=final_url),
         )
         if not contents:
@@ -199,22 +178,14 @@ class CNBlogsParser(BaseParser):
         avatar = (
             await self._find_author_avatar(blog, final_url) if author_node else None
         )
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=article_id,
             url=final_url,
             title=title,
-            author=Author(author, avatar=avatar),
-            timestamp=timestamp,
-            text="\n".join(
-                item.plain_text
-                if isinstance(item, (MathContent, TableContent))
-                else item.text
-                for item in contents
-                if isinstance(
-                    item, (TextContent, MathContent, CodeBlockContent, TableContent)
-                )
+            author=Author(
+                author, avatar=avatar, profile_url=f"https://www.cnblogs.com/{blog}"
             ),
+            timestamp=timestamp,
             contents=contents,
-            send_groups=[
-                SendGroup(contents=[TextContent(title), *contents], render_card=False)
-            ],
         )

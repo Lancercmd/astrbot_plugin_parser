@@ -9,18 +9,38 @@ from aiohttp import ClientError
 
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
     ImageContent,
     LivePhotoContent,
     MediaSource,
     StickerContent,
     TextContent,
+    VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.douyin import (
     DouyinParser,
     ProbedVideo,
 )
-from data.plugins.astrbot_plugin_parser.core.utils import live_photo as live_photo_utils
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.core.parsers.douyin.video import work_counts
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    contents_of_type,
+    download_calls,
+)
+
+
+def test_public_zero_play_counts_do_not_report_zero_views():
+    counts = work_counts(
+        {"play_count": 0, "digg_count": 3597},
+        {"play_count": "0", "collect_count": 233, "share_count": 0},
+    )
+
+    assert counts == {
+        "view_count": None,
+        "like_count": 3597,
+        "favorite_count": 233,
+        "share_count": 0,
+    }
 
 
 @pytest.mark.asyncio
@@ -28,7 +48,7 @@ async def test_slides_parse_comments_from_signed_web_request(
     make_parser, http, response, body_response, downloader
 ):
     parser = make_parser(DouyinParser, cookies="sessionid=test")
-    parser.cfg.rules.max_comments = 3
+    parser.cfg.collection.max_comments = 3
     emoji_url = "https://p3-pc-sign.douyinpic.com/sticker"
     animated = "https://p26-sign.douyinpic.com/comment.gif"
     static = "https://p11-sign.douyinpic.com/comment.webp"
@@ -101,21 +121,22 @@ async def test_slides_parse_comments_from_signed_web_request(
         ("Reader", "A [笑哭][未知] comment[笑哭]"),
         ("Second", "[图片表情]"),
         ("Third", "[笑哭] [图片表情]"),
+        ("Other", "Past the configured limit"),
     ]
-    before, sticker, unknown, repeated = result.comments[0].body
+    before, sticker, unknown, repeated = result.comments[0].contents
     assert isinstance(before, TextContent) and before.text == "A "
-    assert isinstance(sticker, StickerContent) and sticker.fallback_text == "[笑哭]"
+    assert isinstance(sticker, StickerContent) and sticker.alt == "[笑哭]"
     assert isinstance(unknown, TextContent) and unknown.text == "[未知] comment"
     assert repeated is sticker
-    assert not result.comments[1].body
-    catalog_sticker, space, image_sticker = result.comments[2].body
+    (unresolved,) = result.comments[1].contents
+    assert isinstance(unresolved, TextContent) and unresolved.text == "[图片表情]"
+    catalog_sticker, space, image_sticker = result.comments[2].contents
     assert isinstance(catalog_sticker, StickerContent)
-    assert catalog_sticker.layout == "inline"
+    assert catalog_sticker.block is False
     assert isinstance(space, TextContent) and space.text == " "
     assert isinstance(image_sticker, StickerContent)
-    assert image_sticker.fallback_text == "[图片表情]"
-    assert image_sticker.layout == "block"
-    assert not result.comments[2].pictures
+    assert image_sticker.alt == "[图片表情]"
+    assert image_sticker.block is True
     sticker_download = next(
         request
         for request in download_calls(downloader, ".png")
@@ -150,6 +171,11 @@ async def test_slides_extract_static_and_animated_images(
     animation = "https://cdn.example/animation.mp4"
     music = "https://lf9-music-east.douyinstatic.com/album.mp3"
     avatar = "https://cdn.example/avatar.jpg"
+    soundtrack = MediaSource.from_url(music, AsyncMock())
+    default_source = downloader.download.return_value
+    downloader.download.side_effect = lambda url, **_: (
+        soundtrack if url == music else default_source
+    )
     http.get.side_effect = [
         response(
             {
@@ -193,15 +219,18 @@ async def test_slides_extract_static_and_animated_images(
     assert result.title == "Photo carousel"
     assert result.author and result.author.name == "Alice"
     assert result.timestamp == 1700000000
-    clip, image = result.contents
+    (gallery,) = result.contents
+    assert isinstance(gallery, GalleryContent)
+    clip, image = gallery.items
     assert isinstance(clip, LivePhotoContent)
+    assert isinstance(image, ImageContent)
     assert clip.preview is not None
     assert clip.preview.dimensions == (1920, 1080)
     assert clip.preview.alt == "Animated scene"
-    assert result.img_contents == [image]
-    (group,) = result.send_groups
-    assert group.contents == [image, clip]
-    assert clip.preview.origin in result.iter_media_sources()
+    assert gallery.background_audio is soundtrack
+    assert result.author.avatar is default_source
+    assert clip.preview.source is image.source is default_source
+    assert clip.source.url == animation
     assert [call.args[0] for call in download_calls(downloader, ".jpg")] == [
         photo,
         still,
@@ -215,8 +244,8 @@ async def test_slides_extract_static_and_animated_images(
 
 
 @pytest.mark.asyncio
-async def test_live_photo_gallery_continues_music_across_clips(
-    make_parser, http, response, downloader, tmp_path, monkeypatch
+async def test_live_photo_gallery_preserves_original_clips_and_soundtrack(
+    make_parser, http, response, downloader, tmp_path
 ):
     parser = make_parser(DouyinParser)
     music = "https://lf9-music-east.douyinstatic.com/album.mp3"
@@ -258,30 +287,40 @@ async def test_live_photo_gallery_continues_music_across_clips(
             }
         ),
     ]
-    downloader.download.side_effect = lambda url, **_: MediaSource.from_path(
-        tmp_path / urlsplit(url).path.rsplit("/", 1)[-1]
+    for name in ("first.mp4", "second.mp4"):
+        (tmp_path / name).write_bytes(b"media")
+    load_music = AsyncMock(
+        side_effect=AssertionError("The parser must keep music separate")
     )
-
-    async def write_clip(source, output, *, background_audio, background_start):
-        output.write_text(str(background_start), encoding="utf-8")
-
-    async def join_clips(sources, output):
-        assert [path.name for path in sources] == ["first.mp4", "second.mp4"]
-        output.touch()
-
-    monkeypatch.setattr(live_photo_utils, "concatenate_clips", join_clips)
-    monkeypatch.setattr(live_photo_utils, "write_mp4_with_aac_lc", write_clip)
+    soundtrack = MediaSource.from_url(music, load_music)
+    downloader.download.side_effect = lambda url, **_: (
+        soundtrack
+        if url == music
+        else MediaSource.from_path(tmp_path / urlsplit(url).path.rsplit("/", 1)[-1])
+    )
     url = CASES["douyin"]["live_photo"].url
 
     result = await parser.parse(*parser.search_url(url))
 
-    combined = result.send_groups[0].combined_video
-    assert combined is not None
-    assert (await combined.get_path()).read_text(encoding="utf-8") == "1.25"
-    assert [
-        float((await clip.get_path()).read_text(encoding="utf-8"))
-        for clip in result.live_photo_contents
-    ] == [1.25, 4.269]
+    (gallery,) = result.contents
+    assert isinstance(gallery, GalleryContent)
+    first_clip, still, second_clip = gallery.items
+    assert isinstance(first_clip, LivePhotoContent)
+    assert isinstance(still, ImageContent)
+    assert isinstance(second_clip, LivePhotoContent)
+    assert gallery.background_start == 1.25
+    assert gallery.background_audio is soundtrack
+    clips = (first_clip, second_clip)
+    assert [clip.duration for clip in clips] == [3.019, 3.042]
+    assert [await clip.source.get_path() for clip in clips] == [
+        tmp_path / "first.mp4",
+        tmp_path / "second.mp4",
+    ]
+    assert [call.args[0] for call in download_calls(downloader, ".mp4")] == [
+        first,
+        second,
+    ]
+    load_music.assert_not_called()
     assert len(download_calls(downloader, ".mp3")) == 1
 
 
@@ -299,14 +338,17 @@ async def test_note_recovers_clips_without_replacing_share_images(
     music_url = "https://lf9-music-east.douyinstatic.com/track.mp3"
     item = {
         "desc": "Live photo",
-        "author": {"nickname": "Alice"},
+        "author": {"nickname": "Alice", "uid": "42", "sec_uid": "public-token"},
         "create_time": 1700000000,
         "images": [{"uri": "photo", "url_list": [photo]}],
+        "statistics": {"digg_count": 4, "collect_count": 2, "play_count": 200},
+        "text_extra": [{"hashtag_name": "Travel"}],
     }
     state = {"loaderData": {"note_(id)/page": {"videoInfoRes": {"item_list": [item]}}}}
     detail = {
         **item,
         "aweme_id": "1234" if mode == "unrelated" else work_id,
+        "statistics": {"digg_count": 0, "share_count": 9, "play_count": 0},
         "music": {"play_url": {"url_list": [music_url]}},
         "images": [
             {
@@ -324,6 +366,7 @@ async def test_note_recovers_clips_without_replacing_share_images(
         body_response(json.dumps({"aweme_detail": detail})),
     ]
     video_path = tmp_path / "clip.mp4"
+    video_path.write_bytes(b"video")
     if mode == "audio-unavailable":
         downloader.download.side_effect = lambda url, **_: (
             MediaSource(
@@ -336,18 +379,67 @@ async def test_note_recovers_clips_without_replacing_share_images(
     match = parser.search_url(url)
     result = await parser.parse(*match)
 
+    assert (result.like_count, result.favorite_count, result.share_count) == (
+        (4, 2, None) if mode == "unrelated" else (0, 2, 9)
+    )
+    assert result.view_count == 200
+    assert result.tags == ("Travel",)
+    assert result.author.source_id == "42"
+    assert result.author.profile_url == "https://www.douyin.com/user/public-token"
     assert download_calls(downloader, ".jpg")[-1].args == (photo,)
-    (media,) = result.contents
+    (gallery,) = result.contents
+    assert isinstance(gallery, GalleryContent)
+    (media,) = gallery.items
     if mode != "unrelated":
         assert isinstance(media, LivePhotoContent)
         assert media.preview is not None
-        assert media.url == clip
+        assert media.source.url == clip
         assert download_calls(downloader, ".mp3")[-1].args == (music_url,)
         if mode == "audio-unavailable":
-            assert await media.get_path() == video_path
+            assert await media.source.get_path() == video_path
     else:
         assert isinstance(media, ImageContent)
         assert not download_calls(downloader, ".mp3")
+
+
+@pytest.mark.asyncio
+async def test_static_gallery_retains_its_soundtrack_without_loading_it(
+    make_parser, http, response, downloader
+):
+    parser = make_parser(DouyinParser)
+    music = "https://lf9-music-east.douyinstatic.com/track.mp3"
+    first = "https://cdn.example/first.jpg"
+    second = "https://cdn.example/second.jpg"
+    http.get.side_effect = [
+        response(
+            {
+                "aweme_details": [
+                    {
+                        "desc": "Wallpaper collection",
+                        "create_time": 1700000000,
+                        "author": {"nickname": "Alice"},
+                        "images": [{"url_list": [first]}, {"url_list": [second]}],
+                        "music": {"play_url": {"url_list": [music]}},
+                        "image_album_music_info": {"begin_time": 2500},
+                    }
+                ]
+            }
+        ),
+        response(status=404),
+    ]
+    load = AsyncMock(side_effect=AssertionError("Gallery media should load on demand"))
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(url, load)
+
+    result = await parser.parse(*parser.search_url(CASES["douyin"]["slides"].url))
+
+    (gallery,) = result.contents
+    assert isinstance(gallery, GalleryContent)
+    assert [item.source.url for item in gallery.items] == [first, second]
+    assert gallery.background_audio is not None
+    assert gallery.background_audio.url == music
+    assert gallery.background_audio.path is None
+    assert gallery.background_start == 2.5
+    load.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -386,6 +478,7 @@ async def test_video_uses_detail_address_with_ordered_mirrors(
         "desc": "Sample video",
         "author": {"nickname": "Alice"},
         "create_time": 1700000000,
+        "statistics": {"play_count": 12000},
         "video": {
             "play_addr": {
                 "url_list": [
@@ -398,6 +491,7 @@ async def test_video_uses_detail_address_with_ordered_mirrors(
     detail = {
         **item,
         "aweme_id": work_id,
+        "statistics": {"play_count": 0, "digg_count": 42},
         "video": {
             "play_addr": {"url_list": [primary, mirror], "width": 1920, "height": 1080},
             "bit_rate": [
@@ -427,7 +521,9 @@ async def test_video_uses_detail_address_with_ordered_mirrors(
     result = await parser.parse(*parser.search_url(case.url))
 
     assert result.title == "Sample video"
-    assert len(result.video_contents) == 1
+    assert result.view_count == 12000
+    assert result.like_count == 42
+    assert len(contents_of_type(result, VideoContent)) == 1
     (download,) = download_calls(downloader, ".mp4")
     urls = {
         "primary": primary,
@@ -492,13 +588,13 @@ async def test_video_uses_probe_result_or_play_address(
     assert result.author and result.author.name == "Alice"
     if quality:
         probe.assert_not_awaited()
-        assert not result.video_contents
+        assert not contents_of_type(result, VideoContent)
         return
 
     probe.assert_awaited_once_with("sample", share_url)
-    (content,) = result.video_contents
+    (content,) = contents_of_type(result, VideoContent)
     assert content.duration == 12
-    assert content.size == size
+    assert content.source.size_bytes is None
     assert download_calls(downloader, ".mp4")[-1].args == (
         probed_url if size else play_address,
     )

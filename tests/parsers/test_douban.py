@@ -10,9 +10,20 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     ParseException,
     VerificationRequiredError,
 )
-from data.plugins.astrbot_plugin_parser.core.models import ImageContent, TextContent
+from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
+    ImageContent,
+    MarkdownContent,
+    MediaSource,
+    TextContent,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers import DoubanParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -44,23 +55,20 @@ async def test_search_normalizes_both_subject_types_and_defers_covers(
     assert parser.supports_search
     film, novel = await parser.search(" 小王子 ")
 
-    assert film.item_id == "movie:1084336"
-    assert novel.item_id == "book:1084336"
-    assert film.platform == novel.platform == "douban"
+    assert film.source_id == "movie:1084336"
+    assert novel.source_id == "book:1084336"
+    assert film.platform.name == novel.platform.name == "douban"
     assert film.title == novel.title == "小王子"
-    assert film.subtitle == "电影 · 2015"
-    assert novel.subtitle == "图书 · 2003"
-    assert film.author == movie["sub_title"]
-    assert novel.author == book["author_name"]
-    assert film.thumbnail == cover and film.thumbnail_via_server
-    assert novel.thumbnail == ""
+    assert film.summary == "电影 · 2015"
+    assert novel.summary == "图书 · 2003"
+    assert film.author.name == movie["sub_title"]
+    assert novel.author.name == book["author_name"]
+    assert isinstance(film.cover.source, MediaSource)
+    assert novel.cover is None
     assert film.url == "https://movie.douban.com/subject/1084336/"
     assert novel.url == "https://book.douban.com/subject/1084336/"
     for item in (film, novel):
         assert parser.search_url(item.url)[1][3] == "1084336"
-    assert not download_calls(downloader, ".jpg")
-    assert parser.search_thumbnail(novel) is None
-    assert parser.search_thumbnail(film) is not None
     assert download_calls(downloader, ".jpg") == [
         call(cover, default_suffix=".jpg", headers={"Referer": film.url})
     ]
@@ -71,7 +79,7 @@ async def test_search_normalizes_both_subject_types_and_defers_covers(
 
 
 @pytest.mark.asyncio
-async def test_search_slices_the_combined_suggestion_list(
+async def test_search_preserves_complete_unpaginated_suggestions(
     make_parser, http, body_response
 ):
     parser = make_parser(DoubanParser)
@@ -82,18 +90,16 @@ async def test_search_slices_the_combined_suggestion_list(
     )
 
     first = await parser.search("sample", count=2)
-    second = await parser.search("sample", page=2, count=2)
-    third = await parser.search("sample", page=3, count=2)
-
-    assert [item.item_id for item in first + second + third] == [
+    assert [item.source_id for item in first] == [
         "movie:1",
         "book:1",
         "movie:2",
         "book:2",
         "movie:3",
     ]
-    assert await parser.search("sample", page=4, count=2) == []
+    assert http.get.call_count == 2
     http.get.reset_mock()
+    assert await parser.search("sample", page=2, count=2) == []
     assert await parser.search("  ") == []
     assert await parser.search("sample", count=0) == []
     http.get.assert_not_called()
@@ -119,7 +125,7 @@ async def test_search_preserves_available_results_and_rejects_failed_responses(
         with pytest.raises(ParseException):
             await parser.search("sample")
     else:
-        assert [item.item_id for item in await parser.search("sample")] == expected
+        assert [item.source_id for item in await parser.search("sample")] == expected
 
 
 @pytest.mark.asyncio
@@ -135,6 +141,8 @@ async def test_movie_keeps_canonical_url_and_orders_summary_before_cover(
             '<h1>Sample movie</h1><div id="info">'
             '<a rel="v:directedBy">Sample director</a><br>2024</div>'
             '<span class="rating_num">8.5</span>'
+            '<meta itemprop="bestRating" content="10">'
+            '<span property="v:votes">1234</span>'
             '<div id="link-report"><span class="all">Full synopsis</span></div>'
             f'<div id="mainpic"><img src="{cover}"></div>'
         ),
@@ -145,19 +153,20 @@ async def test_movie_keeps_canonical_url_and_orders_summary_before_cover(
     assert result.url == url
     assert result.title == "Sample movie"
     assert result.author is not None and result.author.name == "Sample director"
-    assert result.text.splitlines() == [
+    assert body_text(result).splitlines() == [
         "Sample director",
         "2024",
         "豆瓣评分 8.5",
         "",
         "Full synopsis",
     ]
-    (image,) = result.contents
+    assert result.extra["platform_metrics"] == {
+        "rating": {"value": 8.5, "scale": 10, "vote_count": 1234}
+    }
+    description, image = result.contents
+    assert isinstance(description, TextContent)
     assert isinstance(image, ImageContent)
-    (group,) = result.send_groups
-    caption, attachment = group.contents
-    assert isinstance(caption, TextContent) and caption.text.endswith("Full synopsis")
-    assert attachment is image
+    assert description.text.endswith("Full synopsis")
     assert download_calls(downloader, ".jpg") == [
         call(cover, headers={"Referer": url}, default_suffix=".jpg")
     ]
@@ -188,13 +197,12 @@ async def test_mobile_book_uses_description_and_skips_untrusted_cover(
     assert result.url == url
     assert result.title == "Sample book"
     assert result.author is None
-    assert result.text.splitlines() == [
+    assert body_text(result).splitlines() == [
         "Original title",
         "Sample publisher",
         "Book synopsis",
     ]
-    assert not result.contents
-    assert not result.send_groups
+    assert not contents_of_type(result, ImageContent)
     assert not download_calls(downloader, ".jpg")
 
 
@@ -227,12 +235,17 @@ async def test_subject_redirect_must_stay_on_same_item(
 @pytest.mark.parametrize(
     ("sample", "topic_id", "layout", "expected_types"),
     [
-        ("desktop_group_topic", "490753319", "horizontal", [TextContent, ImageContent]),
+        (
+            "desktop_group_topic",
+            "490753319",
+            "horizontal",
+            [MarkdownContent, GalleryContent],
+        ),
         (
             "mobile_group_topic",
             "472573751",
             "vertical",
-            [TextContent, ImageContent, TextContent],
+            [MarkdownContent, ImageContent, MarkdownContent],
         ),
     ],
 )
@@ -279,12 +292,12 @@ async def test_group_topic_preserves_body_photo_order(
     assert result.author and result.author.name == "Sample author"
     assert result.timestamp == 1781405309
     assert [type(item) for item in result.contents] == expected_types
-    assert result.text.splitlines()[0] == "First paragraph"
-    (group,) = result.send_groups
-    header = group.contents[0]
-    assert isinstance(header, TextContent)
-    assert header.text == "豆瓣 @Sample author | Sample topic"
-    assert group.contents[1:] == result.contents
+    if layout == "horizontal":
+        gallery = result.contents[-1]
+        assert isinstance(gallery, GalleryContent)
+        (item,) = gallery.items
+        assert isinstance(item, ImageContent)
+    assert body_text(result).splitlines()[0] == "First paragraph"
     assert download_calls(downloader, ".jpg") == [
         call(image, default_suffix=".jpg", headers={"Referer": share_url})
     ]

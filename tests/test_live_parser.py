@@ -8,14 +8,23 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from bs4 import BeautifulSoup
 
 from data.plugins.astrbot_plugin_parser.core.config import PluginConfig
 from data.plugins.astrbot_plugin_parser.core.models import (
-    CodeBlockContent,
-    MediaSource,
-    TableContent,
+    ImageContent,
+    MarkdownContent,
+    MediaContent,
+    VideoContent,
 )
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, PARSERS, Case
+from data.plugins.astrbot_plugin_parser.core.utils.gallery import iter_content_items
+from data.plugins.astrbot_plugin_parser.core.utils.markdown import render_markdown
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    PARSERS,
+    Case,
+    contents_of_type,
+)
 
 
 @pytest.mark.asyncio
@@ -47,7 +56,6 @@ async def test_live_parser(
     config = make_parser_config(platform, **options)
     config.network.common_timeout = 15
     config.max_duration = 10 * 60
-    config.rules.source_max_size = 30
     config.max_size = 30 * 1024 * 1024
 
     async with AsyncExitStack() as resources:
@@ -57,38 +65,49 @@ async def test_live_parser(
         async with asyncio.timeout(90):
             keyword, match = parser.search_url(case.url)
             result = await parser.parse(keyword, match)
-            media = [item for item in result.contents if isinstance(item, MediaSource)]
+            media = [
+                item.source
+                for item in iter_content_items(result.contents)
+                if isinstance(item, MediaContent)
+            ]
             downloads: list[Awaitable[Path | None]] = [
                 item.get_path() for item in media
             ]
-            if result.author:
-                downloads.append(result.author.get_avatar_path())
+            if result.author and result.author.avatar is not None:
+                downloads.append(result.author.avatar.get_path())
             downloads.extend(
                 item.cover.get_path()
-                for item in result.video_contents
+                for item in contents_of_type(result, VideoContent)
                 if item.cover is not None
             )
             paths = await asyncio.gather(*downloads, return_exceptions=True)
 
         assert result.platform.name == platform
-        assert result.title or result.text or result.contents
+        assert result.title or result.contents
         if case.media is not None:
-            assert getattr(result, f"{case.media}_contents", ()), (
+            content_type = {"img": ImageContent, "video": VideoContent}[case.media]
+            assert contents_of_type(result, content_type), (
                 f"Missing {case.media} content"
             )
-        if case.code_language is not None:
-            assert any(
-                isinstance(item, CodeBlockContent)
-                and item.language == case.code_language
-                and item.text.strip()
-                for item in result.contents
-            ), f"Missing {case.code_language} code block"
-        if case.table_shapes is not None:
-            assert [
-                [1 + len(item.rows), len(item.headers)]
-                for item in result.contents
-                if isinstance(item, TableContent)
-            ] == case.table_shapes
+        if case.code_language is not None or case.table_shapes is not None:
+            html = "".join(
+                fragment
+                for item in contents_of_type(result, MarkdownContent)
+                for fragment in render_markdown(item.text)
+            )
+            article = BeautifulSoup(html, "html.parser")
+            if case.code_language is not None:
+                assert any(
+                    code.get_text(strip=True)
+                    and f"language-{case.code_language}"
+                    in code.get_attribute_list("class")
+                    for code in article.select("pre > code")
+                ), f"Missing {case.code_language} code block"
+            if case.table_shapes is not None:
+                assert [
+                    [len(table.select("tr")), len(table.select("thead th"))]
+                    for table in article.select("table")
+                ] == case.table_shapes
         if case.expected_part is not None:
             assert result.url
             page_num = parse_qs(urlsplit(result.url).query).get("p", ["1"])[0]

@@ -8,6 +8,7 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     LoginRequiredError,
     VerificationRequiredError,
 )
+from data.plugins.astrbot_plugin_parser.core.models import MediaSource
 from data.plugins.astrbot_plugin_parser.core.parsers.kuaishou import (
     KuaiShouParser,
     sign,
@@ -57,21 +58,30 @@ async def test_search_follows_cursor_and_returns_parseable_works(
             }
         ),
         response(
-            {"result": 1, "feeds": [first_work, matching_work], "pcursor": "no_more"}
+            {
+                "result": 1,
+                "feeds": [
+                    first_work,
+                    matching_work,
+                    {"photo": {"id": "extra", "caption": "Also returned"}},
+                ],
+                "pcursor": "no_more",
+            }
         ),
     ]
 
     assert parser.supports_search
-    (result,) = await parser.search("美食", page=2, count=1)
+    result, extra = await parser.search("美食", page=2, count=1)
 
-    assert (result.title, result.author, result.duration, result.play_count) == (
+    assert (extra.source_id, extra.title) == ("extra", "Also returned")
+    assert (result.title, result.author.name, result.duration, result.view_count) == (
         "试吃",
         "Alice",
-        "1:01",
+        61,
         100,
     )
     assert parser.search_url(result.url)[1][0] == result.url
-    assert parser.search_thumbnail(result) is not None
+    assert isinstance(result.cover.source, MediaSource)
     initial, following = http.post.call_args_list
     assert json.loads(initial.kwargs["data"]) == {
         "keyword": "美食",

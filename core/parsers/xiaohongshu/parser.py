@@ -1,6 +1,6 @@
 import json
 import re
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypedDict
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from msgspec import Struct, convert, field
@@ -15,21 +15,102 @@ from ...login.qr import QRLogin
 from ...models import (
     Author,
     Comment,
-    Content,
+    GalleryContent,
     ImageContent,
+    LivePhotoContent,
     MediaSource,
-    ParseResult,
+    Post,
     StickerContent,
+    TextContent,
     VideoContent,
 )
-from ...utils.comments import comment_media_url, parse_comment_count, split_comment_body
+from ...utils.comments import (
+    comment_media_url,
+    parse_comment_count,
+    parse_comment_id,
+    split_comment_body,
+)
 from ...utils.cookie import CookieJar
+from ...utils.counts import parse_count
 from ...utils.live_photo import live_photo
 from ...utils.url import is_trusted_https_url
 from ..base import BaseParser, ParseException, Platform, handle
 from .login import XiaohongshuLoginProvider
 
 _STICKER_PATTERN = re.compile(r"\[(\w{1,24}R)\]")
+_GROUPED_COUNT = re.compile(r"[0-9]{1,3}(?:,[0-9]{3})+")
+_ABBREVIATED_COUNT = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([KkMmBb万亿])")
+_COUNT_MULTIPLIERS = {
+    "K": 1_000,
+    "M": 1_000_000,
+    "B": 1_000_000_000,
+    "万": 10_000,
+    "亿": 100_000_000,
+}
+
+
+class _PostInteractions(TypedDict):
+    like_count: int | None
+    favorite_count: int | None
+    share_count: int | None
+    extra: dict[str, Any]
+
+
+def _post_interactions(interactions: dict[str, Any]) -> _PostInteractions:
+    approximate_counts: dict[str, str] = {}
+
+    def read_count(source_key: str, post_key: str) -> int | None:
+        value = interactions.get(source_key)
+        count = parse_count(value)
+        if count is not None or not isinstance(value, str):
+            return count
+
+        label = value.strip()
+        if _GROUPED_COUNT.fullmatch(label):
+            return parse_count(label.replace(",", ""))
+        if label.endswith("+"):
+            minimum = label[:-1].strip()
+            if (
+                parse_count(minimum) is not None
+                or _GROUPED_COUNT.fullmatch(minimum)
+                or _ABBREVIATED_COUNT.fullmatch(minimum)
+            ):
+                approximate_counts[post_key] = value
+            return None
+        if not (match := _ABBREVIATED_COUNT.fullmatch(label)):
+            return None
+        number, suffix = match.groups()
+        whole, _, fraction = number.partition(".")
+        digits = parse_count(whole + fraction)
+        if digits is None:
+            return None
+        count, remainder = divmod(
+            digits * _COUNT_MULTIPLIERS[suffix.upper()], 10 ** len(fraction)
+        )
+        if remainder:
+            return None
+        approximate_counts[post_key] = value
+        return count
+
+    return {
+        "like_count": read_count("likedCount", "like_count"),
+        "favorite_count": read_count("collectedCount", "favorite_count"),
+        "share_count": read_count("shareCount", "share_count"),
+        "extra": {"approximate_counts": approximate_counts}
+        if approximate_counts
+        else {},
+    }
+
+
+def _note_tags(note: dict[str, Any]) -> tuple[str, ...]:
+    tags = note.get("tagList")
+    if not isinstance(tags, list):
+        return ()
+    return tuple(
+        name
+        for tag in tags
+        if isinstance(tag, dict) and isinstance(name := tag.get("name"), str) and name
+    )
 
 
 class XiaohongshuParser(BaseParser):
@@ -146,6 +227,7 @@ class XiaohongshuParser(BaseParser):
         class User(Struct):
             nickname: str
             avatar: str
+            userId: str | None = None
 
         class NoteDetail(Struct):
             type: str
@@ -187,42 +269,50 @@ class XiaohongshuParser(BaseParser):
                     cover=self.downloader.download(cover_url, default_suffix=".jpg")
                     if cover_url
                     else None,
+                    description=note_detail.desc,
                     title=note_detail.title,
                     dimensions=video_format.dimensions,
-                    size=max(video_format.size or 0, 0),
                 )
             )
 
         # 添加图片内容
-        else:
-            contents.extend(self._build_gallery(note_detail.imageList))
+        elif gallery := self._build_gallery(note_detail.imageList):
+            contents.append(gallery)
 
         # 构建作者
-        author = Author(
-            note_detail.nickname,
-            avatar=self.downloader.download(
-                note_detail.avatar_url, default_suffix=".jpg"
-            )
-            if note_detail.avatar_url
-            else None,
+        author = self._build_author(
+            note_detail.nickname, note_detail.avatar_url, note_detail.user.userId
         )
 
+        interactions = note_data.get("interactInfo")
+        if not isinstance(interactions, dict):
+            interactions = {}
         comments, comment_count = self._read_comments(
-            note_entry.get("comments"), "list", note_data
+            note_entry.get("comments"), "list", interactions
         )
-        return self.result(
+        if note_detail.desc and not any(
+            isinstance(item, VideoContent) for item in contents
+        ):
+            contents.insert(0, TextContent(note_detail.desc))
+        return Post(
+            platform=self.platform,
             title=note_detail.title,
-            text=note_detail.desc,
             author=author,
             contents=contents,
             comments=comments,
             comment_count=comment_count,
+            timestamp=timestamp // 1000
+            if (timestamp := parse_count(note_data.get("time")))
+            else None,
+            updated_at=updated_at // 1000
+            if (updated_at := parse_count(note_data.get("lastUpdateTime")))
+            else None,
+            tags=_note_tags(note_data),
             url=url,
+            **_post_interactions(interactions),
         )
 
-    async def parse_discovery(
-        self, url: str, *, share_preview: bool = False
-    ) -> ParseResult:
+    async def parse_discovery(self, url: str, *, share_preview: bool = False) -> Post:
         """Parse a discovery page and its embedded comments.
 
         Args:
@@ -255,6 +345,7 @@ class XiaohongshuParser(BaseParser):
         class User(Struct):
             nickName: str
             avatar: str
+            userId: str | None = None
 
         class NoteData(Struct):
             type: str
@@ -262,7 +353,7 @@ class XiaohongshuParser(BaseParser):
             desc: str
             user: User
             time: int
-            lastUpdateTime: int
+            lastUpdateTime: int | None = None
             imageList: list[NoteImage] = field(default_factory=list)
             video: Video | None = None
 
@@ -307,48 +398,66 @@ class XiaohongshuParser(BaseParser):
                     cover=self.downloader.download(cover_url, default_suffix=".jpg")
                     if cover_url
                     else None,
+                    description=note_data.desc,
                     title=note_data.title,
                     dimensions=video_format.dimensions,
-                    size=max(video_format.size or 0, 0),
                 )
             )
-        else:
-            contents.extend(self._build_gallery(note_data.imageList))
+        elif gallery := self._build_gallery(note_data.imageList):
+            contents.append(gallery)
 
+        interactions = raw_note.get("interactInfo")
+        if not isinstance(interactions, dict):
+            interactions = {}
         comments, comment_count = self._read_comments(
-            data.get("commentData"), "comments", raw_note
+            data.get("commentData"), "comments", interactions
         )
-        return self.result(
+        if note_data.desc and not any(
+            isinstance(item, VideoContent) for item in contents
+        ):
+            contents.insert(0, TextContent(note_data.desc))
+        return Post(
+            platform=self.platform,
             title=note_data.title,
-            author=Author(
-                note_data.user.nickName,
-                avatar=self.downloader.download(
-                    note_data.user.avatar, default_suffix=".jpg"
-                )
-                if note_data.user.avatar
-                else None,
+            author=self._build_author(
+                note_data.user.nickName, note_data.user.avatar, note_data.user.userId
             ),
             contents=contents,
             comments=comments,
             comment_count=comment_count,
-            text=note_data.desc,
             timestamp=note_data.time // 1000,
+            updated_at=note_data.lastUpdateTime // 1000
+            if note_data.lastUpdateTime and note_data.lastUpdateTime > 0
+            else None,
+            tags=_note_tags(raw_note),
             url=url,
+            **_post_interactions(interactions),
+        )
+
+    def _build_author(self, name: str, avatar: str, user_id: str | None) -> Author:
+        return Author(
+            name,
+            avatar=self.downloader.download(avatar, default_suffix=".jpg")
+            if avatar
+            else None,
+            source_id=user_id or None,
+            profile_url=f"{self.BASE_URL}/user/profile/{user_id}"
+            if user_id and re.fullmatch(r"[a-fA-F0-9]{24}", user_id)
+            else None,
         )
 
     def _read_comments(
-        self, section: object, list_key: str, note: dict[str, Any]
+        self, section: object, list_key: str, interactions: dict[str, Any]
     ) -> tuple[list[Comment], int | None]:
-        limit = self.cfg.rules.max_comments or 0
         total = (
             parse_comment_count(section.get("commentCount"))
             if isinstance(section, dict)
             else None
         )
-        if total is None and isinstance(interactions := note.get("interactInfo"), dict):
+        if total is None:
             total = parse_comment_count(interactions.get("commentCount"))
         items = section.get(list_key) if isinstance(section, dict) else None
-        if limit <= 0 or not isinstance(items, list):
+        if not isinstance(items, list):
             return [], total
 
         comments: list[Comment] = []
@@ -360,8 +469,6 @@ class XiaohongshuParser(BaseParser):
             if comment is None:
                 continue
             comments.append(comment)
-            if len(comments) == limit:
-                break
         return comments, total
 
     def _read_comment(
@@ -414,17 +521,19 @@ class XiaohongshuParser(BaseParser):
         if likes is None:
             likes = parse_comment_count(item.get("likeCount"))
         location = item.get("ipLocation")
-        reply_to = ""
+        reply_id = None
+        reply_name = ""
         target = item.get("targetComment")
         if isinstance(target, dict):
+            reply_id = parse_comment_id(target.get("id"))
             target_user = target.get("user")
             name = (
                 target_user.get("nickname") if isinstance(target_user, dict) else None
             )
             if not isinstance(name, str) and reply_authors is not None:
                 name = reply_authors.get(str(target.get("id")))
-            if isinstance(name, str) and not message.startswith(f"@{name}"):
-                reply_to = name.strip()
+            if isinstance(name, str):
+                reply_name = name.strip()
 
         replies = ()
         if reply_authors is None and isinstance(items := item.get("subComments"), list):
@@ -461,27 +570,30 @@ class XiaohongshuParser(BaseParser):
             token = f"[{name}]"
             stickers[token] = StickerContent(source, token)
         return Comment(
+            source_id=parse_comment_id(item.get("id")),
             author=(author.strip() or "匿名用户")
             if isinstance(author, str)
             else "匿名用户",
-            text=message,
+            contents=(
+                *split_comment_body(message, stickers),
+                *(ImageContent(source) for source in pictures),
+            ),
             timestamp=timestamp // 1000 if timestamp is not None else None,
             like_count=likes,
             avatar=self.downloader.download(avatar_url, default_suffix=".jpg")
             if avatar_url
             else None,
-            pictures=tuple(pictures),
-            body=split_comment_body(message, stickers) if stickers else (),
             replies=replies,
             reply_count=parse_comment_count(item.get("subCommentCount")),
             location=location.strip() if isinstance(location, str) else "",
-            reply_to=reply_to,
+            reply_id=reply_id,
+            reply_name=reply_name,
             pinned=item.get("sticky") is True,
         )
 
-    def _build_gallery(self, images: list["NoteImage"]) -> list[Content]:
+    def _build_gallery(self, images: list["NoteImage"]) -> GalleryContent | None:
         """Pair live clips with stills and retain the original gallery order."""
-        contents: list[Content] = []
+        items: list[ImageContent | LivePhotoContent] = []
         for image in images:
             preview = None
             if still_url := image.still_url:
@@ -511,15 +623,15 @@ class XiaohongshuParser(BaseParser):
                     )
                 )
                 if urls:
-                    contents.append(
+                    items.append(
                         live_photo(
                             self.downloader, urls[0], preview, backup_urls=urls[1:]
                         )
                     )
                     continue
             if preview is not None:
-                contents.append(preview)
-        return contents
+                items.append(preview)
+        return GalleryContent(tuple(items)) if items else None
 
     def _extract_initial_state_json(self, html: str) -> dict[str, Any]:
         pattern = r"window\.__INITIAL_STATE__=(.*?)</script>"

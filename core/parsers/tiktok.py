@@ -7,8 +7,16 @@ from aiohttp import ClientError
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
 from ..downloaders import AiohttpDownloader, YtDlpDownloader
-from ..models import Author, ImageContent, ParseResult, Platform, VideoContent
+from ..models import (
+    Author,
+    GalleryContent,
+    ImageContent,
+    Platform,
+    Post,
+    VideoContent,
+)
 from ..utils.cookie import CookieJar
+from ..utils.counts import parse_count
 from ..utils.media_files import generate_file_name
 from ..utils.redirect import resolve_redirect
 from .base import BaseParser, handle
@@ -65,6 +73,8 @@ class TikTokParser(BaseParser):
         if not isinstance(author, dict):
             author = {}
         avatar_url = author.get("avatar")
+        author_id = parse_count(author.get("id"))
+        handle = author.get("unique_id")
         return Author(
             name=author.get("nickname")
             or fallback_name
@@ -74,23 +84,36 @@ class TikTokParser(BaseParser):
             if isinstance(avatar_url, str)
             and avatar_url.startswith(("https://", "http://"))
             else None,
+            source_id=str(author_id) if author_id else None,
+            profile_url=f"{self.BASE_URL}/@{handle}"
+            if isinstance(handle, str) and re.fullmatch(r"[A-Za-z0-9_.]+", handle)
+            else None,
         )
 
-    def _parse_photo(self, url: str, data: dict[str, Any]) -> ParseResult | None:
+    def _parse_photo(self, url: str, data: dict[str, Any]) -> Post | None:
         images = data.get("images")
         if not isinstance(images, list) or not images:
             return None
-        return self.result(
+        return Post(
+            platform=self.platform,
             title=unescape(data.get("title", "TikTok 图文") or "").strip(),
             author=self._build_author(data),
             contents=[
-                ImageContent(
-                    self.downloader.download(url=img_url, default_suffix=".jpg")
+                GalleryContent(
+                    tuple(
+                        ImageContent(
+                            self.downloader.download(url=img_url, default_suffix=".jpg")
+                        )
+                        for img_url in images
+                    )
                 )
-                for img_url in images
             ],
             timestamp=data.get("create_time", 0),
             url=url,
+            view_count=parse_count(data.get("play_count")),
+            like_count=parse_count(data.get("digg_count")),
+            favorite_count=parse_count(data.get("collect_count")),
+            share_count=parse_count(data.get("share_count")),
         )
 
     @handle("tiktok.com", r"(www|vt|vm)\.tiktok\.com/[A-Za-z0-9._?%&+\-=/#@]*")
@@ -150,20 +173,33 @@ class TikTokParser(BaseParser):
             if width is not None and height is not None and min(width, height) > 0
             else None
         )
-        return self.result(
+        return Post(
+            platform=self.platform,
             title=video_info.title,
             author=author,
             contents=[
                 VideoContent(
                     video,
-                    cover,
+                    cover=cover,
                     duration=video_info.duration,
                     title=video_info.title,
+                    description=video_info.description,
                     dimensions=dimensions,
-                    size=video_info.size,
-                    format="mp4",
                 )
             ],
             timestamp=video_info.timestamp,
             url=video_info.webpage_url or url,
+            tags=video_info.tags,
+            view_count=video_info.view_count
+            if video_info.view_count is not None
+            else parse_count(tikwm_data.get("play_count")),
+            like_count=video_info.like_count
+            if video_info.like_count is not None
+            else parse_count(tikwm_data.get("digg_count")),
+            favorite_count=video_info.save_count
+            if video_info.save_count is not None
+            else parse_count(tikwm_data.get("collect_count")),
+            share_count=video_info.repost_count
+            if video_info.repost_count is not None
+            else parse_count(tikwm_data.get("share_count")),
         )

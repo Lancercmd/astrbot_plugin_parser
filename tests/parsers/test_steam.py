@@ -1,31 +1,60 @@
 """Exercise Steam parser behavior."""
 
 import json
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from data.plugins.astrbot_plugin_parser.core.models import SearchResult
+from data.plugins.astrbot_plugin_parser.core.models import (
+    ImageContent,
+    MediaSource,
+    Platform,
+    Post,
+    VideoContent,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers import SteamParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    body_text,
+    contents_of_type,
+)
 
 
 @pytest.mark.asyncio
-async def test_steam_only_uses_store_media(
+async def test_steam_retains_all_store_screenshots_and_trailers(
     make_parser, http, body_response, downloader, ytdlp_downloader
 ):
     parser = make_parser(SteamParser)
-    ytdlp_downloader.download_video_relaxed.return_value = (
-        downloader.download.return_value
-    )
+    load = AsyncMock()
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(url, load)
+    ytdlp_downloader.download_video_relaxed.return_value = MediaSource(load)
+    cover = "https://shared.steamstatic.com/cover.jpg"
+    screenshots = [f"https://shared.steamstatic.com/shot{i}.jpg" for i in range(6)]
+    first_trailer = "https://video.steamstatic.com/first.mp4"
+    first_thumbnail = "https://shared.steamstatic.com/first.jpg"
+    hls_trailer = "https://video.steamstatic.com/master.m3u8"
+    webm_trailer = "https://video.steamstatic.com/last.webm"
     data = {
         "steam_appid": 12345,
         "name": "Game",
-        "header_image": "https://shared.steamstatic.com/cover.jpg",
-        "screenshots": [{"path_full": "https://example.invalid/screenshot.jpg"}],
+        "header_image": cover,
+        "screenshots": [
+            {"path_full": "https://example.invalid/screenshot.jpg"},
+            *({"path_full": url} for url in screenshots),
+        ],
         "movies": [
             {"mp4": {"max": "https://example.invalid/trailer.mp4"}},
-            {"hls_h264": "https://video.steamstatic.com/master.m3u8"},
+            {
+                "name": "First trailer",
+                "mp4": {
+                    "max": "https://example.invalid/trailer.mp4",
+                    "480": first_trailer,
+                },
+                "thumbnail": first_thumbnail,
+            },
+            {"name": "HLS trailer", "hls_h264": hls_trailer},
+            {"name": "Last trailer", "webm": {"max": webm_trailer}},
         ],
     }
     http.get.side_effect = [
@@ -36,13 +65,22 @@ async def test_steam_only_uses_store_media(
     )
 
     assert result.title == "Game"
-    assert len(result.img_contents) == 1
-    assert len(result.video_contents) == 1
-    assert result.send_groups[0].contents[0].text == result.header
-    assert ytdlp_downloader.download_video_relaxed.call_args.args == (
-        "https://video.steamstatic.com/master.m3u8",
+    assert result.url == "https://store.steampowered.com/app/12345/"
+    assert [image.source.url for image in contents_of_type(result, ImageContent)] == [
+        cover,
+        *screenshots,
+    ]
+    videos = contents_of_type(result, VideoContent)
+    assert [(video.title, video.source.url) for video in videos] == [
+        ("First trailer", first_trailer),
+        ("HLS trailer", hls_trailer),
+        ("Last trailer", webm_trailer),
+    ]
+    assert videos[0].cover is not None and videos[0].cover.url == first_thumbnail
+    ytdlp_downloader.download_video_relaxed.assert_called_once_with(
+        hls_trailer, format="bv*[height<=720]+ba/b[height<=720]/b"
     )
-    assert not download_calls(downloader, ".mp4")
+    load.assert_not_awaited()
     http.request.assert_not_called()
 
 
@@ -73,9 +111,13 @@ async def test_steam_card_loads_developer_avatar_or_game_icon(
     result = await parser.parse(*parser.search_url(url))
 
     assert result.author and result.author.name == "Studio"
+    assert result.author.avatar is not None
     downloader.download.assert_not_called()
+    path = downloader.download.return_value.path
+    assert path is not None
+    path.write_bytes(b"avatar")
     assert (
-        await result.author.get_avatar_path() == downloader.download.return_value.path
+        await result.author.avatar.get_path() == downloader.download.return_value.path
     )
     downloader.download.assert_called_once_with(
         avatar if has_profile else icon, default_suffix=".jpg"
@@ -108,30 +150,30 @@ async def test_steam_search_returns_selectable_games(
     results = await parser.search(" 黑神话 & 游戏 ")
 
     assert http.get.call_count == 1
-    downloader.download.assert_not_called()
     query = parse_qs(urlsplit(http.get.call_args.args[0]).query)
     assert query["term"] == ["黑神话 & 游戏"]
     assert query["category1"] == ["998"]
     assert results == [
-        SearchResult(
-            "steam",
-            "2358720",
-            "黑神话：悟空",
-            "https://store.steampowered.com/app/2358720/",
-            subtitle="¥187.60 · 2024 年 8 月 19 日",
-            thumbnail=cover,
-            thumbnail_via_server=True,
+        Post(
+            Platform("steam", "Steam"),
+            contents=None,
+            source_id="2358720",
+            title="黑神话：悟空",
+            url="https://store.steampowered.com/app/2358720/",
+            summary="¥187.60 · 2024 年 8 月 19 日",
+            cover=ImageContent(downloader.download.return_value),
         )
     ]
     (result,) = results
-    assert parser.search_thumbnail(result) is not None
     downloader.download.assert_called_once_with(cover, default_suffix=".jpg")
     preview = await parser.parse(*parser.search_url(result.url))
     assert preview.title == result.title
 
 
 @pytest.mark.asyncio
-async def test_steam_search_slices_across_store_pages(make_parser, http, body_response):
+async def test_steam_search_requests_page_offsets_and_keeps_complete_results(
+    make_parser, http, body_response
+):
     parser = make_parser(SteamParser)
     http.get.side_effect = [
         body_response(
@@ -142,27 +184,30 @@ async def test_steam_search_slices_across_store_pages(make_parser, http, body_re
                     "results_html": "".join(
                         f'<a class="search_result_row" href="https://store.steampowered.com/app/{app_id}/">'
                         f'<span class="title">Game {app_id}</span></a>'
-                        for app_id in range(100 + offset, 150 + offset)
+                        for app_id in range(100 + offset, 113 + offset)
                     ),
                 }
             )
         )
-        for offset in (0, 50)
+        for offset in (48, 60)
     ]
 
     results = await parser.search("Game", page=5, count=12)
     following_page = await parser.search("Game", page=6, count=12)
 
-    assert [result.item_id for result in results] == [
-        str(app_id) for app_id in range(148, 160)
+    assert [result.source_id for result in results] == [
+        str(app_id) for app_id in range(148, 161)
     ]
-    assert [result.item_id for result in following_page] == [
-        str(app_id) for app_id in range(160, 172)
+    assert [result.source_id for result in following_page] == [
+        str(app_id) for app_id in range(160, 173)
     ]
-    assert [
-        parse_qs(urlsplit(request.args[0]).query)["page"]
-        for request in http.get.call_args_list
-    ] == [["1"], ["2"]]
+    params = [
+        parse_qs(urlsplit(request.args[0]).query) for request in http.get.call_args_list
+    ]
+    assert [(query["start"], query["count"]) for query in params] == [
+        (["48"], ["12"]),
+        (["60"], ["12"]),
+    ]
 
 
 @pytest.mark.asyncio
@@ -194,7 +239,7 @@ async def test_steam_reviews_preserve_store_preview(
     make_parser, http, response, body_response, available
 ):
     parser = make_parser(SteamParser)
-    parser.cfg.rules.max_comments = 1
+    parser.cfg.collection.max_comments = 1
     url = CASES["steam"]["store"].url
     app_id = parser.search_url(url)[1][1]
     app = {
@@ -207,9 +252,14 @@ async def test_steam_reviews_preserve_store_preview(
     ]
     reviews = {
         "response": {
-            "query_summary": {"total_reviews": 42},
+            "query_summary": {
+                "total_reviews": 42,
+                "total_positive": 42,
+                "total_negative": 0,
+            },
             "reviews": [
                 {
+                    "recommendationid": "555",
                     "review": "Great game",
                     "voted_up": True,
                     "votes_up": 3,
@@ -228,7 +278,7 @@ async def test_steam_reviews_preserve_store_preview(
     result = await parser.parse(*parser.search_url(url))
 
     assert result.title == "Game"
-    assert result.text == "Store description"
+    assert body_text(result) == "Store description"
     assert http.request.call_count == 1
     assert http.request.call_args.kwargs["params"] == {
         "appid": app_id,
@@ -239,7 +289,14 @@ async def test_steam_reviews_preserve_store_preview(
     }
     if available:
         assert result.comment_count == 42
-        (review,) = result.comments
+        assert result.extra["platform_metrics"]["recommendations"] == {
+            "total_positive": 42,
+            "total_negative": 0,
+            "scope": {"filter": 1, "languages[0]": "schinese", "purchase_type": 0},
+        }
+        review, second = result.comments
+        assert review.source_id == "555"
+        assert second.text == "Second review"
         assert (review.author, review.text) == ("Steam 用户", "推荐\nGreat game")
         assert (review.like_count, review.timestamp) == (3, 1700000000)
         (reply,) = review.replies

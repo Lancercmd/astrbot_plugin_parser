@@ -6,7 +6,14 @@ from pathlib import Path
 
 import pytest
 
+from data.plugins.astrbot_plugin_parser.core.models import (
+    Content,
+    MarkdownContent,
+    Post,
+    TextContent,
+)
 from data.plugins.astrbot_plugin_parser.core.parsers import BaseParser
+from data.plugins.astrbot_plugin_parser.core.utils.gallery import iter_content_items
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +34,39 @@ with Path(__file__).with_suffix(".toml").open("rb") as file:
     }
 
 PARSERS = {parser.platform.name: parser for parser in BaseParser.get_all_subclass()}
+
+
+def contents_of_type[T: Content](result: Post, content_type: type[T]) -> list[T]:
+    """Select parsed leaf content of the expected type in its original order.
+
+    Args:
+        result: Parsed result to inspect.
+        content_type: Type whose instances should be selected.
+
+    Returns:
+        Contents matching the requested type.
+    """
+    return [
+        item
+        for item in iter_content_items(result.contents)
+        if isinstance(item, content_type)
+    ]
+
+
+def body_text(result: Post) -> str:
+    """Join the article's text, code, tables, and formulas in source order.
+
+    Args:
+        result: Parsed article or post.
+
+    Returns:
+        Ordered article text used in fixture assertions.
+    """
+    return "\n".join(
+        item.text
+        for item in result.contents
+        if isinstance(item, (TextContent, MarkdownContent))
+    )
 
 
 def case_params(platform: str, *names: str):

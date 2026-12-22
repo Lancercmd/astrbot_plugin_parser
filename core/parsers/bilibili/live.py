@@ -14,6 +14,8 @@ class RoomInfo(Struct):
     """分区名称"""
     parent_area_name: str
     """父分区名称"""
+    live_status: int | None = None
+    """平台返回的直播状态码"""
 
 
 class BaseInfo(Struct):
@@ -50,18 +52,6 @@ class RoomData(Struct):
     @property
     def title(self) -> str:
         return f"直播 - {self.room_info.title}"
-
-    @property
-    def cover(self) -> str:
-        return self.room_info.cover
-
-    @property
-    def detail(self) -> str:
-        return f"分区: {self.room_info.area_name} | {self.room_info.parent_area_name}\n标签: {self.room_info.tags}"
-
-    @property
-    def keyframe(self) -> str:
-        return self.room_info.keyframe
 
     @property
     def name(self) -> str:

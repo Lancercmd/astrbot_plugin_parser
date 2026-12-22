@@ -1,4 +1,12 @@
-import { action, bridge, byId, makeElement, t, translate } from "./ui.js";
+import {
+  checkLogin,
+  listPlatforms,
+  setPlatformCookies,
+  setPlatformEnabled,
+  subscribeLogin,
+  unsubscribeLogin,
+} from "./api.js";
+import { action, byId, makeElement, t, translate } from "./ui.js";
 
 const activeLoginStatuses = ["starting", "qr_ready", "scanned"];
 
@@ -55,7 +63,7 @@ export function setupPlatformManagement(onPlatformsChanged) {
   function stopLogin() {
     loginAttempt++;
     if (subscription) {
-      bridge.unsubscribeSSE(subscription).catch(() => {});
+      unsubscribeLogin(subscription).catch(() => {});
       subscription = undefined;
     }
   }
@@ -68,7 +76,7 @@ export function setupPlatformManagement(onPlatformsChanged) {
     loginStatus = "starting";
     updateLogin();
     try {
-      const id = await bridge.subscribeSSE("login", {
+      const id = await subscribeLogin(loginPlatform.name, {
         onMessage(event) {
           if (loginAttempt !== current) return;
           const data = event.parsed || {};
@@ -90,9 +98,9 @@ export function setupPlatformManagement(onPlatformsChanged) {
           loginStatus = "failed";
           updateLogin();
         },
-      }, { platform: loginPlatform.name });
+      });
       if (loginAttempt === current) subscription = id;
-      else await bridge.unsubscribeSSE(id);
+      else await unsubscribeLogin(id);
     } catch {
       if (loginAttempt !== current) return;
       loginStatus = "failed";
@@ -194,7 +202,7 @@ export function setupPlatformManagement(onPlatformsChanged) {
         check.disabled = true;
         let credentialStatus;
         try {
-          const result = await bridge.apiPost("login/check", { platform: item.name });
+          const result = await checkLogin(item.name);
           credentialStatus = result.status;
         } catch {
           credentialStatus = "unavailable";
@@ -217,10 +225,7 @@ export function setupPlatformManagement(onPlatformsChanged) {
       for (const control of controls) control.disabled = true;
       showNote();
       try {
-        const updated = await bridge.apiPost("platforms/config", {
-          platform: item.name,
-          enabled: !item.enabled,
-        });
+        const updated = await setPlatformEnabled(item.name, !item.enabled);
         if (card.isConnected) replaceCard(updated, toggle.id);
       } catch {
         for (const control of controls) control.disabled = false;
@@ -246,7 +251,7 @@ export function setupPlatformManagement(onPlatformsChanged) {
     showNote("loading");
     dialog.showModal();
     try {
-      const items = await bridge.apiGet("platforms", { include_disabled: "1" });
+      const items = await listPlatforms({ includeDisabled: true });
       if (current !== loadAttempt || !dialog.open) return;
       list.replaceChildren(...items.map(renderCard));
       list.hidden = !items.length;
@@ -269,7 +274,7 @@ export function setupPlatformManagement(onPlatformsChanged) {
     showCookieError();
     saveCookie.disabled = closeCookie.disabled = cookieInput.readOnly = true;
     try {
-      const updated = await bridge.apiPost("platforms/config", { platform: item.name, cookies });
+      const updated = await setPlatformCookies(item.name, cookies);
       cookieDialog.close();
       replaceCard(updated, `configure-cookie-${item.name}`);
     } catch (error) {

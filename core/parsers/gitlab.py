@@ -7,7 +7,14 @@ from typing import ClassVar
 from urllib.parse import quote
 
 from ..exception import ContentUnavailableError, ParseException
-from ..models import Author, ParseResult, Platform, SearchResult
+from ..models import (
+    Author,
+    MarkdownContent,
+    Platform,
+    Post,
+    TextContent,
+)
+from ..utils.counts import parse_count
 from ..utils.webpage import fetch_public_page
 from .base import BaseParser, handle
 
@@ -26,13 +33,13 @@ class GitLabParser(BaseParser):
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Search public GitLab.com projects through the anonymous Projects API.
 
         Args:
             keyword: Project search terms.
             page: One-based result page.
-            count: Maximum number of results to return, capped at 100.
+            count: Requested page size, capped at 100.
 
         Returns:
             Projects in descending order of star count.
@@ -66,7 +73,7 @@ class GitLabParser(BaseParser):
             raise ParseException("GitLab 项目搜索返回了无效结果")
 
         results = []
-        for row in rows[:count]:
+        for row in rows:
             if not isinstance(row, dict):
                 continue
             project_id, url = row.get("id"), row.get("web_url")
@@ -81,19 +88,23 @@ class GitLabParser(BaseParser):
             path = matched["project"]
             description = row.get("description")
             results.append(
-                SearchResult(
-                    platform=self.platform.name,
-                    item_id=str(project_id),
+                Post(
+                    platform=self.platform,
+                    contents=None,
+                    source_id=str(project_id),
                     title=path,
                     url=url,
-                    subtitle=description if isinstance(description, str) else "",
-                    author=path.rpartition("/")[0],
+                    summary=description if isinstance(description, str) else "",
+                    favorite_count=parse_count(row.get("star_count")),
+                    author=Author(author)
+                    if (author := path.rpartition("/")[0])
+                    else None,
                 )
             )
         return results
 
     @handle("gitlab.com/", PROJECT_PATTERN)
-    async def _parse_link(self, searched: Match[str]) -> ParseResult:
+    async def _parse_link(self, searched: Match[str]) -> Post:
         """Verify a public project and optionally preview an issue by its IID.
 
         Args:
@@ -154,21 +165,23 @@ class GitLabParser(BaseParser):
             user = issue.get("author") or {}
             author = user.get("name") or user.get("username")
             created = issue.get("created_at")
-            return self.result(
+            return Post(
+                platform=self.platform,
                 url=issue_url,
                 title=f"{name} #{iid} · {issue['title']}",
                 author=Author(author) if author else None,
-                text=issue.get("description") or "",
+                contents=[MarkdownContent(issue.get("description") or "")],
                 timestamp=int(datetime.fromisoformat(created).timestamp())
                 if created
                 else None,
                 extra={"info": issue.get("state")},
             )
-        return self.result(
+        forks = parse_count(project.get("forks_count"))
+        return Post(
+            platform=self.platform,
             url=url,
             title=name,
-            text=project.get("description") or "",
-            extra={
-                "info": f"收藏 {project.get('star_count', 0)} · Fork {project.get('forks_count', 0)}"
-            },
+            favorite_count=parse_count(project.get("star_count")),
+            contents=[TextContent(project.get("description") or "")],
+            extra={"info": f"Fork {forks}"} if forks is not None else {},
         )

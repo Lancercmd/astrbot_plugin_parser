@@ -344,7 +344,7 @@ desc = "识别 icp.red 展品短链。"
 url = "https://icp.red/WmBvrs8XK"
 
 [pixiv.novel]
-desc = "识别小说链接并将正文转换为文本文件。"
+desc = "识别小说链接并保留原始正文。"
 url = "https://www.pixiv.net/novel/show.php?id=29789175"
 
 [pixiv.illustration]

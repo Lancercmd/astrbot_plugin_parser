@@ -8,9 +8,18 @@ from msgspec import Struct
 from ..config import PluginConfig
 from ..constants import COMMON_HEADER
 from ..downloaders import AiohttpDownloader, YtDlpDownloader
-from ..models import Author, Content, ImageContent, VideoContent
+from ..downloaders.ytdlp import read_subtitle_tracks
+from ..models import Author, Post, VideoContent
 from ..utils.cookie import CookieJar
 from .base import BaseParser, Platform, handle
+
+SUBTITLE_HOSTS = (
+    "www.youtube.com",
+    "youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "www.youtube-nocookie.com",
+)
 
 _VIDEO_FORMAT = "bv*[height<=720]+ba/b[height<=720]"
 
@@ -31,6 +40,14 @@ class YouTubeParser(BaseParser):
             config, headers=self.headers, proxy=self.proxy
         )
         self._resources.push_async_callback(self.downloader.close)
+        self.subtitle_downloader = AiohttpDownloader(
+            config,
+            headers=self.headers,
+            proxy=self.proxy,
+            trusted_hosts=SUBTITLE_HOSTS,
+            preserve_url_encoding=True,
+        )
+        self._resources.push_async_callback(self.subtitle_downloader.close)
         self.ytdlp = YtDlpDownloader(
             config, headers=self.headers, proxy=self.proxy or None
         )
@@ -51,22 +68,25 @@ class YouTubeParser(BaseParser):
         )
         author = await self._fetch_author_info(video_info.channel_id)
 
-        contents: list[Content] = []
-        if video_info.duration <= self.cfg.max_duration:
-            video = self.ytdlp.download(
-                url,
-                cookiefile=self.cookiejar.cookie_file,
-                format=_VIDEO_FORMAT,
-                node=True,
-            )
-            video.url = video_info.url
-            width, height = video_info.width, video_info.height
-            dimensions = (
-                (width, height)
-                if width is not None and height is not None and min(width, height) > 0
-                else None
-            )
-            contents.append(
+        video = self.ytdlp.download(
+            url,
+            cookiefile=self.cookiejar.cookie_file,
+            format=_VIDEO_FORMAT,
+            node=True,
+        )
+        video.url = video_info.url
+        width, height = video_info.width, video_info.height
+        dimensions = (
+            (width, height)
+            if width is not None and height is not None and min(width, height) > 0
+            else None
+        )
+
+        return Post(
+            platform=self.platform,
+            title=video_info.title,
+            author=author,
+            contents=[
                 VideoContent(
                     video,
                     cover=self.downloader.download(
@@ -76,24 +96,22 @@ class YouTubeParser(BaseParser):
                     else None,
                     duration=video_info.duration,
                     title=video_info.title,
+                    description=video_info.description,
                     dimensions=dimensions,
-                    size=video_info.size,
-                    format="mp4",
+                    chapters=video_info.chapters,
+                    subtitle_tracks=read_subtitle_tracks(
+                        video_info.subtitles,
+                        video_info.automatic_captions,
+                        self.subtitle_downloader,
+                        hosts=SUBTITLE_HOSTS,
+                    ),
                 )
-            )
-        else:
-            contents.append(
-                ImageContent(
-                    self.downloader.download(
-                        video_info.thumbnail, default_suffix=".jpg"
-                    )
-                )
-            )
-
-        return self.result(
-            title=video_info.title,
-            author=author,
-            contents=contents,
+            ],
+            duration=video_info.duration,
+            view_count=video_info.view_count,
+            comment_count=video_info.comment_count,
+            tags=video_info.tags,
+            like_count=video_info.like_count,
             timestamp=video_info.timestamp,
             url=video_info.webpage_url or f"https://{url}",
         )
@@ -137,6 +155,10 @@ class YouTubeParser(BaseParser):
             if browse.avatar_url
             else None,
             description=browse.description,
+            source_id=channel_id or None,
+            profile_url=f"{self.BASE_URL}/channel/{channel_id}"
+            if re.fullmatch(r"[\w-]+", channel_id, re.ASCII)
+            else None,
         )
 
 

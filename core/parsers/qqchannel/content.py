@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from ...downloaders import AiohttpDownloader
-from ...models import Comment, StickerContent, TextContent
+from ...models import Comment, ImageContent, StickerContent, TextContent
 from ...utils.comments import comment_media_url, parse_comment_count
 from ...utils.url import is_trusted_https_url
 
@@ -86,14 +86,12 @@ def parse_feed(
         _append_video(contents, video_urls, video_url)
         seen_videos.add(video_url)
 
-    audio_url = ""
+    seen_audio: set[str] = set()
     for audio in _sorted_media(feed.get("audios")):
         audio_url = _audio_url(audio)
-        if audio_url:
-            break
-
-    if audio_url:
-        contents.append(OrderedContent(kind="audio", value=audio_url))
+        if audio_url and audio_url not in seen_audio:
+            contents.append(OrderedContent(kind="audio", value=audio_url))
+            seen_audio.add(audio_url)
     return title, author, _avatar_url(poster), contents
 
 
@@ -138,18 +136,18 @@ def parse_comment(
         elif text_part := _content_text(item):
             body.append(TextContent(text_part))
 
-    text = ""
     if not has_sticker:
         text = _clean_block_text(
             "".join(part.text for part in body if isinstance(part, TextContent))
         )
+        body = [TextContent(text)] if text else []
     image_urls = dict.fromkeys(
         url
         for field in (rich.get("images"), row.get("images"))
         for image in _mapping_list(field)
         if (url := _image_url(image))
     )
-    if not (text or has_sticker or image_urls):
+    if not (body or image_urls):
         return None
 
     poster = _mapping(row.get("postUser"))
@@ -166,8 +164,15 @@ def parse_comment(
         )
     return Comment(
         author=_clean_inline_text(poster.get("nick")) or "用户",
-        text=text,
-        body=tuple(body) if has_sticker else (),
+        contents=(
+            *body,
+            *(
+                ImageContent(
+                    downloader.download(url, default_suffix=".jpg", headers=headers)
+                )
+                for url in image_urls
+            ),
+        ),
         timestamp=parse_comment_count(row.get("createTime")),
         like_count=parse_comment_count(_mapping(row.get("likeInfo")).get("count")),
         avatar=(
@@ -175,14 +180,10 @@ def parse_comment(
             if avatar_url
             else None
         ),
-        pictures=tuple(
-            downloader.download(url, default_suffix=".jpg", headers=headers)
-            for url in image_urls
-        ),
         replies=replies,
         reply_count=parse_comment_count(row.get("replyCount")),
         location=_clean_inline_text(rich.get("ip_location_province")),
-        reply_to=_clean_inline_text(_mapping(row.get("targetUser")).get("nick")),
+        reply_name=_clean_inline_text(_mapping(row.get("targetUser")).get("nick")),
         pinned=row.get("is_top") is True,
     )
 
@@ -394,7 +395,7 @@ def _int_value(value: object, *, default: int = 0) -> int:
 
 
 def _clean_inline_text(value: object) -> str:
-    return " ".join(str(value or "").split())[:300]
+    return " ".join(str(value or "").split())
 
 
 def _clean_block_text(value: object) -> str:

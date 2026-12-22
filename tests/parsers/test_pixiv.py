@@ -1,6 +1,5 @@
 """Test Pixiv artwork search, work parsing, and comments."""
 
-from dataclasses import replace
 from datetime import datetime
 from unittest.mock import AsyncMock, call
 from urllib.parse import parse_qs, quote, urlsplit
@@ -10,13 +9,18 @@ import pytest
 
 from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
-    FileContent,
+    GalleryContent,
     ImageContent,
+    MediaSource,
     StickerContent,
     TextContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers import PixivParser
-from data.plugins.astrbot_plugin_parser.tests.parsers.cases import CASES, download_calls
+from data.plugins.astrbot_plugin_parser.core.public_api import serialize_post
+from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
+    CASES,
+    download_calls,
+)
 
 
 @pytest.mark.asyncio
@@ -56,7 +60,7 @@ async def test_search_returns_safe_artworks_with_parseable_urls(
                             {**artwork, "id": "../123"},
                             artwork,
                             other,
-                            {**artwork, "id": "125"},
+                            {**artwork, "id": "125", "url": None},
                         ]
                     }
                 },
@@ -68,18 +72,17 @@ async def test_search_returns_safe_artworks_with_parseable_urls(
         results = await parser.search(f" {keyword} ", page=2, count=2)
 
     assert parser.supports_search
-    assert [result.item_id for result in results] == ["123", "124"]
-    first, second = results
-    assert first.platform == "pixiv"
+    assert [result.source_id for result in results] == ["123", "124", "125"]
+    first, second, third = results
+    assert first.platform.name == "pixiv"
     assert first.url == "https://www.pixiv.net/artworks/123"
-    assert parser.search_url(first.url)[1]["pid"] == first.item_id
+    assert parser.search_url(first.url)[1]["pid"] == first.source_id
     assert first.title == artwork["title"]
-    assert first.author == first.subtitle == artwork["userName"]
-    assert first.thumbnail == thumbnail and first.thumbnail_via_server
-    assert not second.thumbnail and not second.thumbnail_via_server
-    assert not download_calls(downloader, ".jpg")
-    assert isinstance(parser.search_thumbnail(first), ImageContent)
-    assert parser.search_thumbnail(replace(first, thumbnail=other["url"])) is None
+    assert first.author.name == artwork["userName"]
+    assert first.summary == ""
+    assert isinstance(first.cover.source, MediaSource)
+    assert second.cover is None
+    assert third.cover is None
     assert download_calls(downloader, ".jpg") == [
         call(thumbnail, default_suffix=".jpg")
     ]
@@ -109,17 +112,23 @@ async def test_search_reports_invalid_pixiv_result_page(make_parser):
 
 
 @pytest.mark.asyncio
-async def test_novel_shares_cleaned_text_between_preview_and_delivery(
+async def test_novel_retains_original_text_in_post_and_public_api(
     make_parser, monkeypatch, tmp_path
 ):
     parser = make_parser(PixivParser)
+    original = (
+        "Chapter one[newpage][[jumpuri: Source > https://example.invalid/]]"
+        "[[rb: 漢字 > かんじ]][[jump:1]]\nChapter two"
+    )
     get_novel = AsyncMock(
         return_value={
             "xRestrict": 0,
             "commentCount": 0,
             "title": "Sample novel",
+            "likeCount": 21,
+            "bookmarkCount": 0,
             "userId": "7",
-            "content": "Chapter one[newpage]Chapter two",
+            "content": original,
         }
     )
     monkeypatch.setattr(parser.api, "get_novel_detail", get_novel)
@@ -138,19 +147,24 @@ async def test_novel_shares_cleaned_text_between_preview_and_delivery(
     assert result.author and result.author.name == "Alice"
     (novel,) = result.contents
     assert isinstance(novel, TextContent)
-    assert result.send_groups[0].contents == [novel]
-    assert novel.export_filename == f"pixiv_{novel_id}.txt"
-    assert novel.text == "Chapter one\n\n---\n\nChapter two"
+    assert novel.text == original
+    response = serialize_post(result, {})
+    assert response["text"] == original
+    assert (response["like_count"], response["favorite_count"]) == (21, 0)
+    assert response["contents"] == [{"kind": "text", "text": original}]
     assert not list(tmp_path.glob("*.txt"))
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("page_count", [1, 2])
 async def test_illustration_returns_original_image(
-    make_parser, monkeypatch, downloader
+    make_parser, monkeypatch, downloader, page_count
 ):
     parser = make_parser(PixivParser)
     cover = "https://i.pximg.net/cover.jpg"
-    original = "https://i.pximg.net/original.jpg"
+    originals = [
+        f"https://i.pximg.net/original-{page}.jpg" for page in range(page_count)
+    ]
     monkeypatch.setattr(
         parser.api,
         "get_illust_detail",
@@ -158,7 +172,12 @@ async def test_illustration_returns_original_image(
             return_value={
                 "xRestrict": 0,
                 "commentCount": 0,
+                "pageCount": page_count,
                 "title": "Sample illustration",
+                "likeCount": 0,
+                "bookmarkCount": 112,
+                "viewCount": 504,
+                "tags": {"tags": [{"tag": "風景", "translation": {"en": "landscape"}}]},
                 "userId": "7",
                 "urls": {"regular": cover},
             }
@@ -169,7 +188,8 @@ async def test_illustration_returns_original_image(
     )
     get_pages = AsyncMock(
         return_value=[
-            {"urls": {"original": original}, "width": 640, "height": 480},
+            {"urls": {"original": original}, "width": 640, "height": 480}
+            for original in originals
         ]
     )
     monkeypatch.setattr(parser.api, "get_pages", get_pages)
@@ -179,23 +199,39 @@ async def test_illustration_returns_original_image(
 
     get_pages.assert_awaited_once_with(urlsplit(url).path.rsplit("/", 1)[-1])
     assert result.title == "Sample illustration"
+    assert (result.like_count, result.favorite_count) == (0, 112)
+    assert result.view_count == 504
     assert result.author and result.author.name == "Alice"
-    (image,) = result.send_groups[0].contents
-    assert isinstance(image, ImageContent)
-    assert image.dimensions == (640, 480)
+    assert result.author.source_id == "7"
+    assert result.author.profile_url == "https://www.pixiv.net/users/7"
+    assert result.tags == ("風景",)
+    assert isinstance(result.cover, ImageContent)
+    tag_text, *media = result.contents
+    assert isinstance(tag_text, TextContent) and "landscape" in tag_text.text
+    if page_count == 1:
+        (image,) = media
+        assert isinstance(image, ImageContent)
+        assert image.dimensions == (640, 480)
+    else:
+        (gallery,) = media
+        assert isinstance(gallery, GalleryContent)
+        assert gallery.items and [item.dimensions for item in gallery.items] == [
+            (640, 480),
+            (640, 480),
+        ]
     assert [request.args[0] for request in download_calls(downloader, ".jpg")] == [
         cover,
-        original,
+        *originals,
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "max_page", [0, 1, 2], ids=["unlimited", "over-limit", "at-limit"]
-)
-async def test_manga_honors_page_limit(max_page, make_parser, monkeypatch, downloader):
-    parser = make_parser(PixivParser, max_page=max_page)
+async def test_manga_retains_every_original_page(make_parser, monkeypatch, downloader):
+    parser = make_parser(PixivParser, max_page=1)
     cover = "https://i.pximg.net/manga-cover.jpg"
+    originals = [f"https://i.pximg.net/page-{index}.jpg" for index in range(3)]
+    load = AsyncMock()
+    downloader.download.side_effect = lambda url, **_: MediaSource.from_url(url, load)
     monkeypatch.setattr(
         parser.api,
         "get_illust_detail",
@@ -204,7 +240,7 @@ async def test_manga_honors_page_limit(max_page, make_parser, monkeypatch, downl
                 "xRestrict": 0,
                 "commentCount": 0,
                 "illustType": 1,
-                "pageCount": 2,
+                "pageCount": len(originals),
                 "title": "Sample manga",
                 "userId": "7",
                 "urls": {"regular": cover},
@@ -216,24 +252,25 @@ async def test_manga_honors_page_limit(max_page, make_parser, monkeypatch, downl
     )
     get_pages = AsyncMock(
         return_value=[
-            {"urls": {"original": f"https://i.pximg.net/page-{index}.jpg"}}
-            for index in range(2)
+            {"urls": {"original": original}, "width": 640, "height": 800}
+            for original in originals
         ]
     )
     monkeypatch.setattr(parser.api, "get_pages", get_pages)
 
     result = await parser.parse(*parser.search_url("pixivid 123"))
 
-    assert download_calls(downloader, ".jpg") == [call(cover, default_suffix=".jpg")]
     assert result.title == "Sample manga"
-    (attachment,) = result.send_groups[0].contents
-    if max_page == 1:
-        get_pages.assert_not_awaited()
-        assert attachment is result.img_contents[0]
-    else:
-        get_pages.assert_awaited_once_with("123")
-        assert isinstance(attachment, FileContent)
-        assert attachment.name == "pixiv_123.pdf"
+    assert result.cover is not None and result.cover.source.url == cover
+    get_pages.assert_awaited_once_with("123")
+    (gallery,) = result.contents
+    assert isinstance(gallery, GalleryContent)
+    assert [(image.source.url, image.dimensions) for image in gallery.items] == [
+        (original, (640, 800)) for original in originals
+    ]
+    response = serialize_post(result, {})
+    assert [item["media"]["url"] for item in response["contents"]] == originals
+    load.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -256,17 +293,23 @@ async def test_restricted_illustration_skips_media(
     result = await parser.parse(*parser.search_url(url))
 
     assert not result.contents
-    assert result.extra_info and "R18" in result.extra_info
+    assert "R18" in result.extra["info"]
     get_pages.assert_not_awaited()
     get_comments.assert_not_awaited()
     assert not download_calls(downloader, ".jpg")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("work", ["illustration", "manga-cover", "novel"])
-async def test_parse_attaches_comment_threads(work, make_parser, downloader):
-    parser = make_parser(PixivParser, max_page=1)
-    parser.cfg.rules.max_comments = 2
+@pytest.mark.parametrize(
+    ("work", "fetch_replies"),
+    [("illustration", True), ("manga", True), ("novel", True), ("novel", False)],
+)
+async def test_parse_attaches_comment_threads(
+    work, fetch_replies, make_parser, downloader
+):
+    parser = make_parser(PixivParser)
+    parser.cfg.collection.max_comments = 2
+    parser.cfg.collection.fetch_comment_replies = fetch_replies
     is_novel = work == "novel"
     kind = "novels" if is_novel else "illusts"
     identifier = "novel_id" if is_novel else "illust_id"
@@ -286,7 +329,7 @@ async def test_parse_attaches_comment_threads(work, make_parser, downloader):
                     "xRestrict": 0,
                     "title": "Sample work",
                     "userId": "7",
-                    "illustType": 1 if work == "manga-cover" else 0,
+                    "illustType": 1 if work == "manga" else 0,
                     "pageCount": 2,
                     "content": "A chapter",
                     "commentOff": 0,
@@ -294,7 +337,7 @@ async def test_parse_attaches_comment_threads(work, make_parser, downloader):
                 }
             case "/ajax/user/7":
                 body = {"name": "Creator"}
-            case "/ajax/illust/123/pages" if work == "illustration":
+            case "/ajax/illust/123/pages" if not is_novel:
                 body = [{"urls": {"original": "https://i.pximg.net/page.jpg"}}]
             case path if path == f"/ajax/{kind}/comments/roots":
                 assert dict(request.url.params) == {
@@ -311,7 +354,12 @@ async def test_parse_attaches_comment_threads(work, make_parser, downloader):
                             "comment": "Nice",
                             "hasReplies": True,
                         },
-                        {"id": "3", "comment": "Over the configured limit"},
+                        {
+                            "id": "3",
+                            "userName": "Carol",
+                            "comment": "Over the configured limit",
+                            "hasReplies": True,
+                        },
                     ],
                     "hasNext": True,
                 }
@@ -339,26 +387,31 @@ async def test_parse_attaches_comment_threads(work, make_parser, downloader):
         result = await parser.parse(*parser.search_url(url))
 
     assert result.comment_count == 10
-    assert [comment.author for comment in result.comments] == ["Alice", "Bob"]
-    stamp, thread = result.comments
-    (sticker,) = stamp.body
+    assert [comment.author for comment in result.comments] == ["Alice", "Bob", "Carol"]
+    stamp, thread, extra = result.comments
+    assert extra.text == "Over the configured limit"
+    (sticker,) = stamp.contents
     assert isinstance(sticker, StickerContent)
-    assert stamp.text == sticker.fallback_text == "[贴纸]"
+    assert stamp.text == sticker.alt == "[贴纸]"
     assert call(
         "https://s.pximg.net/common/images/stamp/generated-stamps/304_s.jpg",
         default_suffix=".jpg",
     ) in download_calls(downloader, ".jpg")
-    assert [reply.text for reply in thread.replies] == [
-        "Thanks & hi 1",
-        "Thanks & hi 2",
-        "Thanks & hi 3",
-    ]
-    assert thread.replies[0].reply_to == "Bob"
-    assert thread.replies[0].timestamp == int(
-        datetime.fromisoformat("2026-10-05T01:00:00+09:00").timestamp()
-    )
+    if fetch_replies:
+        assert [reply.text for reply in thread.replies] == [
+            "Thanks & hi 1",
+            "Thanks & hi 2",
+            "Thanks & hi 3",
+            "Thanks & hi 4",
+        ]
+        assert thread.replies[0].reply_name == "Bob"
+        assert thread.replies[0].timestamp == int(
+            datetime.fromisoformat("2026-10-05T01:00:00+09:00").timestamp()
+        )
+    else:
+        assert not thread.replies
     assert requests.count(f"/ajax/{kind}/comments/roots") == 1
-    assert requests.count(f"/ajax/{kind}/comments/replies") == 1
+    assert requests.count(f"/ajax/{kind}/comments/replies") == int(fetch_replies)
 
 
 @pytest.mark.asyncio
@@ -371,7 +424,7 @@ async def test_parse_preserves_novel_when_comments_are_unavailable(
     limit, closed, failed_endpoint, make_parser
 ):
     parser = make_parser(PixivParser)
-    parser.cfg.rules.max_comments = limit
+    parser.cfg.collection.max_comments = limit
     comment_requests = []
 
     def respond(request: httpx.Request) -> httpx.Response:

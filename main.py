@@ -1,6 +1,6 @@
 import re
+from asyncio import to_thread
 from contextlib import aclosing
-from dataclasses import replace
 from functools import partial
 
 from astrbot.api import logger
@@ -17,22 +17,25 @@ from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
     QQOfficialMessageEvent,
 )
 from astrbot.core.star.filter.command import GreedyStr
-from astrbot.core.star.register.star_handler import get_handler_full_name
-from astrbot.core.utils.session_waiter import SessionController, session_waiter
 
 from .core.config import PluginConfig
-from .core.models import LoginStatus
-from .core.renderer import SearchCandidateRenderer
+from .core.models import LoginStatus, Post
+from .core.parsers import QQChannelParser
+from .core.renderer import PostCardRenderer, SearchCandidateRenderer
 from .core.sender import MessageSender
 from .core.service import ParserService
 from .core.utils.arbiter import ArbiterContext, EmojiLikeArbiter
-from .core.utils.selection import SearchSelectionFilter
+from .core.utils.selection import SearchSelection, SearchSelectionManager
 from .core.utils.share import (
+    QQShareCard,
     extract_json_url,
     extract_qq_card_url,
     extract_qq_share_card,
     extract_qqchannel_card,
+    normalize_card_title,
+    search_title_keywords,
 )
+from .core.utils.time import format_duration
 from .core.web_controller import WebController
 
 SEARCH_COMMANDS = {
@@ -67,15 +70,18 @@ class ParserPlugin(Star):
         super().__init__(context)
         self.cfg = PluginConfig(config, context=context)
         self.service = ParserService(self.cfg)
-        self.sender = MessageSender(
-            self.cfg, self.service, render_html=self.html_render
-        )
+        self.card_renderer = PostCardRenderer(self.cfg, self.service)
+        self.sender = MessageSender(self.cfg, self.service, self.card_renderer)
         self.search_renderer = SearchCandidateRenderer(self.cfg)
+        self.search_selections = SearchSelectionManager(
+            self.sender.recall_search_candidates
+        )
         self.arbiter = EmojiLikeArbiter()
         self.web_controller = WebController(context, self.cfg, self.service)
 
     async def initialize(self) -> None:
         """Start the parser service when AstrBot loads the plugin."""
+        await to_thread(self.sender.renderer.load_resources)
         await self.service.initialize()
         registry = getattr(self.context, "service", None)
         if registry is not None:
@@ -132,8 +138,7 @@ class ParserPlugin(Star):
         command = event.get_message_str().split(maxsplit=1)[0]
         platform_name = SEARCH_PLATFORM_BY_COMMAND.get(command, "")
         platform_names = {
-            platform.name: platform.display_name
-            for platform in self.service.searchable_platforms()
+            platform.name for platform in self.service.searchable_platforms()
         }
         if platform_name and platform_name not in platform_names:
             yield event.plain_result("该平台未启用搜索")
@@ -142,121 +147,82 @@ class ParserPlugin(Star):
             yield event.plain_result("当前没有启用的视频搜索平台")
             return
 
-        selection_id, selection_filter = await self.sender.search_selections.begin(
-            event, get_handler_full_name(self.search_items)
-        )
-        batch = await self.service.search_batch(
-            search_term, platform_name=platform_name, count=self.cfg.search.result_limit
-        )
-        if not self.sender.search_selections.is_current(event, selection_id):
-            return
-        results = batch.results
-        if not results:
-            attempted = ", ".join(batch.attempted_platforms) or "none"
-            yield event.plain_result(
-                f"搜索失败或没有找到相关内容，已尝试平台：{attempted}"
+        async with self.search_selections.open(event) as selection:
+            if selection.replaced:
+                return
+            results = await self.service.search_with_fallback(
+                search_term,
+                platform_name=platform_name,
+                count=self.cfg.collection.search_count,
             )
-            await self.sender.search_selections.clear(event, selection_id)
-            return
-
-        if not platform_name:
-            results = [
-                replace(
-                    result,
-                    author=(
-                        f"{platform_names.get(result.platform, result.platform)} · {result.author}"
-                        if result.author
-                        else platform_names.get(result.platform, result.platform)
-                    ),
-                )
-                for result in results
-            ]
-
-        try:
-            image = await self.search_renderer.render(
-                results, thumbnail_loader=self.service.search_thumbnail
-            )
-            if not self.sender.search_selections.is_current(event, selection_id):
+            if selection.replaced:
                 return
-            message_id = await self.sender.send_search_candidates(event, image)
-            self.sender.search_selections.set_message(event, selection_id, message_id)
-        except Exception:
-            logger.exception("Failed to render parser search candidates")
-            lines = ["搜索结果"]
-            lines.extend(
-                f"{index}. {item.title}\n   {item.author} {item.subtitle}".rstrip()
-                for index, item in enumerate(results, start=1)
-            )
-            yield event.plain_result("\n".join(lines))
-
-        await self._wait_for_search_selection(
-            event, selection_id, selection_filter, results, command
-        )
-        event.stop_event()
-        await self.sender.search_selections.cancel_pending(event, selection_id)
-
-    async def _wait_for_search_selection(
-        self,
-        event: AstrMessageEvent,
-        selection_id: str,
-        selection_filter: SearchSelectionFilter,
-        results,
-        command: str,
-    ) -> None:
-        """Wait for a candidate number from the requester.
-
-        Args:
-            event: The event that sent the candidate menu.
-            selection_id: ID of the active menu.
-            selection_filter: Filter restricting replies to its requester.
-            results: Candidates in the order shown to the user.
-            command: Command used for the current search.
-        """
-
-        @session_waiter(timeout=self.cfg.search.timeout)
-        async def wait_selection(
-            controller: SessionController,
-            selection_event: AstrMessageEvent,
-        ) -> None:
-            if not self.sender.search_selections.is_current(event, selection_id):
-                controller.stop()
+            if not results:
+                yield event.plain_result("搜索失败或没有找到相关内容")
                 return
 
-            value = selection_event.message_str.strip()
-            if not value.isdigit():
-                return
-            index = int(value) - 1
-            if not 0 <= index < len(results):
-                return
-            if not self.sender.search_selections.claim(event, selection_id):
-                controller.stop()
-                return
-            controller.stop()
+            selection.candidates = dict(enumerate(results, 1))
+            show_platform = not platform_name
             try:
-                result = await self.service.parse_url(results[index].url)
-                if not self.sender.search_selections.is_current(event, selection_id):
+                sources = [
+                    result.cover.source
+                    for result in results
+                    if result.cover is not None
+                ]
+                async with aclosing(
+                    self.service.load_media(
+                        sources=sources, timeout=self.cfg.network.common_timeout
+                    )
+                ) as updates:
+                    thumbnails = {
+                        update.source: update.path
+                        async for update in updates
+                        if update.path is not None
+                    }
+                if selection.replaced:
                     return
-                sent = await self.sender.send_parse_result(selection_event, result)
-                if sent:
-                    await self.sender.search_selections.clear(
-                        event, selection_id, recall=True
-                    )
-            except Exception as exc:
-                logger.warning("Failed to parse selected search item: %s", exc)
-                await selection_event.send(
-                    selection_event.plain_result(
-                        "The selected media could not be parsed."
+                image = await self.search_renderer.render(
+                    selection.candidates,
+                    show_platform=show_platform,
+                    thumbnails=thumbnails,
+                )
+                if selection.replaced:
+                    return
+                selection.message_id = await self.sender.send_search_candidates(
+                    event, image
+                )
+            except Exception:
+                logger.exception("Failed to display parser search candidates")
+                if selection.replaced:
+                    return
+                yield event.plain_result(
+                    self.search_renderer.render_text(
+                        selection.candidates, show_platform=show_platform
                     )
                 )
-            finally:
-                await self.sender.search_selections.clear(
-                    event, selection_id, recall=False
-                )
+            if selection.replaced:
+                # Sending may have returned the ID after a replacement tried to recall it.
+                await selection.recall()
+                return
+            await self.search_selections.wait(
+                selection,
+                partial(self._deliver_search_result, selection),
+            )
+            event.stop_event()
 
+    async def _deliver_search_result(
+        self, selection: SearchSelection, event: AstrMessageEvent, candidate: Post
+    ) -> bool:
         try:
-            await wait_selection(event, selection_filter)
-        except TimeoutError:
-            logger.info("Search result selection timed out for %s", command)
+            post = await self.service.parse_search_result(candidate)
+            return not selection.replaced and await self.sender.send_post(event, post)
+        except Exception as exc:
+            logger.warning("Failed to deliver selected search item: %s", exc)
+            if not selection.replaced:
+                await event.send(
+                    event.plain_result("The selected media could not be parsed.")
+                )
+            return False
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("扫码登录")
@@ -408,14 +374,73 @@ class ParserPlugin(Star):
             if isinstance(event, AiocqhttpMessageEvent) and not event.is_private_chat()
             else None
         )
-        parse_kwargs = {
-            "before_parse": before_parse,
-            "channel_card": channel_card,
-            "send_result": partial(self.sender.send_parse_result, event),
-        }
+        preferred = None
+        if channel_card is not None and isinstance(
+            channel := self.service.get_parser("qqchannel"), QQChannelParser
+        ):
+            preferred = (channel_card.url, partial(channel.parse_card, channel_card))
+        fallback = None
         if search_card is not None:
-            parse_kwargs["search_card"] = search_card
-        await self.service.parse_message(text, session_id, **parse_kwargs)
+            enabled = getattr(rules, "search_card_fallback", None)
+            if enabled is None or enabled:
+                target = normalize_card_title(search_card.title)
+                fallback = (
+                    f"search:{search_card.platform}:{target}",
+                    partial(self._parse_share_card, search_card, target),
+                )
+        await self.service.parse_message(
+            text,
+            session_id,
+            before_parse=before_parse,
+            preferred=preferred,
+            fallback=fallback,
+            send_post=partial(self.sender.send_post, event),
+        )
+
+    async def _parse_share_card(self, card: QQShareCard, target: str) -> Post | None:
+        """Resolve a title-only QQ share card using an exact title match."""
+        parser = self.service.get_parser(card.platform)
+        if parser is None or not parser.supports_search or not target:
+            return None
+        for keyword in search_title_keywords(card.title):
+            try:
+                results = await parser.search(
+                    keyword, count=self.cfg.collection.search_count
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[parser] Share card title search failed for %s (%r): %s",
+                    card.platform,
+                    keyword,
+                    exc,
+                )
+                continue
+            matches = [
+                result
+                for result in results
+                if result.url and normalize_card_title(result.title) == target
+            ]
+            if not matches:
+                continue
+            for result in matches:
+                try:
+                    parsed = await self.service.parse_search_result(result)
+                except Exception as exc:
+                    logger.warning(
+                        "[parser] Share card candidate parse failed for %s: %s",
+                        result.url,
+                        exc,
+                    )
+                    continue
+                if parsed is not None:
+                    return parsed
+            return None
+        logger.info(
+            "[parser] No exact title match for %s share card: %s",
+            card.platform,
+            card.title,
+        )
+        return None
 
     @filter.llm_tool(name="search_media")
     async def llm_search_media(
@@ -465,34 +490,32 @@ class ParserPlugin(Star):
             platform_name = selected_platform.name
 
         try:
-            batch = await self.service.search_batch(
+            results = await self.service.search_with_fallback(
                 keyword,
                 platform_name=platform_name,
-                count=self.cfg.search.result_limit,
+                count=self.cfg.collection.search_count,
             )
         except Exception:
             logger.exception("Media search failed")
             return "Media search failed."
 
-        results = batch.results
         if not results:
-            attempted = ", ".join(batch.attempted_platforms) or "none"
-            return f"No matching media found. Platforms tried: {attempted}."
+            return "No matching media found."
 
-        platform_names = {item.name: item.display_name for item in platforms}
         lines = [
-            f"Search platform: {platform_names.get(batch.platform, batch.platform)}",
-            f"Platforms tried: {', '.join(batch.attempted_platforms)}",
+            f"Search platform: {results[0].platform.display_name}",
             "Choose the candidate that best matches the user's request, then call parse_media_url with its URL to send the parsed media.",
         ]
         for index, result in enumerate(results, start=1):
             details = [result.title]
-            if result.author:
-                details.append(f"Author: {result.author}")
-            if result.duration:
-                details.append(f"Duration: {result.duration}")
-            if result.subtitle:
-                details.append(result.subtitle)
+            if result.author and result.author.name:
+                details.append(f"Author: {result.author.name}")
+            if duration := format_duration(result.duration):
+                details.append(f"Duration: {duration}")
+            if (result.view_count or 0) > 0:
+                details.append(f"Views: {result.view_count}")
+            if result.summary:
+                details.append(result.summary)
             details.append(f"URL: {result.url}")
             lines.append(f"{index}. " + "\n   ".join(details))
         return "\n".join(lines)
@@ -508,8 +531,8 @@ class ParserPlugin(Star):
             A status message describing the parse and send result.
         """
         try:
-            result = await self.service.parse_url(url)
-            sent = await self.sender.send_parse_result(event, result)
+            post = await self.service.parse_url(url)
+            sent = await self.sender.send_post(event, post)
             if not sent:
                 return "Media parsing completed, but sending failed."
             return "Media parsed and sent successfully."

@@ -18,10 +18,8 @@ from ...models import (
     Comment,
     Content,
     ImageContent,
-    ParseResult,
     Platform,
-    SearchResult,
-    SendGroup,
+    Post,
     TextContent,
     VideoContent,
 )
@@ -86,7 +84,7 @@ class QQChannelParser(BaseParser):
         raise ParseException("QQ Channel guest request returned no usable data")
 
     @handle("pd.qq.com/g/", rf"(?<![\w.@/-]){POST_LINK}(?![\w/-])")
-    async def _parse_post_link(self, searched: Match[str]) -> ParseResult:
+    async def _parse_post_link(self, searched: Match[str]) -> Post:
         return await self.parse_card(
             QQChannelCard(url=searched[0], feed_id=searched["feed_id"]),
             require_detail=True,
@@ -94,7 +92,7 @@ class QQChannelParser(BaseParser):
 
     async def parse_card(
         self, card: QQChannelCard, *, require_detail: bool = False
-    ) -> ParseResult:
+    ) -> Post:
         """Resolve the public feed details or return the share preview.
 
         Args:
@@ -183,7 +181,7 @@ class QQChannelParser(BaseParser):
                 pass
         if require_detail and not (feed_title or contents):
             raise ContentUnavailableError("腾讯频道未返回公开帖子详情")
-        if card.feed_id and (limit := self.cfg.rules.max_comments) > 0:
+        if card.feed_id and (limit := self.cfg.collection.max_comments) > 0:
             comments, comment_count = await self._fetch_comments(
                 card.feed_id, limit, media_headers
             )
@@ -195,19 +193,15 @@ class QQChannelParser(BaseParser):
                     )
                 )
             )
-        return self.result(
+        return Post(
+            platform=self.platform,
+            source_id=card.feed_id or None,
             url=card.url,
             title=title,
             author=author,
-            text="\n".join(
-                item.text for item in contents if isinstance(item, TextContent)
-            ),
             contents=contents,
             comments=comments,
             comment_count=comment_count,
-            send_groups=[
-                SendGroup(contents=[TextContent(title), *contents], render_card=False)
-            ],
         )
 
     async def _fetch_comments(
@@ -247,19 +241,17 @@ class QQChannelParser(BaseParser):
                     comment := parse_comment(row, self.downloader, media_headers)
                 ):
                     comments.append(comment)
-                    if len(comments) >= limit:
-                        break
         return comments, parse_comment_count(data.get("totalNum"))
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10
-    ) -> list[SearchResult]:
+    ) -> list[Post]:
         """Find publicly searchable QQ Channel posts in site ranking order.
 
         Args:
             keyword: Text to search for.
             page: One-based result page.
-            count: Maximum number of posts to return.
+            count: Number of candidates to seek before stopping cursor requests.
 
         Returns:
             A page of unique posts with URLs understood by the parser.
@@ -270,7 +262,7 @@ class QQChannelParser(BaseParser):
         keyword = keyword.strip()
         if not keyword or count <= 0:
             return []
-        offset = (max(page, 1) - 1) * count
+        page = max(page, 1)
         request = {
             "key_word": keyword,
             "tab": {"tab_name": "全部", "tab_mask": "1"},
@@ -279,7 +271,9 @@ class QQChannelParser(BaseParser):
             "result_serialize": 1,
             "extension": "",
         }
-        results: dict[str, SearchResult] = {}
+        result_page = 1
+        results: list[Post] = []
+        seen: set[str] = set()
         cursors: set[str] = set()
         for _ in range(_MAX_SEARCH_REQUESTS):
             data = await self._guest_request(
@@ -294,12 +288,18 @@ class QQChannelParser(BaseParser):
             tile = data.get("tab_content_result")
             rows = tile.get("result_items") if isinstance(tile, dict) else None
             if isinstance(rows, list):
-                for result in search_posts(rows, self.platform.name):
-                    results.setdefault(result.item_id, result)
+                for result in search_posts(rows, self.platform, self.downloader):
+                    if result.source_id not in seen:
+                        seen.add(result.source_id)
+                        results.append(result)
+            if len(results) >= count:
+                if result_page == page:
+                    return results
+                result_page += 1
+                results.clear()
             cursor = data.get("session_info")
             if (
-                len(results) >= offset + count
-                or data.get("is_end")
+                data.get("is_end")
                 or not isinstance(cursor, str)
                 or not cursor
                 or cursor in cursors
@@ -307,23 +307,4 @@ class QQChannelParser(BaseParser):
                 break
             cursors.add(cursor)
             request = {**request, "session_info": cursor}
-        return list(results.values())[offset : offset + count]
-
-    def search_thumbnail(self, result: SearchResult) -> ImageContent | None:
-        """Create a deferred search thumbnail from a trusted Tencent CDN.
-
-        Args:
-            result: A QQ Channel post search result.
-
-        Returns:
-            The downloadable cover when available.
-        """
-        if is_trusted_https_url(result.thumbnail, IMAGE_HOST_SUFFIXES):
-            return ImageContent(
-                self.downloader.download(
-                    result.thumbnail,
-                    default_suffix=".jpg",
-                    headers={"Referer": result.url},
-                )
-            )
-        return None
+        return results if result_page == page else []
