@@ -3,6 +3,7 @@ from .allcpp import AllcppParser
 from .base import BaseParser
 from .bilibili import BilibiliParser
 from .cnblogs import CNBlogsParser
+from .coolapk import CoolapkParser
 from .csdn import CSDNParser
 from .douban import DoubanParser
 from .douyin import DouyinParser
@@ -67,6 +68,7 @@ __all__ = [
     "V2EXParser",
     "HupuParser",
     "CNBlogsParser",
+    "CoolapkParser",
     "ToutiaoParser",
     "DoubanParser",
     "CSDNParser",

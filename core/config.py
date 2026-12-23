@@ -162,6 +162,7 @@ class ParserConfig(ConfigNodeContainer):
     gitlab: ParserItem
     linuxdo: ParserItem
     taptap: ParserItem
+    coolapk: ParserItem
 
     def __init__(self, nodes: list[dict[str, Any]]):
         super().__init__(nodes, item_cls=ParserItem)

@@ -745,6 +745,21 @@
                     }
                 }
             },
+            "coolapk": {
+                "name": "酷安",
+                "items": {
+                    "enable": {
+                        "description": "启用",
+                        "type": "bool",
+                        "default": false
+                    },
+                    "use_proxy": {
+                        "description": "使用代理",
+                        "type": "bool",
+                        "default": false
+                    }
+                }
+            },
             "miyoushe": {
                 "name": "米游社",
                 "items": {
@@ -1229,6 +1244,11 @@
             },
             {
                 "__template_key": "taptap",
+                "enable": false,
+                "use_proxy": false
+            },
+            {
+                "__template_key": "coolapk",
                 "enable": false,
                 "use_proxy": false
             },

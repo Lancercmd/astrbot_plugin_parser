@@ -371,6 +371,16 @@ url = "https://www.taptap.cn/moment/882580330047866667"
 desc = "TapTap 探索区视频帖。"
 url = "https://www.taptap.cn/explore/314449397112898515"
 
+[coolapk.feed]
+desc = "酷安公开动态图文帖。"
+url = "https://www.coolapk.com/feed/71586575"
+live = true
+media = "img"
+
+[coolapk.public_page]
+desc = "酷安公开镜像动态链接。"
+url = "https://www.coolapk1s.com/feed/71586575"
+
 [miyoushe.image_post]
 desc = "米游社公开图文帖"
 url = "https://www.miyoushe.com/ys/article/58855369"
