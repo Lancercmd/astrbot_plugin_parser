@@ -236,6 +236,7 @@ class WeiBoParser(BaseParser):
             (),
             self.downloader,
             markdown=True,
+            preserve_links=True,
             parse_special=parse_image,
         )
 
@@ -794,6 +795,8 @@ class WeiBoParser(BaseParser):
         )
         contents: list[Content]
         if body is not None and body.select_one("a[href]"):
+            for icon in body.select("a[href] > .url-icon > img"):
+                icon.decompose()
             contents = article_contents(
                 body,
                 data.url,

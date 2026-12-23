@@ -36,7 +36,7 @@ async def test_linuxdo_selects_main_post_and_scopes_cookie(
                         "posts": [
                             {
                                 "post_number": 2,
-                                "cooked": "<p>Reply</p>",
+                                "cooked": '<p><a href="/guides/reply">Reply</a></p>',
                                 "username": "Reader",
                             },
                             {
@@ -45,7 +45,8 @@ async def test_linuxdo_selects_main_post_and_scopes_cookie(
                                 "display_username": "Member",
                                 "avatar_template": "/avatar/{size}.png",
                                 "cooked": (
-                                    '<p>Main post</p><pre><code class="language-python">'
+                                    '<p><a href="#reply">Main post</a></p>'
+                                    '<pre><code class="language-python">'
                                     "    print(42)</code></pre>"
                                     '<img src="/uploads/image.jpg">'
                                 ),
@@ -64,7 +65,9 @@ async def test_linuxdo_selects_main_post_and_scopes_cookie(
     assert result.author and result.author.name == "Member"
     assert result.timestamp == 1767225600
     assert isinstance(result.contents[0], MarkdownContent)
-    assert body_text(result) == "Main post\n\n```python\n    print(42)\n```"
+    assert body_text(result) == (
+        f"[Main post]({url}#reply)\n\n```python\n    print(42)\n```"
+    )
     assert isinstance(result.contents[1], ImageContent)
     assert result.comment_count == 4
     assert [item.text for item in result.comments] == ["Reply", "Another reply"]

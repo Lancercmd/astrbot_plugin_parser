@@ -171,6 +171,7 @@ class CNBlogsParser(BaseParser):
             ("cnblogs.com", "cnblogsimg.com"),
             self.downloader,
             markdown=True,
+            preserve_links=True,
             parse_special=partial(self._article_component, article_url=final_url),
         )
         if not contents:

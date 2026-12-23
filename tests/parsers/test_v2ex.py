@@ -39,7 +39,10 @@ async def test_v2ex_preserves_rendered_quote(make_parser, http, body_response):
                         "id": 12345,
                         "title": "Topic",
                         "content": "Plain fallback",
-                        "content_rendered": "<blockquote>Quote</blockquote><p>Reply</p>",
+                        "content_rendered": (
+                            "<blockquote>Quote</blockquote>"
+                            '<p><a href="/t/67890">Reply</a></p>'
+                        ),
                     }
                 ]
             )
@@ -49,4 +52,4 @@ async def test_v2ex_preserves_rendered_quote(make_parser, http, body_response):
 
     (body,) = result.contents
     assert isinstance(body, MarkdownContent)
-    assert body.text == "> Quote\n\nReply"
+    assert body.text == "> Quote\n\n[Reply](https://www.v2ex.com/t/67890)"

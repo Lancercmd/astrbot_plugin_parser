@@ -355,7 +355,7 @@ async with self.session.get(url, headers=headers) as response:
 
 - 用 `MarkdownContent` 保存包含引用、代码或表格的连续正文，按原文顺序与图片和视频混排。卡片和 Web 预览共用 Markdown 渲染，公式显示 LaTeX 源码。卡片按 Markdown 块分页。聊天和公开服务直接返回 Markdown 源文。 [文章解析](core/utils/article.py) · [Markdown 渲染](core/utils/markdown.py)
 
-- HTML 正文先按媒体位置拆分，再用 `markdownify` 转换各段文字。平台回调仍可提供媒体组件或已转换的 Markdown 片段。 [共享文章解析](core/utils/article.py)
+- HTML 正文先按媒体位置拆分，再用 `markdownify` 转换各段文字。共享图片提取把原有的替代文字写入 `ImageContent.alt`。平台回调仍可提供媒体组件或已转换的 Markdown 片段。 [共享文章解析](core/utils/article.py)
 
 - 独立的链接和投票使用 `LinkContent` 和 `PollContent`。评论的 `contents` 按展示顺序存放 `TextContent`、`StickerContent`、`ImageContent` 等组件。解析器将平台表情标记拆成贴图组件，普通文字和未识别的标记存为 `TextContent`。只读属性 `text` 拼接文字组件和贴图的 `alt`，供纯文本消息使用。贴图加载失败时也显示 `alt`。设置 `block=True` 可让贴图独立成行。 [内容模型](core/models/content.py) · [评论模型](core/models/post.py)
 

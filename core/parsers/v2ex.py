@@ -56,6 +56,7 @@ class V2EXParser(BaseParser):
                 ("v2ex.co", "v2ex.com", "imgur.com"),
                 self.downloader,
                 markdown=True,
+                preserve_links=True,
             )
         if (
             not contents

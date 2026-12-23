@@ -87,7 +87,12 @@ class LinuxDoParser(BaseParser):
             raise ContentUnavailableError("Linux DO 主题未返回主帖正文")
 
         contents = article_contents(
-            body, url, _MEDIA_DOMAINS, self.downloader, markdown=True
+            body,
+            url,
+            _MEDIA_DOMAINS,
+            self.downloader,
+            markdown=True,
+            preserve_links=True,
         )
         title = topic.get("title") or ""
         name = post.get("display_username") or post.get("name") or post.get("username")

@@ -25,20 +25,26 @@ async def test_keep_code_and_inline_image_order(make_parser, http, body_response
         body_response(
             '<h1 id="cb_post_title_url">Article</h1><div id="cnblogs_post_body">'
             '<pre>  code\n    indented\n```\nmore code</pre><img src="//img2024.cnblogs.com/p.png">'
-            "<p>After</p></div><aside>Unrelated</aside>"
+            '<p><a href="https://example.com/reference)?mode=full&amp;copy;">'
+            "After</a></p></div><aside>Unrelated</aside>"
         )
     ]
     result = await parser.parse(*parser.search_url(url))
 
     assert result.title == "Article"
-    assert (
-        body_text(result) == "````\n  code\n    indented\n```\nmore code\n````\nAfter"
+    assert body_text(result) == (
+        "````\n  code\n    indented\n```\nmore code\n````\n"
+        "[After](<https://example.com/reference)?mode=full&amp;copy;>)"
     )
     assert [type(item) for item in result.contents] == [
         MarkdownContent,
         ImageContent,
         MarkdownContent,
     ]
+    preview = WebItem.from_content(result.contents[-1]).to_payload()
+    link = BeautifulSoup(preview["html"], "html.parser").find("a")
+    assert link is not None
+    assert link["href"] == "https://example.com/reference)?mode=full&copy;"
     http.request.assert_not_called()
 
 

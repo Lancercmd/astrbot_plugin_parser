@@ -163,6 +163,7 @@ class CSDNParser(BaseParser):
             self.IMAGE_HOSTS,
             self.downloader,
             markdown=True,
+            preserve_links=True,
         )
         if not contents:
             raise ContentUnavailableError("CSDN 文章正文为空")

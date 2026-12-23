@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable, Iterator
 from copy import copy
+from html import escape
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -117,7 +118,11 @@ def article_contents(
                     and target.username is None
                     and target.password is None
                 ):
-                    anchor["href"] = target.geturl()
+                    href = target.geturl()
+                    # Protect literal parentheses and entities in Markdown destinations.
+                    if re.search(r"[()<>]|&[^&;\s]+;", href):
+                        href = f"<{escape(href, quote=False)}>"
+                    anchor["href"] = href
                     continue
             except ValueError:
                 pass
@@ -149,10 +154,12 @@ def article_contents(
         if image_url in images or not is_trusted_https_url(image_url, image_domains):
             return None
         images.add(image_url)
+        alt = node.get("alt")
         return ImageContent(
             downloader.download(
                 image_url, default_suffix=".jpg", headers={"Referer": url}
-            )
+            ),
+            alt=alt.strip() if isinstance(alt, str) else "",
         )
 
     def split_node(

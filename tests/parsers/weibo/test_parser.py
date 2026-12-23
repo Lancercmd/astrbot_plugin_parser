@@ -196,6 +196,7 @@ async def test_status_retains_original_post_and_full_size_image(
     case = CASES["weibo"]["status"]
     post_id = urlsplit(case.url).path.rstrip("/").rsplit("/", 1)[-1]
     photo = "https://cdn.example/large.jpg"
+    video_link = "https://video.weibo.com/show?fid=1034:5234001246355474"
     http.get.side_effect = [
         response(
             {
@@ -214,7 +215,13 @@ async def test_status_retains_original_post_and_full_size_image(
                             "profile_image_url": "",
                         },
                         "bid": "xyz456",
-                        "text": 'Original post <a href="https://example.invalid/read">Details</a>',
+                        "text": (
+                            f'Original post <a href="{video_link}">'
+                            '<span class="url-icon"><img src="'
+                            "https://h5.sinaimg.cn/upload/2015/09/25/3/"
+                            'timeline_card_small_video_default.png"></span>'
+                            '<span class="surl-text">Details</span></a>'
+                        ),
                         "attitudes_count": "14",
                         "reposts_count": 6,
                         "comments_count": 19,
@@ -241,10 +248,7 @@ async def test_status_retains_original_post_and_full_size_image(
     assert (result.like_count, result.share_count) == (3, 0)
     assert result.author and result.author.name == "Alice"
     assert isinstance(reference := result.contents[-1], PostReferenceContent)
-    assert (
-        body_text(reference.post)
-        == "Original post [Details](https://example.invalid/read)"
-    )
+    assert body_text(reference.post) == f"Original post [Details]({video_link})"
     assert reference.post.comment_count == 19
     assert (reference.post.like_count, reference.post.share_count) == (14, 6)
     assert reference.post.url == "https://weibo.com/8/xyz456"
@@ -456,7 +460,7 @@ async def test_article_preserves_media_order_and_resolves_plain_comment_stickers
                     "content": (
                         f'<blockquote>First paragraph</blockquote><img src="{first}">'
                         f'<p>Second paragraph</p><img src="{second}" alt="Caption">'
-                        "<p>Closing paragraph</p>"
+                        '<p><a href="https://example.com/read">Closing paragraph</a></p>'
                     ),
                     "userinfo": {"screen_name": "Alice", "profile_image_url": ""},
                     "create_at_unix": 1700000000,
@@ -499,7 +503,8 @@ async def test_article_preserves_media_order_and_resolves_plain_comment_stickers
 
     assert result.url == canonical_url
     assert result.title == "Sample article"
-    assert body_text(result) == "> First paragraph\nSecond paragraph\nClosing paragraph"
+    closing = "[Closing paragraph](https://example.com/read)"
+    assert body_text(result) == f"> First paragraph\nSecond paragraph\n{closing}"
     assert result.author and result.author.name == "Alice"
     assert result.timestamp == 1700000000
     lead, first_image, middle, second_image, trailing = result.contents
@@ -508,9 +513,7 @@ async def test_article_preserves_media_order_and_resolves_plain_comment_stickers
     assert isinstance(middle, MarkdownContent) and middle.text == "Second paragraph"
     assert isinstance(second_image, ImageContent) and second_image.alt == "Caption"
     assert second_image.description == ""
-    assert (
-        isinstance(trailing, MarkdownContent) and trailing.text == "Closing paragraph"
-    )
+    assert isinstance(trailing, MarkdownContent) and trailing.text == closing
     article_request, catalog_request = http.get.call_args_list
     assert article_request.kwargs["params"] == {"id": article_id}
     assert catalog_request.args == ("https://api.weibo.com/2/emotions.json",)

@@ -23,19 +23,27 @@ async def test_keep_code_and_inline_image_order(make_parser, http, body_response
     http.get.side_effect = [
         body_response(
             '<h1 id="articleContentId">Article</h1><div id="content_views">'
-            '<pre>  code\n    indented</pre><img src="//i-blog.csdnimg.cn/p.png">'
-            "<p>After</p></div><aside>Unrelated</aside>"
+            "<pre>  code\n    indented</pre>"
+            '<img src="//i-blog.csdnimg.cn/p.png" alt="Control &amp; output">'
+            '<p><a href="/guide?lang=py&amp;mode=full">After</a> '
+            '<a href="mailto:ada@example.com">Contact</a></p>'
+            "</div><aside>Unrelated</aside>"
         )
     ]
     result = await parser.parse(*parser.search_url(url))
 
     assert result.title == "Article"
-    assert body_text(result) == "```\n  code\n    indented\n```\nAfter"
+    assert body_text(result) == (
+        "```\n  code\n    indented\n```\n"
+        "[After](https://blog.csdn.net/guide?lang=py&mode=full) Contact"
+    )
     assert [type(item) for item in result.contents] == [
         MarkdownContent,
         ImageContent,
         MarkdownContent,
     ]
+    image = result.contents[1]
+    assert isinstance(image, ImageContent) and image.alt == "Control & output"
     http.request.assert_not_called()
 
 
