@@ -827,9 +827,7 @@ class WebController:
                 "like_count": post.like_count,
                 "favorite_count": post.favorite_count,
                 "share_count": post.share_count,
-                "approximate_counts": interaction_count_labels(
-                    post.extra.get("approximate_counts")
-                ),
+                "approximate_counts": interaction_count_labels(post.approximate_counts),
             }
 
         try:

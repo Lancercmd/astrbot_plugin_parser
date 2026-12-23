@@ -122,17 +122,19 @@ class Post:
     view_count: int | None = None
     """平台报告的整帖观看量，可对应浏览、阅读或播放量"""
     comment_count: int | None = None
-    """平台报告的评论总数，缺失时使用已采集的一级评论和回复数量。"""
+    """平台报告的评论总数，缺失时为 None。"""
     like_count: int | None = None
     """平台返回的点赞量"""
     favorite_count: int | None = None
     """平台返回的收藏量"""
     share_count: int | None = None
     """平台返回的分享或转发量"""
+    approximate_counts: dict[str, str] = field(default_factory=dict)
+    """互动量的原始近似值，按 Post 字段名索引"""
     comments: list[Comment] = field(default_factory=list, repr=False)
     """按原顺序排列的一级评论"""
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
-    """解析器提供的扩展信息"""
+    """解析器保留的备用信息"""
 
     def iter_referenced_posts(
         self, *, include_reference: bool = True

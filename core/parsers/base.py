@@ -126,13 +126,7 @@ class BaseParser:
         Raises:
             ParseException: 解析失败时抛出
         """
-        post = await self._handlers[keyword](self, searched)
-        for related in (post, *post.iter_referenced_posts()):
-            if related.comment_count is None and related.comments:
-                related.comment_count = sum(
-                    1 + len(comment.replies) for comment in related.comments
-                )
-        return post
+        return await self._handlers[keyword](self, searched)
 
     async def search(
         self, keyword: str, *, page: int = 1, count: int = 10

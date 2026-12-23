@@ -206,7 +206,7 @@ async def test_work_reads_public_comments_and_replies(
 
     assert result.title == "Sample work"
     comment, second = result.comments
-    assert result.comment_count == (5 if reply_status == 200 else 4)
+    assert result.comment_count is None
     assert second.text == "Beyond the configured limit"
     assert [reply.text for reply in second.replies] == ["Also returned"]
     assert (comment.author, comment.text, comment.reply_count) == (

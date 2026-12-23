@@ -76,6 +76,7 @@ async def test_channels_fetches_feed(
         None,
     )
     assert "转发 1.2万" in result.extra["info"]
+    assert result.approximate_counts == {"share_count": "1.2万"}
     assert result.author and result.author.name == "Alice"
     (content,) = contents_of_type(result, VideoContent)
     assert content.duration == 24

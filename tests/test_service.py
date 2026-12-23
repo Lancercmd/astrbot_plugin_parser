@@ -45,6 +45,7 @@ async def test_parse_search_result_preserves_known_values(
         like_count=70,
         favorite_count=23,
         share_count=4,
+        approximate_counts={"favorite_count": "20+"},
         author=Author(
             "Creator", source_id="42", profile_url="https://example.invalid/creator"
         ),
@@ -70,6 +71,7 @@ async def test_parse_search_result_preserves_known_values(
     assert merged.updated_at == 1700000000
     assert merged.tags == ("Example",)
     assert (merged.like_count, merged.favorite_count, merged.share_count) == (0, 23, 6)
+    assert merged.approximate_counts == {"favorite_count": "20+"}
     assert merged.contents == []
     assert merged.author == Author(
         "Creator",
@@ -82,10 +84,12 @@ async def test_parse_search_result_preserves_known_values(
     detail.contents = None
     detail.author = Author("Another creator", source_id="43")
     detail.tags = ("Detail tag",)
+    detail.approximate_counts = {"share_count": "5+"}
     merged = await service.parse_search_result(candidate)
     assert merged.contents == candidate.contents
     assert merged.author == detail.author
     assert merged.tags == ("Detail tag",)
+    assert merged.approximate_counts == {"share_count": "5+"}
 
 
 @pytest.mark.asyncio

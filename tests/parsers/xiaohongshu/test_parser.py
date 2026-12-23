@@ -227,7 +227,7 @@ async def test_note_keeps_comments_from_the_existing_page(
     )
     assert result.comment_count == (16 if discovery else 15)
     assert (result.like_count, result.favorite_count, result.share_count) == expected
-    assert result.extra.get("approximate_counts", {}) == approximate
+    assert result.approximate_counts == approximate
     source = downloader.download.return_value
     assert result.comments == [
         Comment(

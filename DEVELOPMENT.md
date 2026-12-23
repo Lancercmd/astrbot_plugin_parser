@@ -426,11 +426,11 @@ except ServiceUnavailableError:
 
 视频章节保留标题和起止秒数。字幕轨保留语言、格式、名称、来源和是否为自动字幕，使用 `SubtitleTrack.source` 按需加载。公开接口提供轨道 URL，`download_media=True` 时仍由调用方选择是否获取字幕。
 
-平台专有统计保存在 `Post.extra["platform_metrics"]`。评分记录已知的 `value`、`scale` 和 `vote_count`，Steam 评测统计附带请求范围。公开服务按约定字段序列化，平台专有统计供插件内部消费。
+`Post.extra` 保留解析器的备用信息，供插件内部消费。平台专有统计放在 `Post.extra["platform_metrics"]`。评分记录已知的 `value`、`scale` 和 `vote_count`，Steam 评测统计附带请求范围。
 
-公开响应中的 `approximate_counts` 按字段名保留近似计数的原始字符串。投票项使用 `kind="poll"` 返回选项、票数和状态，直播间项使用 `kind="live_room"` 返回状态、观看人数、分区、标签和预览图片。两者都提供 `text` 供纯文本消费端使用。
+`Post.approximate_counts` 按字段名保留近似计数的原始字符串，供信息卡、WebUI 和公开响应使用。投票项使用 `kind="poll"` 返回选项、票数和状态，直播间项使用 `kind="live_room"` 返回状态、观看人数、分区、标签和预览图片。两者都提供 `text` 供纯文本消费端使用。
 
-有图集时，`galleries` 中的 `start_index`（从 0 开始）和 `item_count` 指向 `contents` 中连续的图集条目。`background_audio` 为共享配乐的媒体对象，`background_start` 为配乐的起播秒数。已获取的评论在 `comments` 中，楼中楼通过 `replies` 返回，`comment_count` 优先保留平台给出的总数。平台未提供总数时，使用实际采集的一级评论和楼中楼合计，有效评论和总数都缺失时保留未知。评论的 `source_id` 是自身标识，`reply_id` 是被回复评论的标识，`reply_name` 是该评论作者的显示名。来源未提供的标识为空，可以只返回已知的显示名。
+有图集时，`galleries` 中的 `start_index`（从 0 开始）和 `item_count` 指向 `contents` 中连续的图集条目。`background_audio` 为共享配乐的媒体对象，`background_start` 为配乐的起播秒数。已获取的评论在 `comments` 中，楼中楼通过 `replies` 返回。评论区随实际展示的评论出现，标题中的数字取平台报告的 `comment_count`，缺失时省略数字。评论的 `source_id` 是自身标识，`reply_id` 是被回复评论的标识，`reply_name` 是该评论作者的显示名。来源未提供的标识为空，可以只返回已知的显示名。
 
 WebUI 详情通过 `cover` 返回帖子封面在媒体列表中的索引。封面与正文共用媒体条目时，页面沿用正文里的位置。
 

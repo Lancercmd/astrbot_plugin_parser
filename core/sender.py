@@ -802,9 +802,6 @@ class MessageSender:
         for index, section in enumerate(sections):
             first = index == 0
             last = index == len(sections) - 1
-            extra = post.extra if first else {}
-            if last and not first and "approximate_counts" in post.extra:
-                extra["approximate_counts"] = post.extra["approximate_counts"]
             preview_post = replace(
                 post,
                 contents=section,
@@ -814,10 +811,10 @@ class MessageSender:
                 summary=post.summary if first else "",
                 cover=post.cover if first else None,
                 view_count=post.view_count if last else None,
-                extra=extra,
                 like_count=post.like_count if last else None,
                 favorite_count=post.favorite_count if last else None,
                 share_count=post.share_count if last else None,
+                approximate_counts=post.approximate_counts if last else {},
                 comments=post.comments if last else [],
                 comment_count=post.comment_count if last else None,
             )
@@ -926,7 +923,6 @@ class MessageSender:
             or post.comments
             or post.summary
             or post.cover
-            or (post.comment_count is not None and post.comment_count > 0)
             or any(
                 count is not None
                 for count in (
@@ -936,8 +932,7 @@ class MessageSender:
                     post.share_count,
                 )
             )
-            or interaction_count_labels(post.extra.get("approximate_counts"))
-            or post.extra.get("info")
+            or interaction_count_labels(post.approximate_counts)
         )
         body = [item for item in card_contents if item is not standalone]
         simple = not body or (

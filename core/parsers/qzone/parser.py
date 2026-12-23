@@ -205,7 +205,7 @@ class QZoneParser(BaseParser):
                     }
                     comments[index] = replace(original, replies=tuple(replies.values()))
                 if (total := parse_comment_count(detail.get("cmtnum"))) is not None:
-                    comment_count = max(total, len(comments))
+                    comment_count = total
         if text:
             contents.insert(0, TextContent(text))
         return Post(

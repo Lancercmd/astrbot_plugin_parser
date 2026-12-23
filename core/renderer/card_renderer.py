@@ -240,11 +240,7 @@ class PostCardRenderer:
         content_ids: set[int] = set()
         blocks = list(
             self._post_blocks(
-                replace(
-                    post,
-                    comments=[],
-                    comment_count=None if post.comments else post.comment_count,
-                ),
+                replace(post, comments=[]),
                 assets,
                 resources,
                 images,
@@ -252,9 +248,7 @@ class PostCardRenderer:
                 markup,
             )
         )
-        comments = (
-            list(self._comment_blocks(post, assets, markup)) if post.comments else []
-        )
+        comments = list(self._comment_blocks(post, assets, markup))
 
         assert self._font is not None
         options = {
@@ -569,9 +563,7 @@ class PostCardRenderer:
                     ):
                         content_ids.add(id(item))
                         yield _ImageDescription(item.alt)
-        if info := post.extra.get("info"):
-            yield markup.metadata(info)
-        labels = interaction_count_labels(post.extra.get("approximate_counts"))
+        labels = interaction_count_labels(post.approximate_counts)
         counts = (
             ("like_count", post.like_count),
             ("favorite_count", post.favorite_count),
@@ -594,9 +586,7 @@ class PostCardRenderer:
     def _comment_blocks(
         self, post: Post, assets: dict[MediaSource, _Asset], markup: Any
     ) -> Iterator[Markup]:
-        if not post.comments and (
-            post.comment_count is None or post.comment_count <= 0
-        ):
+        if not post.comments:
             return
         total = str(post.comment_count) if post.comment_count is not None else ""
         yield markup.comment_heading(total)

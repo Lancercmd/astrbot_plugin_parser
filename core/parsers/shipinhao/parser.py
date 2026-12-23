@@ -255,6 +255,18 @@ class ShipinhaoParser(BaseParser):
 
         if is_picture_post and description:
             contents.insert(0, TextContent(description))
+        like_label = feed_info.get("likeCountFmt")
+        share_label = feed_info.get("forwardCountFmt")
+        like_count = parse_count(like_label)
+        share_count = parse_count(share_label)
+        approximate_counts = {
+            field: label
+            for field, label, count in (
+                ("like_count", like_label, like_count),
+                ("share_count", share_label, share_count),
+            )
+            if count is None and isinstance(label, str) and label.strip()
+        }
         return Post(
             platform=self.platform,
             title="" if is_picture_post else description,
@@ -263,8 +275,9 @@ class ShipinhaoParser(BaseParser):
             timestamp=self._safe_int(feed_info.get("createtime")),
             url=share_url,
             comment_count=parse_count(feed_info.get("commentCountFmt")),
-            like_count=parse_count(feed_info.get("likeCountFmt")),
-            share_count=parse_count(feed_info.get("forwardCountFmt")),
+            like_count=like_count,
+            share_count=share_count,
+            approximate_counts=approximate_counts,
             extra={"info": self._build_stats(feed_info)},
         )
 

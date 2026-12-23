@@ -220,11 +220,9 @@ async def test_parse_publishes_shared_media_for_the_job_owner(
                     platform,
                     cover=post_cover,
                     like_count=12000,
-                    extra={
-                        "approximate_counts": {
-                            "like_count": "1.2万",
-                            "share_count": "999+",
-                        }
+                    approximate_counts={
+                        "like_count": "1.2万",
+                        "share_count": "999+",
                     },
                     contents=[post_cover],
                 ),

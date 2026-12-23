@@ -277,6 +277,7 @@ class ParserService:
             share_count=post.share_count
             if post.share_count is not None
             else candidate.share_count,
+            approximate_counts=post.approximate_counts or candidate.approximate_counts,
             extra=candidate.extra | post.extra,
         )
 

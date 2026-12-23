@@ -499,6 +499,7 @@ async def test_single_photo_is_rendered_in_card_and_sent_as_original(
         contents=[gallery],
         comments=[Comment("Hidden", contents=(TextContent("Not displayed"),))],
         comment_count=15,
+        like_count=12,
     )
     documents = []
     render_png = card_renderer.blitz_py.render_png
@@ -514,7 +515,7 @@ async def test_single_photo_is_rendered_in_card_and_sent_as_original(
 
     [document] = documents
     assert 'class="media" src="media-0.png" width="108" height="144"' in document
-    assert '<h2 class="comment-title">评论区 15</h2>' in document
+    assert 'class="comment-title"' not in document
     assert "Not displayed" not in document
     [(card,), (original,)] = [call.args[0] for call in event.send.await_args_list]
     assert isinstance(card, Image) and card.file != source_path.as_uri()
@@ -837,7 +838,7 @@ async def test_failed_card_sends_only_available_content(
     result = Post(
         Platform("bilibili", "Bilibili"),
         title="Photo post",
-        extra={"info": "Card metadata"},
+        like_count=12,
     )
     if has_photo:
         photo_path = tmp_path / "photo.png"
@@ -856,7 +857,8 @@ async def test_failed_card_sends_only_available_content(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "metadata", ["none", "title", "interactions", "zero", "approximate"]
+    "metadata",
+    ["none", "extra", "comment-total", "title", "interactions", "zero", "approximate"],
 )
 async def test_sender_uses_card_for_metadata_and_plain_delivery_for_bare_text(
     make_parser_config, monkeypatch, tmp_path, metadata
@@ -877,11 +879,13 @@ async def test_sender_uses_card_for_metadata_and_plain_delivery_for_bare_text(
         Platform("test", "Test"),
         title="Post title" if metadata == "title" else "",
         view_count=0 if metadata == "zero" else None,
+        comment_count=42 if metadata == "comment-total" else None,
         like_count={"interactions": 12, "zero": 0}.get(metadata),
         favorite_count=0 if metadata == "zero" else None,
         share_count=0 if metadata == "zero" else None,
-        extra={"approximate_counts": {"share_count": "999+"}}
-        if metadata == "approximate"
+        approximate_counts={"share_count": "999+"} if metadata == "approximate" else {},
+        extra={"info": "Spare metadata", "approximate_counts": {"share_count": "999+"}}
+        if metadata == "extra"
         else {},
         contents=[TextContent("A short post")],
     )
@@ -890,7 +894,7 @@ async def test_sender_uses_card_for_metadata_and_plain_delivery_for_bare_text(
     assert await sender.send_post(event, result)
 
     chains = [call.args[0] for call in event.send.call_args_list]
-    if metadata != "none":
+    if metadata not in {"none", "extra", "comment-total"}:
         [[card]] = chains
         assert isinstance(card, Image)
         render.assert_awaited_once()

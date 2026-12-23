@@ -348,7 +348,6 @@ async def test_comments_use_onebot_session_and_keep_public_post(
     public_comments = ""
     if detail_result == "partial":
         parser.cfg.collection.max_comments = 3
-        payload["cmtnum"] = 3
         preview = {
             "data": {
                 "cell_comment": {
@@ -401,7 +400,7 @@ async def test_comments_use_onebot_session_and_keep_public_post(
     assert body_text(result) == "Public update"
     assert len(contents_of_type(result, ImageContent)) == 1
     if detail_result == "partial":
-        assert result.comment_count == 3
+        assert result.comment_count == 2
         assert [comment.author for comment in result.comments] == [
             "Dora",
             "Alice",

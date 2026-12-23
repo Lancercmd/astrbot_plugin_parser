@@ -53,7 +53,11 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
         view_count=45678,
         like_count=12000,
         favorite_count=36,
-        extra={"approximate_counts": {"like_count": "1.2万", "share_count": "999+"}},
+        approximate_counts={"like_count": "1.2万", "share_count": "999+"},
+        extra={
+            "info": "Spare metadata",
+            "approximate_counts": {"favorite_count": "77+"},
+        },
         contents=[
             PostReferenceContent(
                 Post(
@@ -62,7 +66,7 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
                     view_count=0,
                     like_count=19,
                     favorite_count=0,
-                    comment_count=0,
+                    comment_count=17,
                 ),
                 relation="repost",
             ),
@@ -126,6 +130,8 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
     assert '<div class="meta">2023-11-15 06:13:20</div>' in markup
     assert '<img class="logo"' in markup
     assert "Bilibili" not in markup
+    assert "Spare metadata" not in markup
+    assert "77+" not in markup
     assert markup.count('<div class="meta post-stats">') == 2
     assert markup.count('<div class="post-interactions">') == 2
     assert (
@@ -333,7 +339,6 @@ async def test_render_card_draws_local_media_and_referenced_post(
             ),
         ],
         timestamp=1700000000,
-        extra={"info": "Sample metadata"},
     )
     if layout in {"cover", "mixed"}:
         result.contents.append(
@@ -547,6 +552,7 @@ async def test_overheight_card_separates_comments_before_splitting_body(
     assert rendered is not None and len(rendered.paths) == 1 + comment_count
     assert rendered.comment_paths == rendered.paths[1:]
     assert "Body" in documents[0] and "Reader" not in documents[0]
+    assert '<h2 class="comment-title">评论区</h2>' in documents[1]
     assert all("<footer>" not in document for document in documents)
     for index, document in enumerate(documents[1:]):
         assert f"Reader {index}" in document and "Body" not in document

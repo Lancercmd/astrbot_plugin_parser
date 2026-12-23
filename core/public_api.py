@@ -391,6 +391,6 @@ def serialize_post(
         response["favorite_count"] = post.favorite_count
     if post.share_count is not None:
         response["share_count"] = post.share_count
-    if labels := interaction_count_labels(post.extra.get("approximate_counts")):
+    if labels := interaction_count_labels(post.approximate_counts):
         response["approximate_counts"] = labels
     return response

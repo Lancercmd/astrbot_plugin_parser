@@ -54,7 +54,7 @@ class _PostInteractions(TypedDict):
     like_count: int | None
     favorite_count: int | None
     share_count: int | None
-    extra: dict[str, Any]
+    approximate_counts: dict[str, str]
 
 
 def _post_interactions(interactions: dict[str, Any]) -> _PostInteractions:
@@ -97,9 +97,7 @@ def _post_interactions(interactions: dict[str, Any]) -> _PostInteractions:
         "like_count": read_count("likedCount", "like_count"),
         "favorite_count": read_count("collectedCount", "favorite_count"),
         "share_count": read_count("shareCount", "share_count"),
-        "extra": {"approximate_counts": approximate_counts}
-        if approximate_counts
-        else {},
+        "approximate_counts": approximate_counts,
     }
 
 

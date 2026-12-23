@@ -183,7 +183,7 @@ async def test_parse_preserves_live_room_fields_and_approximate_counts():
     service.parse_url.return_value = Post(
         Platform("sample", "Sample"),
         like_count=17000,
-        extra={"approximate_counts": {"like_count": "17K"}},
+        approximate_counts={"like_count": "17K"},
         contents=[
             LiveRoomContent(
                 status="live",

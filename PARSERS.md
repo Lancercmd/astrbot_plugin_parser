@@ -36,7 +36,7 @@ B 站、微博、X 和知乎的转发或引用展开一层。原帖的正文、�
 
 正文和视频简介使用 `tagList` 还原已知话题。有话题链接或可识别的话题 ID 时生成链接，只有名称时显示 `#话题名`。
 
-笔记的点赞、收藏和分享量支持带千位分隔符的整数以及 `K`、`M`、`B`、`万`、`亿` 缩写。缩写按平台显示值换算为整数，原始字符串按 `Post` 字段名存入 `Post.extra["approximate_counts"]`。 `999+` 等下限计数只保留原始字符串，供信息卡和 WebUI 按平台原样展示。
+笔记的点赞、收藏和分享量支持带千位分隔符的整数以及 `K`、`M`、`B`、`万`、`亿` 缩写。缩写按平台显示值换算为整数，原始字符串按 `Post` 字段名存入 `Post.approximate_counts`。`999+` 等下限计数只保留原始字符串，供信息卡和 WebUI 按平台原样展示。
 
 实现见 [xiaohongshu/](core/parsers/xiaohongshu/)。测试见 [解析](tests/parsers/xiaohongshu/test_parser.py)、[登录](tests/parsers/xiaohongshu/test_login.py)。
 
@@ -60,13 +60,15 @@ B 站、微博、X 和知乎的转发或引用展开一层。原帖的正文、�
 
 ## QQ空间
 
-公开说说正文、图片、视频和评论。图片与视频按来源顺序展示，外部链接随原正文保留。分享页、API 和媒体处理分模块实现。评论可使用 OneBot 自动获取的登录态补充。评论和楼中楼中的站内表情从腾讯 CDN 免登录加载，图片不可用时保留原标记。
+公开说说正文、图片、视频和评论。图片与视频按来源顺序展示，外部链接随原正文保留。分享页、API 和媒体处理分模块实现。评论可使用 OneBot 自动获取的登录态补充。评论总数优先使用详情响应给出的总数，其次使用分享页的总数。评论和楼中楼中的站内表情从腾讯 CDN 免登录加载，图片不可用时保留原标记。
 
 实现见 [qzone/](core/parsers/qzone/)。测试见 [解析](tests/parsers/qzone/test_parser.py)、[API](tests/parsers/qzone/test_api.py)。
 
 ## 视频号
 
 视频和图片帖。分享短链先获取预览参数再读作品数据。短链访问需要腾讯元宝登录态，扫码登录流程由该平台模块提供。
+
+点赞和转发量作为帖子互动统计展示。预览接口返回 `1.2万` 等缩写时，保留原文供统计区展示。
 
 实现见 [shipinhao/](core/parsers/shipinhao/)。测试见 [解析](tests/parsers/shipinhao/test_parser.py)、[登录](tests/parsers/shipinhao/test_login.py)。
 
