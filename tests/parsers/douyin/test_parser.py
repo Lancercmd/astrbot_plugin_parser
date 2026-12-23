@@ -493,6 +493,7 @@ async def test_video_uses_detail_address_with_ordered_mirrors(
         "aweme_id": work_id,
         "statistics": {"play_count": 0, "digg_count": 42},
         "video": {
+            "duration": 26261,
             "play_addr": {"url_list": [primary, mirror], "width": 1920, "height": 1080},
             "bit_rate": [
                 {
@@ -523,7 +524,8 @@ async def test_video_uses_detail_address_with_ordered_mirrors(
     assert result.title == "Sample video"
     assert result.view_count == 12000
     assert result.like_count == 42
-    assert len(contents_of_type(result, VideoContent)) == 1
+    (content,) = contents_of_type(result, VideoContent)
+    assert content.duration == 26.261
     (download,) = download_calls(downloader, ".mp4")
     urls = {
         "primary": primary,
@@ -562,7 +564,7 @@ async def test_video_uses_probe_result_or_play_address(
         "video": {
             "play_addr": {"url_list": [play_address]},
             "cover": {"url_list": [cover]},
-            "duration": 12,
+            "duration": 26261,
         },
     }
     state = {
@@ -593,7 +595,7 @@ async def test_video_uses_probe_result_or_play_address(
 
     probe.assert_awaited_once_with("sample", share_url)
     (content,) = contents_of_type(result, VideoContent)
-    assert content.duration == 12
+    assert content.duration == 26.261
     assert content.source.size_bytes is None
     assert download_calls(downloader, ".mp4")[-1].args == (
         probed_url if size else play_address,

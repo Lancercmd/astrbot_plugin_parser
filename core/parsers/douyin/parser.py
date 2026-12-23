@@ -582,7 +582,9 @@ class DouyinParser(BaseParser):
             return None
 
         cover_url = share.cover_url or (detail.cover_url if detail else None)
-        metadata = share.video or detail_video
+        duration_ms = share.video.duration if share.video else 0
+        if duration_ms <= 0 and detail_video:
+            duration_ms = detail_video.duration
         # The same primary URL can have different mirrors under different limits.
         file_name = (
             f"douyin-{resolution_limit}p-{generate_file_name(urls[0], '.mp4')}"
@@ -602,7 +604,7 @@ class DouyinParser(BaseParser):
             )
             if cover_url
             else None,
-            duration=metadata.duration if metadata else 0,
+            duration=max(0, duration_ms) / 1000,
         )
 
     @staticmethod

@@ -22,6 +22,8 @@ B 站、微博、X 和知乎的转发或引用展开一层。原帖的正文、�
 
 公开详情接口与分享页可能把未披露的播放量返回为 `0`。播放量优先使用已取得的正数，只有零值或缺失时视为未知。点赞、收藏和分享量保留接口原值。
 
+视频时长将来源的毫秒转换为秒。分享页缺少时长时，使用作品详情返回的时长。
+
 实现见 [douyin/](core/parsers/douyin/)。测试见 [解析](tests/parsers/douyin/test_parser.py)、[直播](tests/parsers/douyin/test_live.py)、[登录](tests/parsers/douyin/test_login.py)、[搜索](tests/parsers/douyin/test_search.py)。
 
 ## 快手
