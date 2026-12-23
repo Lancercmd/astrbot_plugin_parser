@@ -466,9 +466,9 @@ class MessageSender:
         ):
             match error:
                 case DurationLimitException():
-                    segments.append(Plain("此项媒体超过时长限制"))
+                    segments.append(Plain("此项媒体时长超限"))
                 case SizeLimitException():
-                    segments.append(Plain("此项媒体超过大小限制"))
+                    segments.append(Plain("此项媒体大小超限"))
                 case _ if path is not None:
                     segments.append(Plain("此项媒体处理失败"))
                 case _:

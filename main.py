@@ -45,6 +45,7 @@ SEARCH_COMMANDS = {
     "快手搜索": "kuaishou",
     "微博搜索": "weibo",
     "Pixiv搜索": "pixiv",
+    "老福特搜索": "lofter",
     "CPP搜索": "allcpp",
     "腾讯频道搜索": "qqchannel",
     "NGA搜索": "nga",
@@ -458,11 +459,11 @@ class ParserPlugin(Star):
         """Search supported platforms and return media candidates with parseable URLs.
 
         Args:
-            keyword(string): Search phrase for the media.
+            keyword(string): Search phrase for the media. For LOFTER, use a tag.
             platform(string): Optional platform ID or display name, matched
                 case-insensitively. Supported IDs are acfun, allcpp, bilibili,
                 csdn, douban, douyin, gitee, github, gitlab, hupu, kuaishou,
-                miyoushe, nga, pixiv, qqchannel, steam, taptap, and weibo.
+                lofter, miyoushe, nga, pixiv, qqchannel, steam, taptap, and weibo.
                 Only enabled platforms can be searched. When omitted, searches
                 enabled platforms in configured order and returns the first
                 non-empty batch.

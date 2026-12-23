@@ -161,6 +161,7 @@ class ParserConfig(ConfigNodeContainer):
     gitee: ParserItem
     gitlab: ParserItem
     linuxdo: ParserItem
+    lofter: ParserItem
     taptap: ParserItem
     coolapk: ParserItem
 

@@ -15,6 +15,7 @@ from .hupu import HupuParser
 from .instagram import InstagramParser
 from .kuaishou import KuaiShouParser
 from .linuxdo import LinuxDoParser
+from .lofter import LofterParser
 from .metube import MetubeParser
 from .miyoushe import MiyousheParser
 from .nga import NGAParser
@@ -75,5 +76,6 @@ __all__ = [
     "GiteeParser",
     "GitLabParser",
     "LinuxDoParser",
+    "LofterParser",
     "TapTapParser",
 ]

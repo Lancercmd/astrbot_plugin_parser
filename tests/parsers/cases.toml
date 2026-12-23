@@ -381,6 +381,12 @@ media = "img"
 desc = "酷安公开镜像动态链接。"
 url = "https://www.coolapk1s.com/feed/71586575"
 
+[coolapk.mobile_watermark]
+desc = "酷安移动端分享的图文动态，用于复现配图水印。"
+url = "https://www.coolapk.com/feed/75729830"
+live = true
+media = "img"
+
 [miyoushe.image_post]
 desc = "米游社公开图文帖"
 url = "https://www.miyoushe.com/ys/article/58855369"
@@ -471,6 +477,18 @@ live = true
 [gitlab.work_item]
 desc = "GitLab 公开 Issue 的新版 Work Item 链接。"
 url = "https://gitlab.com/gitlab-org/gitlab/-/work_items/1"
+
+[lofter.photo]
+desc = "公开图片帖，含图集和文字配文。"
+url = "https://luchenchena.lofter.com/post/1faf7c47_34cbb4c8e"
+live = true
+media = "img"
+
+[lofter.video]
+desc = "公开视频帖，含 MP4 播放地址和封面。"
+url = "https://xinjinjumin7556782.lofter.com/post/ab6e054f_34d1bf8aa"
+live = true
+media = "video"
 
 [tiktok.video]
 desc = "短视频（H.264）"

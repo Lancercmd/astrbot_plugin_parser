@@ -182,9 +182,15 @@ async def test_numbered_selection_expires_without_recalling_menu(chat_search):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alias", ["B站搜索", "b站搜索"])
-async def test_search_alias_replaces_the_numbered_selection(chat_search, alias):
+@pytest.mark.parametrize(
+    ("alias", "platform_name"),
+    [("B站搜索", "bilibili"), ("b站搜索", "bilibili"), ("老福特搜索", "lofter")],
+)
+async def test_search_alias_replaces_the_numbered_selection(
+    chat_search, alias, platform_name
+):
     plugin, candidate, recall = chat_search
+    candidate.platform = Platform(platform_name, alias.removesuffix("搜索"))
     plugin.service.search_with_fallback.side_effect = [[candidate], []]
     handler_name = get_handler_full_name(plugin.search_items)
     (command_filter,) = star_handlers_registry.get_handler_by_full_name(
@@ -208,7 +214,7 @@ async def test_search_alias_replaces_the_numbered_selection(chat_search, alias):
 
     assert session_id not in USER_SESSIONS
     plugin.service.search_with_fallback.assert_awaited_with(
-        "多词 关键词", platform_name="bilibili", count=10
+        "多词 关键词", platform_name=platform_name, count=10
     )
     recall.assert_awaited_once_with(original, "menu")
 

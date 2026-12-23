@@ -74,7 +74,7 @@
       "contentUnavailable": "原内容已失效或无法访问",
       "parseFailed": "解析失败，请检查链接或稍后重试",
       "timeout": "解析或媒体下载超时",
-      "limit": "媒体超过大小或时长限制",
+      "limit": "此项媒体大小或时长超限",
       "checkLogin": "检测凭据",
       "credentialUnavailable": "暂时无法验证凭据",
       "credentialStates": {

@@ -18,10 +18,16 @@
         </div>
     </article>
     {%- else %}
+    {%- set cover_text = previews.get(card.number) %}
+    {%- set has_stats = card.plays or card.likes or card.duration %}
     <article class="card">
-        <div class="cover{% if not card.cover %} empty{% endif %}">
+        <div class="cover{% if not card.cover %} empty{% endif %}{% if cover_text %} text-cover{% endif %}">
             {%- if card.cover %}
             <img src="{{ card.cover }}">
+            {%- elif cover_text %}
+            <div class="cover-preview{% if has_stats %} with-stats{% endif %}" id="cover-preview-{{ card.number }}">
+                <div id="cover-preview-text-{{ card.number }}"{% if card.preview_is_title %} class="cover-preview-title"{% endif %}>{{ cover_text }}</div>
+            </div>
             {%- else %}
             <svg class="cover-placeholder" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="3" width="18" height="18" rx="2"/>
@@ -29,7 +35,7 @@
                 <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>
             </svg>
             {%- endif %}
-            {%- if card.plays or card.likes or card.duration %}
+            {%- if has_stats %}
             <div class="video-meta">
                 {%- if card.plays or card.likes %}
                 <div class="video-counts">
@@ -57,9 +63,11 @@
             {%- endif %}
         </div>
         <div class="copy">
+            {%- if card.title and (not cover_text or not card.preview_is_title) %}
             <div class="title">{{ card.title }}</div>
+            {%- endif %}
             <div class="details">
-                <span class="subtitle">{% if card.avatar %}<img class="search-avatar" src="{{ card.avatar }}" alt="">{% endif %}{{ [card.author, card.subtitle] | select | join(" · ") }}</span>
+                <span class="subtitle">{% if card.avatar %}<img class="search-avatar" src="{{ card.avatar }}" alt="">{% endif %}{{ [card.author, card.subtitle if not cover_text else ''] | select | join(" · ") }}</span>
                 <span class="index">{{ card.number }}</span>
             </div>
         </div>

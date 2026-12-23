@@ -373,7 +373,7 @@ async with self.session.get(url, headers=headers) as response:
 
 默认主题位于 `resources/themes/default/`。`card.html` 和 `card.css` 控制信息卡，`search.html` 和 `search.css` 控制搜索候选。模板使用 Jinja 的 HTML 自动转义，渲染器按 `send.card_page_height` 测量整卡，优先拆出评论区，再分别按内容块分页。调整信息卡模板时，保留 `page` 宏生成的 `page` 和 `block-N` 元素 ID。编辑后重启 AstrBot 加载模板。 [信息卡模板](resources/themes/default/card.html) · [搜索模板](resources/themes/default/search.html)
 
-默认主题对含封面的聊天结果使用三列，WebUI 按可用宽度最多展示四列。两端都在封面左下角显示播放量和点赞量，右下角显示时长。整批结果均未提供封面时，聊天和 WebUI 都用单列文字列表，摘要单独显示。聊天搜索渲染器读取 `search-grid` 元素的实际尺寸决定图片大小。序号选择由 `SearchSelectionManager` 等待 120 秒，超时后结束等待并保留候选消息。 [聊天搜索样式](resources/themes/default/search.css) · [WebUI 样式](views/parser/style.css) · [选择管理器](core/utils/selection.py)
+默认主题对含封面的聊天结果使用三列，WebUI 按可用宽度最多展示四列。混排时，无封面的候选用摘要填充封面区域，只有标题时将标题移到封面区域。两端都在封面左下角显示大于 0 的播放量和点赞量，右下角显示时长。整批结果均未提供封面时，聊天和 WebUI 都用单列文字列表，摘要单独显示。聊天搜索渲染器读取 `search-grid` 元素的实际尺寸决定图片大小。序号选择由 `SearchSelectionManager` 等待 120 秒，超时后结束等待并保留候选消息。 [聊天搜索样式](resources/themes/default/search.css) · [WebUI 样式](views/parser/style.css) · [选择管理器](core/utils/selection.py)
 
 ## 可选登录
 

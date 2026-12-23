@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+from bisect import bisect_left
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -67,10 +68,10 @@ class SearchCandidateRenderer:
                     candidate.summary,
                     format_duration(candidate.duration),
                     f"{candidate.view_count:,} 次播放"
-                    if candidate.view_count is not None
+                    if (candidate.view_count or 0) > 0
                     else "",
                     f"{candidate.like_count:,} 个赞"
-                    if candidate.like_count is not None
+                    if (candidate.like_count or 0) > 0
                     else "",
                 )
                 if part
@@ -89,8 +90,14 @@ class SearchCandidateRenderer:
             self._font = self.cfg.font_path.read_bytes()
         resources: dict[str, bytes] = {}
         cards = []
+        previews: dict[int, str] = {}
         for number, candidate in candidates.items():
             author = candidate.author
+            title = candidate.title.strip()
+            summary = candidate.summary.strip()
+            cover_summary = summary if summary != title else ""
+            if candidate.cover is None and (preview := cover_summary or title):
+                previews[number] = preview
             images = {}
             for kind, source, size in (
                 (
@@ -114,7 +121,7 @@ class SearchCandidateRenderer:
                 ("plays", candidate.view_count),
                 ("likes", candidate.like_count),
             ):
-                if count is None:
+                if count is None or count <= 0:
                     stats[field] = ""
                 elif count >= 10000:
                     stats[field] = f"{count / 10000:.1f}万"
@@ -128,17 +135,16 @@ class SearchCandidateRenderer:
                     "title": candidate.title,
                     "subtitle": candidate.summary,
                     "author": author.name if author else "",
+                    "preview_is_title": not cover_summary,
                     **images,
                     **stats,
                     "duration": format_duration(candidate.duration),
                 }
             )
-        document = template.render(
-            cards=cards,
-            text_only=not any(
-                candidate.cover is not None for candidate in candidates.values()
-            ),
+        text_only = not any(
+            candidate.cover is not None for candidate in candidates.values()
         )
+        document = template.render(cards=cards, text_only=text_only, previews=previews)
         options = {
             "fonts": [self._font],
             "default_font_family": "HYSongYunLangHeiW",
@@ -148,6 +154,10 @@ class SearchCandidateRenderer:
         # The results size to their contents, independently of the measuring viewport.
         layout = blitz_py.Template(document, width=1, height=1, **options)
         _, _, grid_width, grid_height = layout.get_box("search-grid")
+        if previews and not text_only and self._fit_cover_previews(layout, previews):
+            document = template.render(
+                cards=cards, text_only=text_only, previews=previews
+            )
         del layout
         width = math.ceil(grid_width)
         height = math.ceil(grid_height)
@@ -161,3 +171,26 @@ class SearchCandidateRenderer:
             quality=78,
             **options,
         )
+
+    @staticmethod
+    def _fit_cover_previews(
+        layout: blitz_py.Template, previews: dict[int, str]
+    ) -> bool:
+        # Blitz lays out the full text so the clipped region must be measured separately.
+        boxes = layout.boxes()
+        shortened = False
+        for number, text in previews.items():
+            text_id = f"cover-preview-text-{number}"
+            frame = boxes.get(f"cover-preview-{number}")
+            text_box = boxes.get(text_id)
+            if frame is None or text_box is None or text_box[3] <= frame[3]:
+                continue
+
+            def overflows(length: int) -> bool:
+                layout.set_text(text_id, text[:length].rstrip() + "…")
+                return layout.get_box(text_id)[3] > frame[3]
+
+            limit = max(0, bisect_left(range(len(text)), True, key=overflows) - 1)
+            previews[number] = text[:limit].rstrip() + "…"
+            shortened = True
+        return shortened

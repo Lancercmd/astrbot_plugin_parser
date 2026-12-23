@@ -2,7 +2,7 @@
 
 各节记录平台支持的内容、解析流程中的特殊行为和维护入口。功能矩阵见 [README.md](README.md)。链接样例统一维护在 [cases.toml](tests/parsers/cases.toml)，由 [test_cases.py](tests/parsers/test_cases.py) 覆盖。
 
-抖音、快手、小红书、TikTok、Instagram、B 站、微博、QQ 空间、X、视频号、AcFun、豆瓣、CPP、Pixiv、TapTap 和米游社支持识别各自来源中的相册、轮播或独立附件批次。图集条目保留来源顺序，正文中的内嵌插图保留原位置。
+抖音、快手、小红书、TikTok、Instagram、B 站、微博、QQ 空间、X、视频号、AcFun、豆瓣、CPP、Pixiv、老福特、TapTap 和米游社支持识别各自来源中的相册、轮播或独立附件批次。图集条目保留来源顺序，正文中的内嵌插图保留原位置。
 
 B 站、微博、X 和知乎的转发或引用展开一层。原帖的正文、媒体和嵌入作品按顺序保留。
 
@@ -53,6 +53,14 @@ B 站、微博、X 和知乎的转发或引用展开一层。原帖的正文、�
 微博、转发、长文、文章、视频和实况照片。游客会话可搜索首页，后续搜索页需要登录。微博状态和文章正文保留 HTTP(S) 链接，状态正文省略链接内的装饰图标。文章的 HTML 正文转成 Markdown，图片保留原位置和替代文本。评论和回复保留官方表情在原 HTML 中的位置，文章评论的纯文本表情标记通过公开表情目录解析。图片不可用时显示替代文字。评论会显示接口提供的属地和博主点赞，头像优先使用高清图。
 
 实现见 [weibo/](core/parsers/weibo/)。测试见 [解析](tests/parsers/weibo/test_parser.py)、[登录](tests/parsers/weibo/test_login.py)、[搜索](tests/parsers/weibo/test_search.py)。
+
+## 老福特
+
+支持公开文字帖、图片帖、MP4 视频帖和 `s.lofter.com/-s/` 分享短链。正文转为 Markdown，保留原文链接和内嵌图片的位置，独立附件按接口顺序追加。视频保留平台提供的封面和时长。评论读取首批热门和普通评论，并保留响应自带的楼中楼和表情。
+
+支持免登录按标签搜索公开帖子，例如 `老福特搜索 插画`。候选按平台顺序返回，封面按需加载，选中后读取原帖正文和媒体。
+
+实现见 [lofter.py](core/parsers/lofter.py)。测试见 [解析](tests/parsers/test_lofter.py)。
 
 ## 知乎
 

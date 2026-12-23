@@ -4,6 +4,7 @@ from io import BytesIO
 
 import blitz_py
 import pytest
+from bs4 import BeautifulSoup
 from PIL import Image
 
 from data.plugins.astrbot_plugin_parser.core.models import (
@@ -17,7 +18,7 @@ from data.plugins.astrbot_plugin_parser.core.renderer import SearchCandidateRend
 
 
 @pytest.mark.asyncio
-async def test_render_keeps_numbered_grid_when_thumbnail_is_unavailable(
+async def test_render_fills_uncovered_candidates_in_numbered_grid(
     make_parser_config,
     plugin_dir,
     monkeypatch,
@@ -50,6 +51,9 @@ async def test_render_keeps_numbered_grid_when_thumbnail_is_unavailable(
     results[0].cover = ImageContent(
         MediaSource.from_path(config.temp_dir / "cover.jpg")
     )
+    results[1].summary = "Excerpt <3"
+    results[2].summary = results[2].title
+    results[3].title = "A long title without an excerpt. " * 30
 
     image_bytes = await renderer.render(dict(enumerate(results, 1)), thumbnails={})
 
@@ -57,10 +61,26 @@ async def test_render_keeps_numbered_grid_when_thumbnail_is_unavailable(
     assert document.count("3:21") == len(results)
     assert document.count("1.2万") == len(results)
     assert document.count("2.3k") == len(results)
-    assert document.count("<svg ") == 3 * len(results)
-    assert document.count('class="cover-placeholder"') == len(results)
-    for card in document.split("<article")[1:]:
+    assert document.count("<svg ") == 2 * len(results) + 1
+    cards = document.split("<article")[1:]
+    for card in cards:
         assert card.index('title="播放量"') < card.index('title="点赞量"')
+    missing_image, with_summary, matching_summary, title_only = cards
+    assert 'class="cover-placeholder"' in missing_image
+    assert '<div class="title">Video 1</div>' in with_summary
+    assert '<div id="cover-preview-text-2">Excerpt &lt;3</div>' in with_summary
+    assert with_summary.count("Excerpt &lt;3") == 1
+    assert matching_summary.count("Video 2") == 1
+    assert 'class="title"' not in matching_summary
+    assert 'class="title"' not in title_only
+    preview = BeautifulSoup(title_only, "html.parser").select_one(
+        ".cover-preview-title"
+    )
+    assert preview is not None
+    text = preview.get_text()
+    assert text.endswith("…")
+    assert text.startswith("A long title without an excerpt.")
+    assert len(text) < len(results[3].title.strip())
     assert document.count('<span class="subtitle">Creator</span>') == len(results)
     assert all(
         f'<span class="index">{index}</span>' in document for index in range(1, 5)
@@ -97,12 +117,22 @@ async def test_search_card_preserves_literal_title_and_shows_author_before_summa
         cover=ImageContent(MediaSource.from_path(config.temp_dir / "cover.jpg")),
     )
     zero = Post(
-        result.platform, title="Zero plays", contents=None, duration=0, view_count=0
+        result.platform,
+        title="Zero counts",
+        contents=None,
+        duration=0,
+        view_count=0,
+        like_count=0,
     )
-    likes_only = Post(result.platform, title="Likes only", contents=None, like_count=12)
+    likes_only = Post(
+        result.platform, title="Likes only", contents=None, view_count=0, like_count=12
+    )
+    plays_only = Post(
+        result.platform, title="Plays only", contents=None, view_count=34, like_count=0
+    )
     no_stats = Post(result.platform, title="No stats", contents=None)
     await renderer.render(
-        {1: result, 2: zero, 3: likes_only, 4: no_stats}, thumbnails={}
+        {1: result, 2: zero, 3: likes_only, 4: plays_only, 5: no_stats}, thumbnails={}
     )
 
     (document,) = documents
@@ -112,15 +142,21 @@ async def test_search_card_preserves_literal_title_and_shows_author_before_summa
     )
     assert "Map&lt;T&gt; &amp; Python" in document
     assert "3:21" in document
-    duration_card, plays_card, likes_card, empty_card = document.split("<article")[1:]
+    duration_card, zero_card, likes_card, plays_card, empty_card = document.split(
+        "<article"
+    )[1:]
     assert 'class="video-count"' not in duration_card
-    assert 'title="播放量"' in plays_card and "<span>0</span>" in plays_card
-    assert 'title="点赞量"' not in plays_card
+    assert 'class="video-meta"' not in zero_card
     assert 'title="点赞量"' in likes_card and "<span>12</span>" in likes_card
     assert 'title="播放量"' not in likes_card
+    assert 'title="播放量"' in plays_card and "<span>34</span>" in plays_card
+    assert 'title="点赞量"' not in plays_card
     assert 'class="video-meta"' not in empty_card
     assert "0:00" not in document
     assert '<span class="index">1</span>' in document
+    assert renderer.render_text({2: zero, 3: likes_only, 4: plays_only}) == (
+        "搜索结果\n2. Zero counts\n3. Likes only\n   12 个赞\n4. Plays only\n   34 次播放"
+    )
 
 
 @pytest.mark.asyncio

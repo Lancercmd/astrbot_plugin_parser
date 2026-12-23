@@ -220,6 +220,28 @@ button:disabled { opacity: .55; cursor: default; }
 }
 .search-cover-placeholder svg { width: 28px; height: 28px; }
 .search-result-cover:has(.search-thumbnail) .search-cover-placeholder { display: none; }
+.search-result-cover.text-cover {
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+}
+.search-cover-preview {
+  position: absolute;
+  inset: 12px;
+  overflow: hidden;
+}
+.search-cover-preview-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--preview-lines, 4);
+  line-clamp: var(--preview-lines, 4);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.search-result-cover:has(.search-cover-stats) .search-cover-preview {
+  inset-block-end: 26px;
+}
+.search-cover-preview-title { font-weight: 600; }
 .search-thumbnail {
   position: absolute;
   inset: 0;

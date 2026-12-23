@@ -43,6 +43,14 @@ const searchImageObserver = new IntersectionObserver((entries, observer) => {
       .catch(() => target.remove());
   }
 });
+const searchCoverPreviewObserver = new ResizeObserver((entries) => {
+  for (const { target, contentRect } of entries) {
+    const text = target.firstElementChild;
+    const lineHeight = Number.parseFloat(getComputedStyle(text).lineHeight);
+    const lines = Math.max(1, Math.floor(contentRect.height / lineHeight));
+    text.style.setProperty("--preview-lines", String(lines));
+  }
+});
 
 function updateStatus(key, error = false) {
   statusKey = key;
@@ -575,6 +583,7 @@ async function searchInput() {
   searchKeyword = "";
   showingSearchCandidates = true;
   searchImageObserver.disconnect();
+  searchCoverPreviewObserver.disconnect();
   platformSearchResults.classList.remove("text-results");
   platformSearchResults.hidden = false;
   resultContent.replaceChildren();
@@ -598,13 +607,17 @@ async function searchInput() {
     for (const [index, item] of items.entries()) {
       const button = makeElement("button", "search-result");
       button.type = "button";
+      const title = item.title?.trim();
+      const summary = item.summary?.trim();
+      const coverSummary = summary !== title ? summary : "";
+      const coverText = !textOnly && !item.cover ? coverSummary || title : "";
       if (textOnly) {
         button.append(makeElement("span", "search-result-number", String(index + 1)));
       }
       const counts = [
         [item.view_count, "searchPlays", "video-play"],
         [item.like_count, "postLikes", "heart"],
-      ].filter(([value]) => Number.isInteger(value));
+      ].filter(([value]) => Number.isInteger(value) && value > 0);
       let duration = "";
       if (item.duration > 0) {
         const minutes = Math.floor(item.duration / 60);
@@ -616,9 +629,19 @@ async function searchInput() {
       }
       if (!textOnly) {
         const cover = makeElement("span", "search-result-cover");
-        const placeholder = makeElement("span", "search-cover-placeholder");
-        setIcon(placeholder, "image");
-        cover.append(placeholder);
+        if (coverText) {
+          cover.classList.add("text-cover");
+          const preview = makeElement("span", "search-cover-preview");
+          const text = makeElement("span", "search-cover-preview-text", coverText);
+          if (!coverSummary) text.classList.add("search-cover-preview-title");
+          preview.append(text);
+          cover.append(preview);
+          searchCoverPreviewObserver.observe(preview);
+        } else {
+          const placeholder = makeElement("span", "search-cover-placeholder");
+          setIcon(placeholder, "image");
+          cover.append(placeholder);
+        }
         if (item.cover) {
           const image = makeElement("img", "search-thumbnail");
           image.alt = "";
@@ -648,7 +671,9 @@ async function searchInput() {
         button.append(cover);
       }
       const details = makeElement("span", "search-result-details");
-      details.append(makeElement("span", "search-result-title", item.title));
+      if (!coverText || (coverSummary && title)) {
+        details.append(makeElement("span", "search-result-title", item.title));
+      }
       if (textOnly && item.summary) {
         details.append(makeElement("span", "search-result-summary", item.summary));
       }
@@ -656,7 +681,7 @@ async function searchInput() {
         item.author?.name,
         ...(textOnly
           ? [duration, ...counts.map(([value, label]) => `${value.toLocaleString(locale)} ${t(label)}`)]
-          : [item.summary]),
+          : [coverText ? "" : item.summary]),
       ].filter(Boolean).join(" · ");
       if (subtitle) {
         const byline = makeElement("span", "search-result-byline");
@@ -688,6 +713,7 @@ async function searchInput() {
     }
   } catch (error) {
     if (selectedPlatform !== platform) return;
+    searchCoverPreviewObserver.disconnect();
     platformSearchResults.replaceChildren(
       makeElement("p", "status", t(error?.message === "unsupported" ? "unsupported" : "searchFailed")),
     );
@@ -743,6 +769,7 @@ const samples = setupSamples((text, platform) => {
   searchKeyword = "";
   showingSearchCandidates = false;
   searchImageObserver.disconnect();
+  searchCoverPreviewObserver.disconnect();
   platformSearchResults.hidden = true;
   updateInputActions();
 });
