@@ -43,7 +43,7 @@ from ..utils.chat import (
     reference_heading,
     reply_display_name,
 )
-from ..utils.counts import interaction_count_labels
+from ..utils.counts import format_compact_count, interaction_count_labels
 from ..utils.gallery import iter_content_items
 from ..utils.markdown import render_markdown
 from ..utils.time import format_duration, format_friendly_time
@@ -574,9 +574,18 @@ class PostCardRenderer:
             or labels
             or any(count is not None for _, count in counts)
         ):
-            views = f"{post.view_count:,}" if post.view_count else None
+            views = (
+                format_compact_count(post.view_count) or f"{post.view_count:,}"
+                if post.view_count
+                else None
+            )
             interactions = [
-                (field, None if count == 0 else labels.get(field, count))
+                (
+                    field,
+                    None
+                    if count == 0
+                    else format_compact_count(count) or labels.get(field, count),
+                )
                 for field, count in counts
             ]
             view_label = "播放量" if standalone_video else "浏览量"

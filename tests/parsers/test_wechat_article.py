@@ -11,6 +11,7 @@ from data.plugins.astrbot_plugin_parser.core.exception import (
     VerificationRequiredError,
 )
 from data.plugins.astrbot_plugin_parser.core.models import (
+    GalleryContent,
     ImageContent,
     MarkdownContent,
     MediaSource,
@@ -246,7 +247,7 @@ async def test_wechat_picture_post_reads_caption_and_gallery_in_order(
             <script>
             window.cgiDataNew = {
                 nick_name: 'Publisher',
-                content_noencode: 'First line\nIt\'s sunny &amp; warm. };',
+                content_noencode: '\x3ca class=\x22wx_topic_link\x22 data-topic=\x221\x22\x3e#Topic\x3c/a\x3e<br>First line\nIt\'s sunny &amp; warm. };',
                 create_timestamp: '1700000000' * 1,
                 picture_page_info_list: [
                     {
@@ -270,15 +271,14 @@ async def test_wechat_picture_post_reads_caption_and_gallery_in_order(
     assert result.title == "Gallery"
     assert result.author and result.author.name == "Publisher"
     assert result.timestamp == 1700000000
-    assert body_text(result) == "First line\nIt's sunny & warm. };"
+    assert body_text(result) == "#Topic\nFirst line\nIt's sunny & warm. };"
     assert [image.source.url for image in contents_of_type(result, ImageContent)] == [
         "https://mmbiz.qpic.cn/first?x=1&y=2",
         "https://mmbiz.qpic.cn/second",
     ]
     assert [type(item) for item in result.contents] == [
-        ImageContent,
-        ImageContent,
         TextContent,
+        GalleryContent,
     ]
 
 

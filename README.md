@@ -122,6 +122,8 @@ _✨ 万能解析 ✨_
 
 有封面的搜索批次使用网格，桌面宽屏一行最多四张卡片。混排时，无封面的候选按封面可用高度显示摘要或标题，超出时加省略号。封面左下角只显示大于 0 的播放量和点赞量，右下角显示时长。整批都没有封面时显示单列文字列表。
 
+聊天信息卡和 WebUI 的观看、点赞、收藏与转发量达到 10,000 时以 `w` 为单位显示，保留一位小数，例如 `1.2w`。搜索结果的播放量和点赞量也采用这一格式。
+
 <p align="center">
   <img width="43%" alt="WebUI 展示图 1" src="https://github.com/user-attachments/assets/d8a4869d-7f4e-4218-8450-a0ca3202fffb" />
   <img width="54%" alt="WebUI 展示图 2" src="https://github.com/user-attachments/assets/6d4cfd36-9eb5-4070-aa4c-f9c73dceb013" />

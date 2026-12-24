@@ -8,17 +8,17 @@ from data.plugins.astrbot_plugin_parser.core.exception import ParseException
 from data.plugins.astrbot_plugin_parser.core.models import (
     GalleryContent,
     ImageContent,
-    LinkContent,
     LivePhotoContent,
+    MarkdownContent,
     PollContent,
     PollOption,
     PostReferenceContent,
-    TextContent,
     VideoContent,
 )
 from data.plugins.astrbot_plugin_parser.core.parsers.x import XParser
 from data.plugins.astrbot_plugin_parser.core.public_api import MediaParserImpl
 from data.plugins.astrbot_plugin_parser.core.service import ParserService
+from data.plugins.astrbot_plugin_parser.core.utils.markdown import render_markdown
 from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
     CASES,
     Case,
@@ -30,43 +30,54 @@ from data.plugins.astrbot_plugin_parser.tests.parsers.cases import (
 
 
 @pytest.mark.asyncio
-async def test_status_preserves_link_and_poll_in_the_shared_service(
+async def test_status_preserves_inline_link_and_poll_in_the_shared_service(
     make_parser, http, response, monkeypatch
 ):
     parser = make_parser(XParser)
     url = CASES["x"]["text"].url
-    link = "https://example.com/details"
-    http.get.side_effect = [
-        response(
-            {
-                "code": 200,
-                "status": {
-                    "type": "status",
-                    "id": url.rsplit("/", 1)[-1],
-                    "text": "Choose a date",
-                    "raw_text": {
-                        "facets": [
-                            {"type": "url", "replacement": link, "display": "Details"},
-                            {"type": "url", "replacement": link},
-                            {"type": "url", "replacement": "javascript:void(0)"},
-                        ]
-                    },
-                    "poll": {
-                        "choices": [
-                            {"label": "Friday", "count": 9},
-                            {"label": "Saturday", "count": 3},
-                        ],
-                        "total_votes": 12,
-                        "ends_at": "2025-10-01T10:30:00Z",
-                    },
+    link = "https://example.com/details(latest)?a=1&b=2"
+    text = (
+        f"📅 **Choose a date**  \n({link}), then vote.\n\n"
+        f"- [Read the details]({link})\n- Run `open {link} now`.\n\n"
+        f"~~~text\n{link}\n~~~"
+    )
+    status = {
+        "type": "status",
+        "id": url.rsplit("/", 1)[-1],
+        "text": text,
+        "raw_text": {
+            "text": "📅 Choose a date\n(https://t.co/1234567890), then vote.",
+            "facets": [
+                {
+                    "type": "url",
+                    "original": "https://t.co/1234567890",
+                    "replacement": link,
+                    "display": "Details [latest]",
                 },
-            }
-        )
-    ]
+                {"type": "url", "replacement": link},
+            ],
+        },
+        "poll": {
+            "choices": [
+                {"label": "Friday", "count": 9},
+                {"label": "Saturday", "count": 3},
+            ],
+            "total_votes": 12,
+            "ends_at": "2025-10-01T10:30:00Z",
+        },
+    }
+    http.get.side_effect = [response({"code": 200, "status": status})]
     result = await parser.parse(*parser.search_url(url))
-    post_body, link_content, poll = result.contents
-    assert isinstance(post_body, TextContent)
-    assert link_content == LinkContent(link, title="Details")
+    post_body, poll = result.contents
+    assert isinstance(post_body, MarkdownContent)
+    target = "https://example.com/details(latest)?a=1&amp;b=2"
+    assert render_markdown(post_body.text) == [
+        f'<p>📅 <strong>Choose a date</strong><br />\n(<a href="{target}">'
+        "Details [latest]</a>), then vote.</p>\n",
+        f'<ul>\n<li><a href="{target}">Read the details</a></li>\n'
+        f"<li>Run <code>open {target} now</code>.</li>\n</ul>\n",
+        f'<pre><code class="language-text">{target}\n</code></pre>\n',
+    ]
     assert isinstance(poll, PollContent) and poll.closed
     assert poll.options == (
         PollOption("Friday", votes=9),
@@ -81,16 +92,14 @@ async def test_status_preserves_link_and_poll_in_the_shared_service(
         {
             "code": 200,
             "status": {
-                "type": "status",
-                "id": url.rsplit("/", 1)[-1],
-                "text": "Choose a date",
+                **status,
                 "poll": {"choices": [{"label": "Friday"}, {"label": "Saturday"}]},
             },
         }
     )
     output = await MediaParserImpl(service).parse(url, platform=parser.platform.name)
     assert output["contents"] == [
-        {"kind": "text", "text": "Choose a date"},
+        {"kind": "markdown", "text": post_body.text},
         {
             "kind": "poll",
             "text": "投票\nFriday\nSaturday",
@@ -104,6 +113,49 @@ async def test_status_preserves_link_and_poll_in_the_shared_service(
             "close_at": None,
         },
     ]
+
+
+@pytest.mark.asyncio
+async def test_status_with_photo_omits_urls_absent_from_visible_text(
+    make_parser, http, response
+):
+    parser = make_parser(XParser)
+    url = CASES["x"]["text"].url
+    http.get.side_effect = None
+    http.get.return_value = response(
+        {
+            "code": 200,
+            "status": {
+                "type": "status",
+                "id": url.rsplit("/", 1)[-1],
+                "text": "Original photo",
+                "raw_text": {
+                    "text": "Original photo https://t.co/1234567890",
+                    "facets": [
+                        {
+                            "type": "url",
+                            "original": "https://t.co/1234567890",
+                            "replacement": "http://DONALDJTRUMP.COM",
+                        },
+                    ],
+                },
+                "media": {
+                    "all": [
+                        {
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/photo.jpg",
+                        }
+                    ],
+                },
+            },
+        }
+    )
+
+    result = await parser.parse(*parser.search_url(url))
+
+    text, photo = result.contents
+    assert isinstance(text, MarkdownContent) and text.text == "Original photo"
+    assert isinstance(photo, ImageContent)
 
 
 @pytest.mark.asyncio
@@ -242,7 +294,8 @@ async def test_status_handles_text_and_quoted_media(
         assert original.author and original.author.name == "original"
         quote_text, album = original.contents
         assert (
-            isinstance(quote_text, TextContent) and quote_text.text == "Original text"
+            isinstance(quote_text, MarkdownContent)
+            and quote_text.text == "Original text"
         )
         assert isinstance(album, GalleryContent)
         assert [

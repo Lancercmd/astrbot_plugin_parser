@@ -823,6 +823,7 @@ class WebController:
                     for comment in post.comments
                 ],
                 "comment_count": post.comment_count,
+                # The WebUI formats these metrics from their numeric values.
                 "view_count": post.view_count,
                 "like_count": post.like_count,
                 "favorite_count": post.favorite_count,

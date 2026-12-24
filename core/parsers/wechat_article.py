@@ -22,6 +22,7 @@ from ..exception import (
 from ..models import (
     Author,
     Content,
+    GalleryContent,
     ImageContent,
     MediaSource,
     Platform,
@@ -220,7 +221,7 @@ class WeChatArticleParser(BaseParser):
             picture_post = self._article_data(page)
             if picture_post is None:
                 raise ContentUnavailableError("公众号图片帖数据不可访问")
-            contents: list[Content] = []
+            images: list[ImageContent] = []
             pictures = picture_post.get("picture_page_info_list")
             if isinstance(pictures, list):
                 for picture in pictures:
@@ -234,7 +235,7 @@ class WeChatArticleParser(BaseParser):
                         image_url = "https:" + image_url.removeprefix("http:")
                     if not is_trusted_https_url(image_url, self.IMAGE_DOMAINS):
                         continue
-                    contents.append(
+                    images.append(
                         ImageContent(
                             self.downloader.download(
                                 image_url,
@@ -243,11 +244,16 @@ class WeChatArticleParser(BaseParser):
                             )
                         )
                     )
-            if not contents:
+            if not images:
                 raise ContentUnavailableError("公众号图片帖没有可访问的图片")
+            contents: list[Content] = []
             if isinstance(caption := picture_post.get("content_noencode"), str):
-                if caption := unescape(caption).strip():
-                    contents.append(TextContent(caption))
+                caption_html = BeautifulSoup(caption, "html.parser")
+                for line_break in caption_html.find_all("br"):
+                    line_break.replace_with("\n")
+                if caption_text := caption_html.get_text().strip():
+                    contents.append(TextContent(caption_text))
+            contents.append(GalleryContent(tuple(images)))
             if not title_text and isinstance(
                 post_title := picture_post.get("title"), str
             ):

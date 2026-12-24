@@ -2,9 +2,10 @@
 
 from contextlib import suppress
 from datetime import UTC, datetime
-from re import Match, fullmatch
+from html import escape as escape_html
+from re import Match, escape, fullmatch, sub
 from typing import Any, ClassVar
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError
 
@@ -17,7 +18,7 @@ from ..models import (
     Content,
     GalleryContent,
     ImageContent,
-    LinkContent,
+    MarkdownContent,
     Platform,
     PollContent,
     PollOption,
@@ -28,6 +29,7 @@ from ..models import (
 )
 from ..utils.comments import fetch_comment_json, parse_comment_count, parse_comment_id
 from ..utils.counts import parse_count
+from ..utils.markdown import escape_markdown
 from ..utils.url import is_trusted_https_url
 from .base import BaseParser, handle
 
@@ -211,8 +213,7 @@ class XParser(BaseParser):
             [GalleryContent(tuple(media))] if len(media) > 1 else list(media)
         )
         if isinstance(text, str) and (text := text.strip()):
-            contents.insert(0, TextContent(text))
-        contents.extend(self._parse_links(post.get("raw_text")))
+            contents.insert(0, self._parse_body(text, post.get("raw_text")))
         if poll := self._parse_poll(post.get("poll")):
             contents.append(poll)
         return Post(
@@ -230,20 +231,20 @@ class XParser(BaseParser):
         )
 
     @staticmethod
-    def _parse_links(raw_text: object) -> list[LinkContent]:
+    def _parse_body(text: str, raw_text: object) -> MarkdownContent:
         if not isinstance(raw_text, dict) or not isinstance(
             facets := raw_text.get("facets"), list
         ):
-            return []
-        links = []
-        seen: set[str] = set()
+            return MarkdownContent(text)
+
+        links: dict[str, str] = {}
         for facet in facets:
             if not isinstance(facet, dict) or facet.get("type") != "url":
                 continue
             url = facet.get("replacement") or facet.get("original")
             if (
                 not isinstance(url, str)
-                or url in seen
+                or url in links
                 or any(char.isspace() or char == "\\" for char in url)
             ):
                 continue
@@ -255,17 +256,32 @@ class XParser(BaseParser):
                     and parts.username is None
                     and parts.password is None
                 ):
-                    title = facet.get("display")
-                    links.append(
-                        LinkContent(
-                            url,
-                            title=title
-                            if isinstance(title, str) and title != url
-                            else "",
-                        )
+                    display = facet.get("display")
+                    label = (
+                        " ".join(display.split()) if isinstance(display, str) else ""
                     )
-                    seen.add(url)
-        return links
+                    target = escape_html(
+                        quote(url, safe=":/?#[]@!$&'()*+,;=%"), quote=False
+                    )
+                    links[url] = f"[{escape_markdown(label or url)}](<{target}>)"
+        if not links:
+            return MarkdownContent(text)
+
+        # FxTwitter expands URLs in its display text and removes attachment tokens.
+        # Only format URLs that survived in that text.
+        alternatives = "|".join(
+            escape(url) for url in sorted(links, key=len, reverse=True)
+        )
+        # Match code and existing link destinations first so their syntax stays intact.
+        pattern = (
+            r"(?m:^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n"
+            r"[\s\S]*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*$|\Z))"
+            r"|(?<!`)(?P<ticks>`+)(?!`)[\s\S]*?(?<!`)(?P=ticks)(?!`)"
+            rf"|\]\([ \t]*(?:{alternatives})"
+            rf"|(?<![A-Za-z0-9_/@%&=#+.<!\[-])(?:{alternatives})"
+            r"""(?=$|[\s)\]}'"<>*_~，。；：！？、）】」』]|[.,;:!?]+(?:\s|$))"""
+        )
+        return MarkdownContent(sub(pattern, lambda m: links.get(m[0], m[0]), text))
 
     @staticmethod
     def _parse_poll(payload: object) -> PollContent | None:

@@ -80,7 +80,7 @@
                     "max": 10,
                     "step": 1
                 },
-                "default": 3
+                "default": 5
             },
             "fetch_comment_replies": {
                 "description": "补取楼中楼",

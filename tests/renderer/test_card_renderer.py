@@ -50,10 +50,11 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
     result = Post(
         Platform("bilibili", "Bilibili"),
         timestamp=1700000000,
-        view_count=45678,
-        like_count=12000,
-        favorite_count=36,
-        approximate_counts={"like_count": "1.2万", "share_count": "999+"},
+        view_count=45_678,
+        like_count=12_000,
+        favorite_count=10_000,
+        share_count=10_500,
+        approximate_counts={"like_count": "1.2万"},
         extra={
             "info": "Spare metadata",
             "approximate_counts": {"favorite_count": "77+"},
@@ -64,8 +65,9 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
                     Platform("bilibili", "Bilibili"),
                     contents=[TextContent("Original body")],
                     view_count=0,
-                    like_count=19,
+                    like_count=9_999,
                     favorite_count=0,
+                    approximate_counts={"share_count": "999+"},
                     comment_count=17,
                 ),
                 relation="repost",
@@ -145,12 +147,13 @@ async def test_comment_card_uses_total_and_draws_inline_sticker_and_reply_pictur
     assert markup.count('class="comment-title"') == 1
     ordered = [
         "Original body",
-        "<span>19</span>",
-        "Final paragraph",
-        "<span>45,678</span>",
-        "<span>1.2万</span>",
-        "<span>36</span>",
+        "<span>9999</span>",
         "<span>999+</span>",
+        "Final paragraph",
+        "<span>4.6w</span>",
+        "<span>1.2w</span>",
+        "<span>1.0w</span>",
+        "<span>1.1w</span>",
         "评论区 1234",
     ]
     positions = [markup.index(part) for part in ordered]

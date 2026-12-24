@@ -59,8 +59,9 @@ async def test_render_fills_uncovered_candidates_in_numbered_grid(
 
     (document,) = documents
     assert document.count("3:21") == len(results)
-    assert document.count("1.2万") == len(results)
+    assert document.count("1.2w") == len(results)
     assert document.count("2.3k") == len(results)
+    assert "1.2w 次播放 · 2,300 个赞" in renderer.render_text({1: results[0]})
     assert document.count("<svg ") == 2 * len(results) + 1
     cards = document.split("<article")[1:]
     for card in cards:

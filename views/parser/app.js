@@ -59,6 +59,12 @@ function updateStatus(key, error = false) {
   status.textContent = key ? t(key) : "";
 }
 
+function formatCompactCount(count) {
+  if (!Number.isInteger(count) || count < 10_000) return null;
+  const tenths = Math.round(count / 1_000);
+  return `${Math.floor(tenths / 10)}.${tenths % 10}w`;
+}
+
 function notify(key) {
   toast.dataset.i18n = key;
   toast.textContent = t(key);
@@ -458,7 +464,8 @@ function renderResult(data, fallbackUrl = "") {
     ["share_count", "postShares", "share-2"],
   ]) {
     const count = data[field];
-    const value = data.approximate_counts?.[field]
+    const value = formatCompactCount(count)
+      ?? data.approximate_counts?.[field]
       ?? (Number.isInteger(count) ? count.toLocaleString(locale) : null);
     hasCount ||= value !== null;
     const isView = field === "view_count";
@@ -659,7 +666,7 @@ async function searchInput() {
             for (const [value, label, icon] of counts) {
               const metric = makeElement("span", "search-cover-count");
               setIcon(metric, icon);
-              metric.append(compactCount.format(value));
+              metric.append(formatCompactCount(value) ?? compactCount.format(value));
               metric.title = `${value.toLocaleString(locale)} ${t(label)}`;
               metrics.append(metric);
             }
@@ -680,7 +687,7 @@ async function searchInput() {
       const subtitle = [
         item.author?.name,
         ...(textOnly
-          ? [duration, ...counts.map(([value, label]) => `${value.toLocaleString(locale)} ${t(label)}`)]
+          ? [duration, ...counts.map(([value, label]) => `${formatCompactCount(value) ?? value.toLocaleString(locale)} ${t(label)}`)]
           : [coverText ? "" : item.summary]),
       ].filter(Boolean).join(" · ");
       if (subtitle) {

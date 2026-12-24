@@ -1,4 +1,19 @@
-"""Normalize counts reported by platforms."""
+"""Normalize and format counts reported by platforms."""
+
+
+def format_compact_count(count: int | None) -> str | None:
+    """Display counts from ten thousand in units of ten thousand.
+
+    Args:
+        count: The available numeric count.
+
+    Returns:
+        The count rounded to one decimal with a ``w`` suffix, or None below the threshold.
+    """
+    if count is None or count < 10_000:
+        return None
+    whole, fraction = divmod((count + 500) // 1_000, 10)
+    return f"{whole}.{fraction}w"
 
 
 def interaction_count_labels(value: object) -> dict[str, str]:

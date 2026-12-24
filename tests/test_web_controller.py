@@ -427,7 +427,7 @@ async def test_parse_serializes_image_description_and_link_preview(
         tags=("Example",),
         view_count=0,
         like_count=0,
-        favorite_count=24,
+        favorite_count=12_345,
         contents=[
             ImageContent(source, description="Caption", alt="Alternative text"),
             FileContent(source, description="File description"),
@@ -453,7 +453,7 @@ async def test_parse_serializes_image_description_and_link_preview(
     assert job.result["author"]["source_id"] == "42"
     assert job.result["author"]["profile_url"] == "https://space.bilibili.com/42"
     assert job.result["like_count"] == 0
-    assert job.result["favorite_count"] == 24
+    assert job.result["favorite_count"] == 12_345
     assert job.result["share_count"] is None
     image_index, file_index, link_index = job.result["items"]
     image = job.items[image_index].to_payload()

@@ -12,6 +12,7 @@ from astrbot.api import logger
 
 from ..config import PluginConfig
 from ..models import MediaSource, Post
+from ..utils.counts import format_compact_count
 from ..utils.time import format_duration
 from .images import read_image
 from .theme import load_theme
@@ -61,18 +62,21 @@ class SearchCandidateRenderer:
         """
         lines = ["搜索结果"]
         for number, candidate in candidates.items():
+            counts = (
+                f"{format_compact_count(count) or f'{count:,}'} {unit}"
+                for count, unit in (
+                    (candidate.view_count, "次播放"),
+                    (candidate.like_count, "个赞"),
+                )
+                if count is not None and count > 0
+            )
             details = " · ".join(
                 part
                 for part in (
                     candidate.author.name if candidate.author else "",
                     candidate.summary,
                     format_duration(candidate.duration),
-                    f"{candidate.view_count:,} 次播放"
-                    if (candidate.view_count or 0) > 0
-                    else "",
-                    f"{candidate.like_count:,} 个赞"
-                    if (candidate.like_count or 0) > 0
-                    else "",
+                    *counts,
                 )
                 if part
             )
@@ -123,8 +127,8 @@ class SearchCandidateRenderer:
             ):
                 if count is None or count <= 0:
                     stats[field] = ""
-                elif count >= 10000:
-                    stats[field] = f"{count / 10000:.1f}万"
+                elif compact := format_compact_count(count):
+                    stats[field] = compact
                 elif count >= 1000:
                     stats[field] = f"{count / 1000:.1f}k"
                 else:
